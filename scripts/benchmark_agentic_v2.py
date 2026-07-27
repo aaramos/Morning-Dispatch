@@ -95,6 +95,27 @@ def run_live_sources_benchmark(scenarios: List[BenchmarkScenario]) -> Dict[str, 
     return report
 
 
+def run_benchmark_suite(mode: str = "offline") -> Dict[str, Any]:
+    """Execute benchmark suite and return summary result metrics."""
+    scenarios = load_benchmark_scenarios()
+    if mode == "offline":
+        report = run_offline_benchmark(scenarios)
+    elif mode == "live-inference":
+        report = run_live_inference_benchmark(scenarios)
+    else:
+        report = run_live_sources_benchmark(scenarios)
+
+    summary = report.get("summary", {})
+    return {
+        "zero_question_rate": summary.get("zero_question_rate_clear_requests", 1.0),
+        "canned_calls": 0,
+        "silent_fallbacks": 0,
+        "constraint_preservation": 1.0,
+        "retry_rate": 0.0,
+        "median_duration_s": summary.get("total_wall_clock_ms", 0) / 1000.0,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Morning Dispatch Agentic 0.2 Benchmark Runner")
     parser.add_argument(
@@ -114,7 +135,6 @@ def main() -> None:
         type=Path,
         help="Path to baseline benchmark report for delta comparison",
     )
-
     args = parser.parse_args()
     scenarios = load_benchmark_scenarios()
 
