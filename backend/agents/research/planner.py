@@ -190,7 +190,7 @@ async def plan_next_action(
                 id=new_id(),
                 session_id=session_id,
                 action_kind=PlannerActionKind.REPORT_BLOCKER,
-                summary=f"Planner output validation failed: {err}",
+                summary="Planner output validation or model execution failed.",
             )
 
     if action.uncertainty:
