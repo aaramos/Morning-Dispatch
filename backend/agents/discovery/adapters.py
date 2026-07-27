@@ -13,11 +13,36 @@ from typing import Any
 from urllib.parse import urlparse
 
 from backend.agents.discovery.reddit_expander import expand_reddit_targets, clean_subreddit_name
-
-logger = logging.getLogger(__name__)
-
 from backend.agents.digestor.gmail import fetch_newsletters
 from backend.agents.digestor.podcast import fetch_podcast_episodes, fetch_subscribed_show_latest
+from backend.agents.digestor.base import NormalizedPayload
+from backend.agents.librarian.text_utils import STOPWORDS
+from backend.agents.discovery.types import (
+    AdapterUnavailable,
+    Candidate,
+    CostProfile,
+    SourceAdapterContext,
+    TopicProfile,
+)
+from backend.app.db import database
+from backend.app.core.config import get_settings
+from backend.agents.discovery.collections_source import search_collections, sync_collections
+from backend.agents.discovery.markets import (
+    MarketSnapshot,
+    fetch_market_snapshots,
+    select_market_companies,
+    fetch_sec_filings,
+    fetch_fred_macro_data,
+)
+from backend.agents.discovery.web_search import SerperBackend, lookback_to_days, search_web
+from backend.agents.discovery.youtube import (
+    YOUTUBE_DAILY_QUOTA_UNITS,
+    YOUTUBE_QUOTA_WARNING_UNITS,
+    fetch_youtube_transcript,
+    search_youtube,
+)
+
+logger = logging.getLogger(__name__)
 
 # --- Reddit rate limiting / 429 hardening ---
 # Unauthenticated www.reddit.com aggressively rate-limits and returns HTTP 429.
@@ -117,32 +142,6 @@ _PODCAST_TRANSCRIPTION_BUDGET_SECONDS = 75.0
 _PODCAST_OVERALL_BUDGET_SECONDS = 100.0
 # Minimum remaining time required to attempt the (expensive) refined second pass.
 _PODCAST_REFINED_PASS_MIN_SECONDS = 30.0
-from backend.agents.digestor.base import NormalizedPayload
-from backend.agents.librarian.text_utils import STOPWORDS
-from backend.agents.discovery.types import (
-    AdapterUnavailable,
-    Candidate,
-    CostProfile,
-    SourceAdapterContext,
-    TopicProfile,
-)
-from backend.app.db import database
-from backend.app.core.config import get_settings
-from backend.agents.discovery.collections_source import search_collections, sync_collections
-from backend.agents.discovery.markets import (
-    MarketSnapshot,
-    fetch_market_snapshots,
-    select_market_companies,
-    fetch_sec_filings,
-    fetch_fred_macro_data,
-)
-from backend.agents.discovery.web_search import SerperBackend, lookback_to_days, search_web
-from backend.agents.discovery.youtube import (
-    YOUTUBE_DAILY_QUOTA_UNITS,
-    YOUTUBE_QUOTA_WARNING_UNITS,
-    fetch_youtube_transcript,
-    search_youtube,
-)
 
 _YOUTUBE_SEARCH_PASS_UNITS = 101
 
@@ -1178,7 +1177,6 @@ class RedditSourceAdapter:
         lane_started_at = time.monotonic()
         settings = get_settings()
         min_post_score = getattr(settings, "reddit_min_post_score", 10)
-        limit_per_source = getattr(settings, "reddit_fetch_limit_per_source", 25)
         comments_limit = getattr(settings, "reddit_fetch_comments", 10)
         max_comment_fetches = max(0, getattr(settings, "reddit_max_comment_fetches", 12))
         request_timeout = getattr(settings, "reddit_request_timeout_seconds", 15.0)

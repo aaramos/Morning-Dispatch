@@ -1,0 +1,53 @@
+name: CI - Agentic 0.2 Verification
+
+on:
+  push:
+    branches: [ main, codex/agentic-v2 ]
+  pull_request:
+    branches: [ main, codex/agentic-v2 ]
+
+jobs:
+  backend-test:
+    name: Backend Tests & Linting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and dependencies
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          uv sync --frozen
+
+      - name: Ruff Lint
+        run: uv run ruff check backend scripts
+
+      - name: Pytest Suite
+        run: uv run pytest backend/tests -v
+
+      - name: Agentic 0.2 Benchmark Baseline
+        run: python scripts/benchmark_agentic_v2.py --mode offline --output output/benchmark_ci.json
+
+  frontend-test:
+    name: Frontend Lint & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build

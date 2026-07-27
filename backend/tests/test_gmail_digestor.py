@@ -12,8 +12,8 @@ from backend.agents.digestor import gmail
 
 # Captured before the autouse fixture neutralizes it, so we can test the real logic.
 _REAL_AFTER_TIMESTAMP = gmail._after_timestamp
-from backend.app.db.schema import SCHEMA_SQL
-from backend.db.queries import get_watermark
+from backend.app.db.schema import SCHEMA_SQL  # noqa: E402
+from backend.db.queries import get_watermark  # noqa: E402
 
 
 class FakeRequest:

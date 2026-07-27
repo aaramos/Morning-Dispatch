@@ -576,7 +576,6 @@ class ModelClient:
         queue_wait_ms = 0
         prompt_token_estimate = estimate_tokens(system, prompt)
         chunks: list[str] = []
-        final_data: dict[str, Any] | None = None
         usage: dict[str, Any] | None = None
         first_token_ms: int | None = None
 
@@ -596,7 +595,6 @@ class ModelClient:
                                 frame = json.loads(raw)
                             except json.JSONDecodeError:
                                 continue
-                            final_data = frame
                             frame_usage = frame.get("usage")
                             if isinstance(frame_usage, dict):
                                 usage = frame_usage

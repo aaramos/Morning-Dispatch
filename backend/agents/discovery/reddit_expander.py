@@ -4,7 +4,6 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any
 
 from backend.agents.discovery.types import TopicProfile
 from backend.app.core.config import get_settings

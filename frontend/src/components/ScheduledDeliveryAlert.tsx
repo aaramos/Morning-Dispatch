@@ -24,7 +24,7 @@ export function ScheduledDeliveryAlert(props: {
     try {
       if (action === "reconnect") {
         const result = await api<{ authorization_url: string }>("/api/admin/gmail/oauth/start", { method: "POST" });
-        window.location.href = result.authorization_url;
+        window.location.assign(result.authorization_url);
         return;
       }
       const result = await api<{ status?: string; error?: string }>(

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 import json
-from typing import Any
 
 from fastapi.testclient import TestClient
 

@@ -26,9 +26,9 @@ from backend.agents.discovery.types import (
     SourceAdapterContext,
     TopicProfile,
 )
+from backend.app.services import brief_settings
 
 logger = logging.getLogger(__name__)
-from backend.app.services import brief_settings
 
 _SECRET_QUERY_RE = re.compile(r"(?i)([?&](?:key|api_key|apikey|token|access_token|client_secret)=)([^&\s'\"<>]+)")
 
@@ -262,9 +262,9 @@ class DiscoveryRunner:
 
         # Dedicated source lanes (item 2): EVERY selected source is judged within
         # its own lane and reserved its own slots, so no source is crowded out of
-        # the brief by another source's volume or higher scores. Each lane is
-        # bounded only by its own per-source limit, never by a shared global pool.
-        sort_key = lambda c: (c.score, c.payload.published_at or c.payload.fetched_at or "")
+        def sort_key(c):
+            return (c.score, c.payload.published_at or c.payload.fetched_at or "")
+
         lane_sources = sorted({candidate.adapter for candidate in candidates})
         lane_candidates: list[Candidate] = []
         for source in lane_sources:

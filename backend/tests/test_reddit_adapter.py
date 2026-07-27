@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import json
+from typing import Any
 import pytest
 from types import SimpleNamespace
 from datetime import datetime, UTC, timedelta
 
 from backend.agents.discovery import adapters
 from backend.agents.discovery.adapters import RedditSourceAdapter
-from backend.agents.discovery.types import AdapterUnavailable, Candidate, SourceAdapterContext, TopicProfile
+from backend.agents.discovery.types import AdapterUnavailable, SourceAdapterContext, TopicProfile
 from backend.agents.discovery.reddit_expander import expand_reddit_targets, clean_subreddit_name
 import backend.app.services.model_routing as model_routing
 
