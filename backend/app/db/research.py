@@ -1,0 +1,256 @@
+"""Database access layer for research domain models and strategy versioning."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Optional
+
+from backend.agents.research.types import (
+    BriefEvaluation,
+    PlannerAction,
+    PlannerActionKind,
+    QueryAttempt,
+    ResearchUncertainty,
+    SearchStrategyVersion,
+    UncertaintyKind,
+    UncertaintyState,
+)
+from backend.app.db.core import connect, new_id, utc_now
+
+
+def create_research_session(statement: str, profile_snapshot: Dict[str, Any], topic_id: Optional[str] = None) -> Dict[str, Any]:
+    session_id = new_id()
+    now = utc_now()
+
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO research_sessions (session_id, statement, profile_json, status, topic_id, created_at, updated_at)
+            VALUES (?, ?, ?, 'active', ?, ?, ?)
+            """,
+            (session_id, statement, json.dumps(profile_snapshot), topic_id, now, now),
+        )
+        conn.commit()
+
+    return {
+        "session_id": session_id,
+        "statement": statement,
+        "profile": profile_snapshot,
+        "status": "active",
+        "topic_id": topic_id,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def get_research_session(session_id: str) -> Optional[Dict[str, Any]]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM research_sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+
+    if not row:
+        return None
+
+    return {
+        "session_id": row["session_id"],
+        "statement": row["statement"],
+        "profile": json.loads(row["profile_json"]),
+        "status": row["status"],
+        "topic_id": row["topic_id"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def save_uncertainty(session_id: str, uncertainty: ResearchUncertainty) -> None:
+    now = utc_now()
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO research_uncertainties
+            (uncertainty_id, session_id, kind, target, question, reason, gain, state, answer, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uncertainty.id,
+                session_id,
+                uncertainty.kind.value if isinstance(uncertainty.kind, UncertaintyKind) else uncertainty.kind,
+                uncertainty.target,
+                uncertainty.question,
+                uncertainty.reason,
+                uncertainty.expected_information_gain,
+                uncertainty.state.value if isinstance(uncertainty.state, UncertaintyState) else uncertainty.state,
+                uncertainty.answer,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+
+
+def list_uncertainties(session_id: str) -> List[ResearchUncertainty]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM research_uncertainties WHERE session_id = ? ORDER BY created_at ASC",
+            (session_id,),
+        ).fetchall()
+
+    result = []
+    for r in rows:
+        result.append(
+            ResearchUncertainty(
+                id=r["uncertainty_id"],
+                kind=UncertaintyKind(r["kind"]),
+                target=r["target"],
+                question=r["question"],
+                reason=r["reason"],
+                expected_information_gain=r["gain"],
+                state=UncertaintyState(r["state"]),
+                answer=r["answer"],
+            )
+        )
+    return result
+
+
+def record_agent_action(session_id: str, action: PlannerAction) -> None:
+    now = utc_now()
+    delta_str = json.dumps(action.strategy_delta.__dict__) if action.strategy_delta else None
+    unc_id = action.uncertainty.id if action.uncertainty else None
+
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO agent_actions
+            (action_id, session_id, action_kind, uncertainty_id, delta_json, confidence, summary, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                action.id or new_id(),
+                session_id,
+                action.action_kind.value if isinstance(action.action_kind, PlannerActionKind) else action.action_kind,
+                unc_id,
+                delta_str,
+                action.confidence,
+                action.summary,
+                now,
+            ),
+        )
+        conn.commit()
+
+
+def save_strategy_version(strategy: SearchStrategyVersion) -> None:
+    with connect() as conn:
+        if strategy.is_active:
+            conn.execute(
+                "UPDATE strategy_versions SET is_active = 0, deactivated_at = ? WHERE topic_id = ? AND is_active = 1",
+                (utc_now(), strategy.topic_id),
+            )
+
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO strategy_versions
+            (version_id, topic_id, version_number, profile_json, query_configs, is_active, created_at, deactivated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                strategy.version_id,
+                strategy.topic_id,
+                strategy.version_number,
+                json.dumps(strategy.profile_snapshot),
+                json.dumps(strategy.query_configs),
+                1 if strategy.is_active else 0,
+                strategy.created_at,
+                strategy.deactivated_at,
+            ),
+        )
+        conn.commit()
+
+
+def get_active_strategy_version(topic_id: str) -> Optional[SearchStrategyVersion]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM strategy_versions WHERE topic_id = ? AND is_active = 1",
+            (topic_id,),
+        ).fetchone()
+
+    if not row:
+        return None
+
+    return SearchStrategyVersion(
+        version_id=row["version_id"],
+        topic_id=row["topic_id"],
+        version_number=row["version_number"],
+        created_at=row["created_at"],
+        profile_snapshot=json.loads(row["profile_json"]),
+        query_configs=json.loads(row["query_configs"]),
+        is_active=bool(row["is_active"]),
+        deactivated_at=row["deactivated_at"],
+    )
+
+
+def activate_strategy_version(topic_id: str, version_id: str) -> Optional[SearchStrategyVersion]:
+    now = utc_now()
+    with connect() as conn:
+        conn.execute(
+            "UPDATE strategy_versions SET is_active = 0, deactivated_at = ? WHERE topic_id = ? AND is_active = 1",
+            (now, topic_id),
+        )
+        conn.execute(
+            "UPDATE strategy_versions SET is_active = 1, deactivated_at = NULL WHERE topic_id = ? AND version_id = ?",
+            (topic_id, version_id),
+        )
+        conn.commit()
+
+    return get_active_strategy_version(topic_id)
+
+
+def record_query_attempt(attempt: QueryAttempt) -> None:
+    now = utc_now()
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO query_attempts
+            (attempt_id, session_id, source, query, intent, parent_attempt_id, mutation_type, expected_gain, measured_count, stop_reason, included_count, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                attempt.attempt_id or new_id(),
+                attempt.session_id,
+                attempt.source,
+                attempt.query,
+                attempt.intent,
+                attempt.parent_attempt_id,
+                attempt.mutation_type,
+                attempt.expected_gain,
+                attempt.measured_count,
+                attempt.stop_reason,
+                attempt.included_count,
+                now,
+            ),
+        )
+        conn.commit()
+
+
+def save_brief_evaluation(evaluation: BriefEvaluation) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO brief_evaluations
+            (evaluation_id, exploration_id, objective_coverage, evidence_quality, source_diversity, duplication_score, user_rating, feedback_reason, evaluated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                evaluation.evaluation_id or new_id(),
+                evaluation.exploration_id,
+                evaluation.objective_coverage,
+                evaluation.evidence_quality,
+                evaluation.source_diversity,
+                evaluation.duplication_score,
+                evaluation.user_rating,
+                evaluation.feedback_reason,
+                evaluation.evaluated_at,
+            ),
+        )
+        conn.commit()

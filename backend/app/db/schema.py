@@ -412,4 +412,93 @@ CREATE INDEX IF NOT EXISTS idx_model_enrichment_cache_model ON model_enrichment_
 
 CREATE INDEX IF NOT EXISTS idx_served_undated_items_topic ON served_undated_items(topic_id);
 CREATE INDEX IF NOT EXISTS idx_gmail_senders_state ON gmail_senders(state);
+
+CREATE TABLE IF NOT EXISTS research_sessions (
+  session_id     TEXT PRIMARY KEY,
+  statement      TEXT NOT NULL,
+  profile_json   TEXT NOT NULL,
+  status         TEXT NOT NULL,
+  topic_id       TEXT REFERENCES topic_profiles(topic_id),
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS research_uncertainties (
+  uncertainty_id    TEXT PRIMARY KEY,
+  session_id        TEXT NOT NULL REFERENCES research_sessions(session_id) ON DELETE CASCADE,
+  kind              TEXT NOT NULL,
+  target            TEXT NOT NULL,
+  question          TEXT NOT NULL,
+  reason            TEXT NOT NULL,
+  gain              REAL NOT NULL,
+  state             TEXT NOT NULL,
+  answer            TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_actions (
+  action_id      TEXT PRIMARY KEY,
+  session_id     TEXT NOT NULL REFERENCES research_sessions(session_id) ON DELETE CASCADE,
+  action_kind    TEXT NOT NULL,
+  uncertainty_id TEXT REFERENCES research_uncertainties(uncertainty_id),
+  delta_json     TEXT,
+  confidence     REAL NOT NULL DEFAULT 1.0,
+  summary        TEXT NOT NULL,
+  created_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS strategy_versions (
+  version_id      TEXT PRIMARY KEY,
+  topic_id        TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+  version_number  INTEGER NOT NULL,
+  profile_json    TEXT NOT NULL,
+  query_configs   TEXT NOT NULL DEFAULT '{}',
+  is_active       INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL,
+  deactivated_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS query_attempts (
+  attempt_id        TEXT PRIMARY KEY,
+  session_id        TEXT NOT NULL,
+  source            TEXT NOT NULL,
+  query             TEXT NOT NULL,
+  intent            TEXT NOT NULL,
+  parent_attempt_id TEXT REFERENCES query_attempts(attempt_id),
+  mutation_type     TEXT,
+  expected_gain     REAL NOT NULL DEFAULT 0.0,
+  measured_count    INTEGER NOT NULL DEFAULT 0,
+  stop_reason       TEXT,
+  included_count    INTEGER NOT NULL DEFAULT 0,
+  created_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS brief_evaluations (
+  evaluation_id      TEXT PRIMARY KEY,
+  exploration_id     TEXT NOT NULL REFERENCES explorations(exploration_id),
+  objective_coverage REAL NOT NULL,
+  evidence_quality   REAL NOT NULL,
+  source_diversity   REAL NOT NULL,
+  duplication_score  REAL NOT NULL,
+  user_rating        INTEGER,
+  feedback_reason    TEXT,
+  evaluated_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS strategy_memory_evidence (
+  evidence_id    TEXT PRIMARY KEY,
+  topic_id       TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+  signal_type    TEXT NOT NULL,
+  signal_value   TEXT NOT NULL,
+  weight         REAL NOT NULL DEFAULT 1.0,
+  created_at     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_research_sessions_topic ON research_sessions(topic_id);
+CREATE INDEX IF NOT EXISTS idx_research_uncertainties_session ON research_uncertainties(session_id);
+CREATE INDEX IF NOT EXISTS idx_agent_actions_session ON agent_actions(session_id);
+CREATE INDEX IF NOT EXISTS idx_strategy_versions_topic ON strategy_versions(topic_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_query_attempts_session ON query_attempts(session_id);
+CREATE INDEX IF NOT EXISTS idx_brief_evaluations_exploration ON brief_evaluations(exploration_id);
 """

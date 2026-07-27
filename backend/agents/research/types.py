@@ -1,0 +1,137 @@
+"""Domain types and models for Agentic 0.2 research orchestration."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, UTC
+from enum import Enum
+from typing import Any, Dict, List, Optional
+
+
+class ChangeAuthority(str, Enum):
+    USER = "user"
+    AGENT = "agent"
+    SYSTEM = "system"
+
+
+class PlannerActionKind(str, Enum):
+    INFER = "infer"
+    ASK = "ask"
+    PROBE_SEARCH = "probe_search"
+    REVISE_STRATEGY = "revise_strategy"
+    START_BUILD = "start_build"
+    REPORT_BLOCKER = "report_blocker"
+
+
+class UncertaintyKind(str, Enum):
+    SOURCE_QUALITY_PREFERENCE = "source_quality_preference"
+    DEPTH_PREFERENCE = "depth_preference"
+    SUBTOPIC_FOCUS = "subtopic_focus"
+    RECENCY_PREFERENCE = "recency_preference"
+    ENTITY_EXCLUSION = "entity_exclusion"
+
+
+class UncertaintyState(str, Enum):
+    OPEN = "open"
+    ANSWERED = "answered"
+    REJECTED = "rejected"
+    RESOLVED = "resolved"
+
+
+@dataclass
+class ResearchConstraint:
+    field: str
+    value: Any
+    authority: ChangeAuthority
+    is_hard: bool = True
+
+
+@dataclass
+class ResearchUncertainty:
+    id: str
+    kind: UncertaintyKind
+    target: str
+    question: str
+    reason: str
+    expected_information_gain: float
+    state: UncertaintyState = UncertaintyState.OPEN
+    answer: Optional[str] = None
+
+
+@dataclass
+class StrategyDelta:
+    add_keywords: List[str] = field(default_factory=list)
+    remove_keywords: List[str] = field(default_factory=list)
+    adjust_sources: Dict[str, bool] = field(default_factory=dict)
+    weight_adjustments: Dict[str, float] = field(default_factory=dict)
+    reasoning: str = ""
+
+
+@dataclass
+class StrategyMutationResult:
+    applied_changes: List[str] = field(default_factory=list)
+    rejected_changes: List[str] = field(default_factory=list)
+    approval_required: List[str] = field(default_factory=list)
+
+
+@dataclass
+class SearchStrategyVersion:
+    version_id: str
+    topic_id: str
+    version_number: int
+    created_at: str
+    profile_snapshot: Dict[str, Any]
+    query_configs: Dict[str, Any] = field(default_factory=dict)
+    is_active: bool = False
+    deactivated_at: Optional[str] = None
+
+
+@dataclass
+class PlannerAction:
+    id: str
+    session_id: str
+    action_kind: PlannerActionKind
+    uncertainty: Optional[ResearchUncertainty] = None
+    strategy_delta: Optional[StrategyDelta] = None
+    confidence: float = 1.0
+    summary: str = ""
+    timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+
+@dataclass
+class QueryAttempt:
+    attempt_id: str
+    session_id: str
+    source: str
+    query: str
+    intent: str
+    parent_attempt_id: Optional[str] = None
+    mutation_type: Optional[str] = None
+    expected_gain: float = 0.0
+    measured_count: int = 0
+    stop_reason: Optional[str] = None
+    included_count: int = 0
+
+
+@dataclass
+class SourceObservation:
+    source: str
+    result_count: int
+    in_window_count: int
+    unique_urls: int
+    topic_relevance: float
+    duplicate_rate: float
+    elapsed_time_ms: int
+
+
+@dataclass
+class BriefEvaluation:
+    evaluation_id: str
+    exploration_id: str
+    objective_coverage: float
+    evidence_quality: float
+    source_diversity: float
+    duplication_score: float
+    user_rating: Optional[int] = None
+    feedback_reason: Optional[str] = None
+    evaluated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
