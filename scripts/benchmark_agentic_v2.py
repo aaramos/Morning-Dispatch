@@ -73,6 +73,10 @@ def _git_value(*args: str) -> str:
         capture_output=True,
         text=True,
     )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Could not capture benchmark revision metadata: {' '.join(args)}"
+        )
     return result.stdout.strip()
 
 
