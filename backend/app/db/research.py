@@ -281,3 +281,26 @@ def save_brief_evaluation(evaluation: BriefEvaluation) -> None:
             ),
         )
         conn.commit()
+
+
+def get_brief_evaluation(exploration_id: str) -> Optional[BriefEvaluation]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM brief_evaluations WHERE exploration_id = ?",
+            (exploration_id,),
+        ).fetchone()
+
+    if not row:
+        return None
+
+    return BriefEvaluation(
+        evaluation_id=row["evaluation_id"],
+        exploration_id=row["exploration_id"],
+        objective_coverage=row["objective_coverage"],
+        evidence_quality=row["evidence_quality"],
+        source_diversity=row["source_diversity"],
+        duplication_score=row["duplication_score"],
+        user_rating=row["user_rating"],
+        feedback_reason=row["feedback_reason"],
+        evaluated_at=row["evaluated_at"],
+    )
