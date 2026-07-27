@@ -154,9 +154,9 @@ def create_refinement_session(
             """
             INSERT INTO refinement_sessions (
               session_id, statement, profile_json, messages_json, pending_field,
-              turn_count, status, topic_id, created_at, updated_at
+              turn_count, status, topic_id, research_version, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, 0, ?, NULL, ?, ?)
+            VALUES (?, ?, ?, ?, ?, 0, ?, NULL, 1, ?, ?)
             """,
             (
                 session_id,
@@ -299,6 +299,7 @@ def _refinement_session_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         messages = []
     record["profile"] = profile if isinstance(profile, dict) else {}
     record["messages"] = messages if isinstance(messages, list) else []
+    record["research_version"] = record.get("research_version") or 1
     return record
 
 def _hydrate_promoted_sources(topic_id: str, profile: dict[str, Any]) -> dict[str, Any]:

@@ -32,16 +32,17 @@ CREATE TABLE IF NOT EXISTS topic_profiles (
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS refinement_sessions (
-  session_id     TEXT PRIMARY KEY,
-  statement      TEXT NOT NULL,
-  profile_json   TEXT NOT NULL,
-  messages_json  TEXT NOT NULL,
-  pending_field  TEXT,
-  turn_count     INTEGER NOT NULL DEFAULT 0,
-  status         TEXT NOT NULL CHECK(status IN ('active','finalized')),
-  topic_id       TEXT REFERENCES topic_profiles(topic_id),
-  created_at     TEXT NOT NULL,
-  updated_at     TEXT NOT NULL
+  session_id       TEXT PRIMARY KEY,
+  statement        TEXT NOT NULL,
+  profile_json     TEXT NOT NULL,
+  messages_json    TEXT NOT NULL,
+  pending_field    TEXT,
+  turn_count       INTEGER NOT NULL DEFAULT 0,
+  status           TEXT NOT NULL CHECK(status IN ('active','finalized')),
+  topic_id         TEXT REFERENCES topic_profiles(topic_id),
+  research_version INTEGER NOT NULL DEFAULT 1 CHECK(research_version IN (1, 2)),
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS explorations (
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS explorations (
   status                 TEXT NOT NULL CHECK(status IN ('queued','running','complete','failed')),
   brief_ref              TEXT,
   emailed                INTEGER NOT NULL DEFAULT 0,
+  research_version       INTEGER NOT NULL DEFAULT 1 CHECK(research_version IN (1, 2)),
   started_at             TEXT NOT NULL,
   finished_at            TEXT,
   deleted_at             TEXT,
@@ -414,13 +416,14 @@ CREATE INDEX IF NOT EXISTS idx_served_undated_items_topic ON served_undated_item
 CREATE INDEX IF NOT EXISTS idx_gmail_senders_state ON gmail_senders(state);
 
 CREATE TABLE IF NOT EXISTS research_sessions (
-  session_id     TEXT PRIMARY KEY,
-  statement      TEXT NOT NULL,
-  profile_json   TEXT NOT NULL,
-  status         TEXT NOT NULL,
-  topic_id       TEXT REFERENCES topic_profiles(topic_id),
-  created_at     TEXT NOT NULL,
-  updated_at     TEXT NOT NULL
+  session_id       TEXT PRIMARY KEY,
+  statement        TEXT NOT NULL,
+  profile_json     TEXT NOT NULL,
+  status           TEXT NOT NULL,
+  topic_id         TEXT REFERENCES topic_profiles(topic_id),
+  research_version INTEGER NOT NULL DEFAULT 2 CHECK(research_version IN (1, 2)),
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS research_uncertainties (

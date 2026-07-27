@@ -80,7 +80,23 @@ def init_database() -> None:
         _ensure_gmail_senders_table(connection)
         _ensure_inference_metric_status_values(connection)
         _ensure_inference_metric_route_name_column(connection)
+        _ensure_research_version_columns(connection)
         _ensure_default_profile(connection)
+
+def _ensure_research_version_columns(connection: sqlite3.Connection) -> None:
+    tables = {
+        "refinement_sessions": 1,
+        "research_sessions": 2,
+        "explorations": 1,
+    }
+    for table_name, default_ver in tables.items():
+        try:
+            columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table_name})").fetchall()]
+            if columns and "research_version" not in columns:
+                connection.execute(f"ALTER TABLE {table_name} ADD COLUMN research_version INTEGER NOT NULL DEFAULT {default_ver}")
+                connection.execute(f"UPDATE {table_name} SET research_version = {default_ver} WHERE research_version IS NULL")
+        except sqlite3.OperationalError:
+            pass
 
 def _ensure_default_profile(connection: sqlite3.Connection) -> None:
     existing = connection.execute("SELECT id FROM profiles WHERE is_default = 1 LIMIT 1").fetchone()

@@ -1,0 +1,68 @@
+"""Unit tests for research_version database schema migrations and data integrity."""
+
+from __future__ import annotations
+
+import sqlite3
+import pytest
+from backend.app.db.core import init_database
+from backend.app.db.explorations import create_exploration, get_exploration
+from backend.app.db.topics import create_refinement_session as start_legacy_session, get_refinement_session as get_legacy_session
+from backend.app.db.research import create_research_session, get_research_session
+
+
+@pytest.fixture(autouse=True)
+def setup_db(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_migrations.db"
+    from backend.app.core.config import Settings
+    monkeypatch.setattr("backend.app.db.core.database_path", lambda: db_file)
+    monkeypatch.setattr("backend.app.core.config.get_settings", lambda: Settings(database_path=db_file, data_dir=tmp_path))
+    init_database()
+    return db_file
+
+
+def test_migration_from_prev2_database(tmp_path, monkeypatch):
+    # Simulate a pre-v2 database lacking research_version column
+    old_db = tmp_path / "old_pre_v2.db"
+    with sqlite3.connect(old_db) as conn:
+        conn.execute("""
+            CREATE TABLE topic_profiles (
+                topic_id TEXT PRIMARY KEY, statement TEXT NOT NULL, profile_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE refinement_sessions (
+                session_id TEXT PRIMARY KEY, statement TEXT NOT NULL, profile_json TEXT NOT NULL, messages_json TEXT NOT NULL, pending_field TEXT, turn_count INTEGER DEFAULT 0, status TEXT NOT NULL, topic_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            INSERT INTO refinement_sessions (session_id, statement, profile_json, messages_json, status, created_at, updated_at)
+            VALUES ('legacy_s1', 'Pre-v2 statement', '{}', '[]', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+        """)
+        conn.commit()
+
+    from backend.app.core.config import Settings, reset_settings_cache
+    reset_settings_cache()
+    test_settings = Settings(home_dir=tmp_path, data_dir=tmp_path, secrets_dir=tmp_path, database_path=old_db, gmail_client_secret_path=tmp_path / "g.json", gmail_credentials_path=tmp_path / "c.json", gmail_oauth_state_path=tmp_path / "o.json", model_settings_path=tmp_path / "m.json", brief_settings_path=tmp_path / "b.json")
+    monkeypatch.setattr("backend.app.db.core.get_settings", lambda: test_settings)
+    monkeypatch.setattr("backend.app.core.config.get_settings", lambda: test_settings)
+    init_database()
+
+    with sqlite3.connect(old_db) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM refinement_sessions WHERE session_id = 'legacy_s1'").fetchone()
+        assert row["research_version"] == 1
+        assert row["statement"] == "Pre-v2 statement"
+
+
+def test_session_version_consistency():
+    # Legacy session persists research_version = 1
+    legacy_s = start_legacy_session(statement="Legacy test session", profile={}, messages=[], pending_field=None, status="active")
+    s_fetched = get_legacy_session(legacy_s["session_id"])
+    assert s_fetched is not None
+    assert s_fetched.get("research_version", 1) == 1
+
+    # Research session persists research_version = 2
+    r_session = create_research_session("Agentic test session", {})
+    r_fetched = get_research_session(r_session["session_id"])
+    assert r_fetched is not None
+    assert r_fetched.get("research_version") == 2

@@ -39,9 +39,12 @@ def create_exploration(
     mode: str,
     source_selection: dict[str, bool],
     status: str = "running",
+    research_version: int | None = None,
 ) -> dict[str, Any]:
     if status not in {"queued", "running", "complete", "failed"}:
         raise ValueError("Unsupported exploration status")
+    if research_version is None:
+        research_version = get_settings().research_version
     now = utc_now()
     exploration_id = new_id()
     with connect() as connection:
@@ -49,9 +52,9 @@ def create_exploration(
             """
             INSERT INTO explorations (
               exploration_id, topic_id, mode, source_selection_json, status,
-              progress_json, brief_ref, emailed, started_at, finished_at
+              progress_json, brief_ref, emailed, research_version, started_at, finished_at
             )
-            VALUES (?, ?, ?, ?, ?, '{}', NULL, 0, ?, NULL)
+            VALUES (?, ?, ?, ?, ?, '{}', NULL, 0, ?, ?, NULL)
             """,
             (
                 exploration_id,
@@ -59,6 +62,7 @@ def create_exploration(
                 mode,
                 json.dumps(source_selection, sort_keys=True),
                 status,
+                research_version,
                 now,
             ),
         )
@@ -566,4 +570,5 @@ def _exploration_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         progress = {}
     record["progress"] = progress if isinstance(progress, dict) else {}
     record["emailed"] = bool(record.get("emailed"))
+    record["research_version"] = record.get("research_version") or 1
     return record

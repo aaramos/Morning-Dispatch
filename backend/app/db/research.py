@@ -25,8 +25,8 @@ def create_research_session(statement: str, profile_snapshot: Dict[str, Any], to
     with connect() as conn:
         conn.execute(
             """
-            INSERT INTO research_sessions (session_id, statement, profile_json, status, topic_id, created_at, updated_at)
-            VALUES (?, ?, ?, 'active', ?, ?, ?)
+            INSERT INTO research_sessions (session_id, statement, profile_json, status, topic_id, research_version, created_at, updated_at)
+            VALUES (?, ?, ?, 'active', ?, 2, ?, ?)
             """,
             (session_id, statement, json.dumps(profile_snapshot), topic_id, now, now),
         )
@@ -38,6 +38,7 @@ def create_research_session(statement: str, profile_snapshot: Dict[str, Any], to
         "profile": profile_snapshot,
         "status": "active",
         "topic_id": topic_id,
+        "research_version": 2,
         "created_at": now,
         "updated_at": now,
     }
@@ -59,6 +60,7 @@ def get_research_session(session_id: str) -> Optional[Dict[str, Any]]:
         "profile": json.loads(row["profile_json"]),
         "status": row["status"],
         "topic_id": row["topic_id"],
+        "research_version": row["research_version"] if "research_version" in row.keys() else 2,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
