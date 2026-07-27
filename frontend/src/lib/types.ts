@@ -814,3 +814,38 @@ export type ResearchSessionEvent = {
   kind?: string;
   summary?: string;
 };
+
+export type LegacyRefinementSessionResponse = {
+  research_version?: 1;
+  session_id: string;
+  statement: string;
+  profile: TopicProfile;
+  messages: Array<{ role: "assistant" | "user"; content: string }>;
+  pending_field?: string | null;
+  turn_count: number;
+  status: "active" | "finalized";
+};
+
+export type AgenticResearchSessionResponse = {
+  research_version: 2;
+  session: {
+    session_id: string;
+    statement: string;
+    profile: Record<string, unknown>;
+    status: string;
+    topic_id?: string | null;
+    research_version: 2;
+    created_at: string;
+    updated_at: string;
+  };
+  first_action: {
+    id: string;
+    session_id: string;
+    action_kind: "infer" | "ask" | "probe_search" | "revise_strategy" | "start_build" | "report_blocker";
+    uncertainty?: ResearchUncertainty | null;
+    confidence?: number;
+    summary: string;
+  };
+};
+
+export type RefinementSessionResponse = LegacyRefinementSessionResponse | AgenticResearchSessionResponse;
