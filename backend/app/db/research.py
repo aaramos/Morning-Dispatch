@@ -211,7 +211,7 @@ def record_query_attempt(attempt: QueryAttempt) -> None:
     with connect() as conn:
         conn.execute(
             """
-            INSERT INTO query_attempts
+            INSERT OR REPLACE INTO query_attempts
             (attempt_id, session_id, source, query, intent, parent_attempt_id, mutation_type, expected_gain, measured_count, stop_reason, included_count, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
@@ -231,6 +231,33 @@ def record_query_attempt(attempt: QueryAttempt) -> None:
             ),
         )
         conn.commit()
+
+
+def list_query_attempts(session_id: str) -> List[QueryAttempt]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM query_attempts WHERE session_id = ? ORDER BY created_at ASC",
+            (session_id,),
+        ).fetchall()
+
+    result = []
+    for r in rows:
+        result.append(
+            QueryAttempt(
+                attempt_id=r["attempt_id"],
+                session_id=r["session_id"],
+                source=r["source"],
+                query=r["query"],
+                intent=r["intent"],
+                parent_attempt_id=r["parent_attempt_id"],
+                mutation_type=r["mutation_type"],
+                expected_gain=r["expected_gain"],
+                measured_count=r["measured_count"],
+                stop_reason=r["stop_reason"],
+                included_count=r["included_count"],
+            )
+        )
+    return result
 
 
 def save_brief_evaluation(evaluation: BriefEvaluation) -> None:
