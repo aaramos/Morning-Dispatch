@@ -51,9 +51,10 @@ class ResearchUncertainty:
     id: str
     kind: UncertaintyKind
     target: str
-    question: str
-    reason: str
-    expected_information_gain: float
+    purpose_key: str = ""
+    question: str = ""
+    reason: str = ""
+    expected_information_gain: float = 0.5
     state: UncertaintyState = UncertaintyState.OPEN
     answer: Optional[str] = None
 

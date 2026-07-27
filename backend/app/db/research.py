@@ -104,6 +104,7 @@ def list_uncertainties(session_id: str) -> List[ResearchUncertainty]:
                 id=r["uncertainty_id"],
                 kind=UncertaintyKind(r["kind"]),
                 target=r["target"],
+                purpose_key=r["purpose_key"] if "purpose_key" in r.keys() else f"{r['kind']}:{r['target']}",
                 question=r["question"],
                 reason=r["reason"],
                 expected_information_gain=r["gain"],

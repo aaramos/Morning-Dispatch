@@ -14,6 +14,8 @@ from backend.app.db import database
 from backend.app.services import brief_settings, digest_runner, email_delivery, explore, foreign_article_translation, refinement, scheduler
 from backend.app.services.brief_strategy import selected_source_labels, summarize_search_strategy
 from backend.app.services.brief_title import tight_brief_title
+from backend.app.services.research_session import start_research_session_service, submit_user_response_service
+from backend.app.services.research_stream import stream_research_session_events
 
 router = APIRouter(prefix="/api")
 delivery_router = APIRouter()
@@ -257,7 +259,16 @@ def scheduled_topic_profiles() -> list[dict[str, Any]]:
 
 
 @router.post("/explore/refinement-sessions", status_code=201)
-def start_refinement(payload: RefinementStart) -> dict[str, Any]:
+async def start_refinement(payload: RefinementStart) -> dict[str, Any]:
+    settings = get_settings()
+    if settings.research_version == 2:
+        try:
+            return await start_research_session_service(
+                statement=payload.statement,
+                profile_override=payload.model_dump(),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         return refinement.start_session(payload.model_dump())
     except ValueError as exc:
@@ -266,6 +277,18 @@ def start_refinement(payload: RefinementStart) -> dict[str, Any]:
 
 @router.post("/explore/refinement-sessions/stream")
 async def stream_refinement(payload: RefinementStreamMessage) -> StreamingResponse:
+    settings = get_settings()
+    if settings.research_version == 2:
+        return StreamingResponse(
+            stream_research_session_events(
+                session_id=payload.session_id,
+                statement=payload.statement,
+                profile=payload.model_dump(),
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+        )
+
     async def event_source() -> Any:
         try:
             async for event in refinement.astream_refinement(
@@ -292,7 +315,17 @@ async def stream_refinement(payload: RefinementStreamMessage) -> StreamingRespon
 
 
 @router.post("/explore/refinement-sessions/{session_id}/messages")
-def answer_refinement(session_id: str, payload: RefinementMessage) -> dict[str, Any]:
+async def answer_refinement(session_id: str, payload: RefinementMessage) -> dict[str, Any]:
+    settings = get_settings()
+    if settings.research_version == 2:
+        try:
+            return await submit_user_response_service(
+                session_id=session_id,
+                user_text=payload.answer or "",
+                uncertainty_id=getattr(payload, "uncertainty_id", None),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     session = refinement.advance_session(session_id, payload.model_dump())
     if session is None:
         raise HTTPException(status_code=404, detail="Refinement session not found")

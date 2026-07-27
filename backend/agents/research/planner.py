@@ -40,21 +40,24 @@ def validate_planner_payload(payload: Dict[str, Any], resolved_ids: set[str]) ->
             return None, "Action 'ask' requires an 'uncertainty' object"
 
         unc_id = unc_dict.get("id")
-        if not unc_id:
-            return None, "Uncertainty missing 'id'"
-        if unc_id in resolved_ids:
-            return None, f"Uncertainty '{unc_id}' has already been resolved or asked"
-
         kind_str = unc_dict.get("kind")
         try:
             unc_kind = UncertaintyKind(kind_str)
         except ValueError:
             return None, f"Invalid uncertainty kind: {kind_str}"
 
+        target = unc_dict.get("target", "")
+        purpose_key = unc_dict.get("purpose_key") or f"{unc_kind.value}:{target}".lower()
+        canonical_id = unc_id or f"unc_{unc_kind.value}_{purpose_key}"
+
+        if canonical_id in resolved_ids or purpose_key in resolved_ids:
+            return None, f"Uncertainty purpose '{purpose_key}' (id: {canonical_id}) has already been resolved or asked"
+
         uncertainty = ResearchUncertainty(
-            id=unc_id,
+            id=canonical_id,
             kind=unc_kind,
-            target=unc_dict.get("target", ""),
+            target=target,
+            purpose_key=purpose_key,
             question=unc_dict.get("question", ""),
             reason=unc_dict.get("reason", ""),
             expected_information_gain=float(unc_dict.get("expected_information_gain", 0.5)),
@@ -104,15 +107,29 @@ async def plan_next_action(
     resolved_set = set(resolved_uncertainty_ids)
 
     if not llm_call:
-        # Model unavailable -> terminal report_blocker
-        action = PlannerAction(
-            id=new_id(),
-            session_id=session_id,
-            action_kind=PlannerActionKind.REPORT_BLOCKER,
-            summary="Required AI model is unavailable.",
-        )
-        record_agent_action(session_id, action)
-        return action
+        from backend.app.services.model_routing import client_for_agent
+        resolution = client_for_agent("refinement")
+        if not resolution.client:
+            action = PlannerAction(
+                id=new_id(),
+                session_id=session_id,
+                action_kind=PlannerActionKind.REPORT_BLOCKER,
+                summary=f"Refinement model unavailable: {resolution.unavailable_reason or 'Model not configured'}",
+            )
+            record_agent_action(session_id, action)
+            return action
+
+        async def _routed_llm_call(system_prompt: str, user_prompt: str) -> str:
+            if hasattr(resolution.client, "complete_json_with_metrics"):
+                resp, _ = await resolution.client.complete_json_with_metrics(system=system_prompt, prompt=user_prompt)
+                return resp.content
+            elif hasattr(resolution.client, "complete_response"):
+                resp = await resolution.client.complete_response(system=system_prompt, prompt=user_prompt)
+                return resp.content
+            else:
+                return await resolution.client.complete(system=system_prompt, prompt=user_prompt)
+
+        llm_call = _routed_llm_call
 
     user_prompt = (
         f"Research Statement: {statement}\n"
@@ -121,30 +138,53 @@ async def plan_next_action(
         f"Determine the next action."
     )
 
-    try:
-        raw_response = await llm_call(PLANNER_SYSTEM_PROMPT, user_prompt)
-        cleaned = raw_response.strip()
-        if cleaned.startswith("```"):
-            lines = cleaned.splitlines()
-            if lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].startswith("```"):
-                lines = lines[:-1]
-            cleaned = "\n".join(lines).strip()
+    action: Optional[PlannerAction] = None
+    err: Optional[str] = None
 
-        payload = json.loads(cleaned)
-        payload["session_id"] = session_id
-        action, err = validate_planner_payload(payload, resolved_set)
+    for attempt_count in range(1, 3):
+        try:
+            raw_response = await llm_call(PLANNER_SYSTEM_PROMPT, user_prompt)
+            cleaned = raw_response.strip()
+            if cleaned.startswith("```"):
+                lines = cleaned.splitlines()
+                if lines[0].startswith("```"):
+                    lines = lines[1:]
+                if lines and lines[-1].startswith("```"):
+                    lines = lines[:-1]
+                cleaned = "\n".join(lines).strip()
 
-        if err:
-            logger.warning("Planner response validation error: %s. Attempting repair.", err)
-            repaired_payload = await attempt_structured_repair(raw_response, err, llm_call)
-            if repaired_payload:
-                repaired_payload["session_id"] = session_id
-                action, err = validate_planner_payload(repaired_payload, resolved_set)
+            payload = json.loads(cleaned)
+            payload["session_id"] = session_id
+            action, err = validate_planner_payload(payload, resolved_set)
 
-        if not action or err:
-            # Repair failed -> persist and return report_blocker
+            if err and "already been resolved or asked" not in err:
+                logger.warning("Planner response validation error (attempt %d): %s. Attempting repair.", attempt_count, err)
+                repaired_payload = await attempt_structured_repair(raw_response, err, llm_call)
+                if repaired_payload:
+                    repaired_payload["session_id"] = session_id
+                    action, err = validate_planner_payload(repaired_payload, resolved_set)
+
+            if action and not err:
+                break
+
+            if err and "already been resolved or asked" in err:
+                # Deduplication rejected question -> re-prompt with explicit instruction on next attempt
+                user_prompt += f"\n\nNOTE: The previous question was rejected: {err}. Do NOT ask this topic again. Transition to probe_search, revise_strategy, or start_build."
+
+        except Exception as exc:
+            logger.error("LLM model call failed (attempt %d): %s", attempt_count, exc)
+            err = str(exc)
+
+    if not action or err:
+        if err and "already been resolved or asked" in err:
+            logger.info("Deduplication rejected question after bounded replanning. Defaulting to start_build.")
+            action = PlannerAction(
+                id=new_id(),
+                session_id=session_id,
+                action_kind=PlannerActionKind.START_BUILD,
+                summary="Deduplicated question rejected; proceeding to build.",
+            )
+        else:
             logger.error("Planner repair failed or returned invalid action: %s", err)
             action = PlannerAction(
                 id=new_id(),
@@ -152,15 +192,6 @@ async def plan_next_action(
                 action_kind=PlannerActionKind.REPORT_BLOCKER,
                 summary=f"Planner output validation failed: {err}",
             )
-
-    except Exception as exc:
-        logger.error("LLM model call failed: %s", exc)
-        action = PlannerAction(
-            id=new_id(),
-            session_id=session_id,
-            action_kind=PlannerActionKind.REPORT_BLOCKER,
-            summary=f"Model call failed: {exc}",
-        )
 
     if action.uncertainty:
         save_uncertainty(session_id, action.uncertainty)

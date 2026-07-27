@@ -93,7 +93,7 @@ class Settings:
     google_news_unfurl_links: bool = True
     google_news_serper_fallback: bool = True
     google_news_locale: str = "en-US:US"
-    research_version: int = 2
+    research_version: int = 1
 
 
 def _path_from_env(name: str, default: Path) -> Path:
@@ -330,6 +330,10 @@ def _build_settings() -> Settings:
         "MORNING_DISPATCH_COLLECTIONS_ROOT",
         Path.home() / "Documents" / "Collections",
     )
+    rv = _int_from_env("MORNING_DISPATCH_RESEARCH_VERSION", 1)
+    if rv not in (1, 2):
+        raise ValueError(f"MORNING_DISPATCH_RESEARCH_VERSION must be 1 or 2, got {rv}")
+
     return Settings(
         home_dir=home_dir,
         data_dir=data_dir,
@@ -338,7 +342,8 @@ def _build_settings() -> Settings:
         gmail_client_secret_path=gmail_client_secret_path,
         gmail_credentials_path=gmail_credentials_path,
         gmail_oauth_state_path=gmail_oauth_state_path,
-        google_cloud_project_id=os.environ.get("MORNING_DISPATCH_GOOGLE_CLOUD_PROJECT_ID"),
+        google_cloud_project_id=os.environ.get("MORNING_DISPATCH_GOOGLE_CLOUD_PROJECT_ID")
+        or os.environ.get("GOOGLE_CLOUD_PROJECT"),
         gmail_remote_mcp_enabled=_bool_from_env("MORNING_DISPATCH_GMAIL_REMOTE_MCP_ENABLED", False),
         model_settings_path=model_settings_path,
         brief_settings_path=brief_settings_path,
@@ -399,7 +404,7 @@ def _build_settings() -> Settings:
         google_news_unfurl_links=_bool_from_env("MORNING_DISPATCH_GOOGLE_NEWS_UNFURL_LINKS", True),
         google_news_serper_fallback=_bool_from_env("MORNING_DISPATCH_GOOGLE_NEWS_SERPER_FALLBACK", True),
         google_news_locale=os.environ.get("MORNING_DISPATCH_GOOGLE_NEWS_LOCALE", "en-US:US").strip(),
-        research_version=_int_from_env("MORNING_DISPATCH_RESEARCH_VERSION", 2),
+        research_version=rv,
     )
 
 

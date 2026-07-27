@@ -15,3 +15,17 @@ def test_sse_event_payload_under_10kb():
     msg = format_sse_message("question_asked", "session_test_bound", data)
     byte_size = len(msg.encode("utf-8"))
     assert byte_size < 10 * 1024  # Under 10 KB
+
+
+def test_worst_case_sse_event_payload_truncated_under_10kb():
+    huge_summary = "A" * 20000
+    huge_question = "B" * 20000
+    data = {
+        "summary": huge_summary,
+        "uncertainty_id": "unc_huge",
+        "question": huge_question,
+        "reason": "Testing size bounds",
+    }
+    msg = format_sse_message("question_asked", "session_huge_bound", data)
+    byte_size = len(msg.encode("utf-8"))
+    assert byte_size < 10 * 1024  # Under 10 KB
