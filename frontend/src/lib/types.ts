@@ -792,3 +792,25 @@ export type GmailAllowlistResponse = {
   candidates: GmailSenderRecord[];
   rejected: GmailSenderRecord[];
 };
+
+export type ResearchUncertainty = {
+  id: string;
+  kind: "source_quality_preference" | "depth_preference" | "subtopic_focus" | "recency_preference" | "entity_exclusion";
+  target: string;
+  question: string;
+  reason: string;
+  expected_information_gain: number;
+  state?: "open" | "answered" | "rejected" | "resolved";
+  answer?: string;
+};
+
+export type ResearchSessionEvent = {
+  event: "session_started" | "assumption_inferred" | "uncertainty_opened" | "question_asked" | "question_answered" | "question_blocked_duplicate" | "strategy_revised" | "build_started" | "blocker" | "done";
+  session_id: string;
+  statement?: string;
+  uncertainty_id?: string;
+  question?: string;
+  reason?: string;
+  kind?: string;
+  summary?: string;
+};
