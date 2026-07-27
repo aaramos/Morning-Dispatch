@@ -507,6 +507,7 @@ def start_show_now(
     source_selection: dict[str, bool] | None = None,
     candidate_limit: int = 250,
     lookback_hours: int | None = None,
+    research_version: int | None = None,
 ) -> dict[str, Any] | None:
     record = database.get_topic_profile(topic_id)
     if record is None:
@@ -521,6 +522,7 @@ def start_show_now(
         mode=mode,
         source_selection=merged_selection,
         status="queued",
+        research_version=research_version,
     )
     initial_progress = _initial_progress(merged_selection)
     initial_progress["queue"] = {
@@ -970,6 +972,37 @@ async def _run_exploration(
             "stats": digest_stats,
             "candidate_count": len(payloads),
         }
+        if int(exploration.get("research_version") or 1) == 2:
+            from backend.agents.research.evaluator import evaluate_completed_brief
+
+            evaluation_items = [
+                {
+                    "url": result.canonical_url or result.final_url or result.original_url,
+                    "title": result.title,
+                    "source_name": result.payload.source_name,
+                    "adapter": _adapter_from_payload_type(
+                        result.payload.source_type,
+                        result.payload.metadata,
+                    ),
+                    "score": (
+                        result.relevance_score
+                        if result.relevance_score is not None
+                        else result.link_score
+                    ),
+                }
+                for result in article_results
+                if result.fetched and result.tier != "dropped"
+            ]
+            evaluation = evaluate_completed_brief(
+                exploration_id,
+                evaluation_items,
+            )
+            progress["agentic_evaluation"] = {
+                "objective_coverage": evaluation.objective_coverage,
+                "evidence_quality": evaluation.evidence_quality,
+                "source_diversity": evaluation.source_diversity,
+                "duplication_score": evaluation.duplication_score,
+            }
         if progress.get("requested_source_issues"):
             progress["built_with_issues"] = True
         _set_pipeline_stage(progress, "done", "done")

@@ -14,13 +14,33 @@ from backend.app.db import database
 from backend.app.services import brief_settings, digest_runner, email_delivery, explore, foreign_article_translation, refinement, scheduler
 from backend.app.services.brief_strategy import selected_source_labels, summarize_search_strategy
 from backend.app.services.brief_title import tight_brief_title
-from backend.app.services.research_session import start_research_session_service, submit_user_response_service
-from backend.app.services.research_stream import stream_research_session_events
+from backend.app.db.research import get_research_session, update_research_session
+from backend.app.services.research_session import (
+    resume_research_session_service,
+    start_build_research_session_service,
+    start_research_session_service,
+    submit_user_response_service,
+)
+from backend.app.services.research_events import format_sse_message
+from backend.app.services.research_stream import stream_research_action_events
 
 router = APIRouter(prefix="/api")
 delivery_router = APIRouter()
 
 logger = logging.getLogger(__name__)
+
+
+def _refinement_session_version(session_id: str | None) -> int | None:
+    """Pin an existing session to the version that created it."""
+    if not session_id:
+        return None
+    research_session = get_research_session(session_id)
+    if research_session is not None:
+        return 2
+    legacy_session = database.get_refinement_session(session_id)
+    if legacy_session is not None:
+        return int(legacy_session.get("research_version") or 1)
+    return None
 
 
 def _purge_expired_explorations_safely() -> None:
@@ -134,12 +154,15 @@ class RefinementStart(BaseModel):
 
 class RefinementMessage(BaseModel):
     answer: str = ""
+    uncertainty_id: str | None = None
     models: dict[str, Any] = Field(default_factory=dict)
     just_go_now: bool = False
 
 
 class RefinementStreamMessage(BaseModel):
     session_id: str | None = None
+    topic_id: str | None = None
+    uncertainty_id: str | None = None
     statement: str = ""
     source_selection: dict[str, bool] = Field(default_factory=dict)
     foreign_regions: list[str] = Field(default_factory=list)
@@ -265,10 +288,19 @@ async def start_refinement(payload: RefinementStart) -> dict[str, Any]:
         try:
             return await start_research_session_service(
                 statement=payload.statement,
-                profile_override=payload.model_dump(),
+                profile_override={
+                    "statement": payload.statement,
+                    "source_selection": payload.source_selection,
+                    "_explicit_user_fields": ["statement", "source_selection"],
+                },
+                topic_id=payload.topic_id,
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            logger.exception("Could not start Agentic 0.2 research session")
+            raise HTTPException(
+                status_code=503,
+                detail="Agentic research could not start. Check model health and try again.",
+            ) from exc
     try:
         return refinement.start_session(payload.model_dump())
     except ValueError as exc:
@@ -278,13 +310,79 @@ async def start_refinement(payload: RefinementStart) -> dict[str, Any]:
 @router.post("/explore/refinement-sessions/stream")
 async def stream_refinement(payload: RefinementStreamMessage) -> StreamingResponse:
     settings = get_settings()
-    if settings.research_version == 2:
+    session_version = _refinement_session_version(payload.session_id)
+    research_version = session_version or settings.research_version
+    if research_version == 2:
+        async def v2_event_source() -> Any:
+            try:
+                if payload.session_id:
+                    if payload.just_go_now:
+                        result = start_build_research_session_service(payload.session_id)
+                    elif payload.answer.strip():
+                        result = await submit_user_response_service(
+                            session_id=payload.session_id,
+                            user_text=payload.answer,
+                            uncertainty_id=payload.uncertainty_id,
+                        )
+                    else:
+                        result = await resume_research_session_service(payload.session_id)
+                    action = result["action"]
+                    actions = result.get("actions")
+                    session = result["session"]
+                    include_started = False
+                else:
+                    if not payload.statement.strip():
+                        raise ValueError("A research statement is required.")
+                    result = await start_research_session_service(
+                        statement=payload.statement,
+                        profile_override={
+                            "statement": payload.statement,
+                            "source_selection": payload.source_selection,
+                            "foreign_regions": payload.foreign_regions,
+                            "recency_weighting": payload.recency_weighting,
+                            "lookback_hours": payload.lookback_hours,
+                            "_explicit_user_fields": [
+                                "statement",
+                                "source_selection",
+                                "foreign_regions",
+                                "recency_weighting",
+                                "lookback_hours",
+                            ],
+                        },
+                        topic_id=payload.topic_id,
+                    )
+                    action = result["first_action"]
+                    actions = result.get("actions")
+                    session = result["session"]
+                    include_started = True
+                async for event in stream_research_action_events(
+                    session=session,
+                    action=action,
+                    actions=actions,
+                    include_session_started=include_started,
+                ):
+                    yield event
+            except ValueError as exc:
+                logger.info("Agentic research stream request rejected: %s", exc)
+                yield format_sse_message(
+                    "blocker",
+                    payload.session_id or "unstarted",
+                    {"summary": str(exc)},
+                )
+            except Exception:
+                logger.exception("Agentic research stream failed")
+                yield format_sse_message(
+                    "blocker",
+                    payload.session_id or "unstarted",
+                    {
+                        "summary": (
+                            "The Agentic research session failed. "
+                            "Check model health and resume the session."
+                        )
+                    },
+                )
         return StreamingResponse(
-            stream_research_session_events(
-                session_id=payload.session_id,
-                statement=payload.statement,
-                profile=payload.model_dump(),
-            ),
+            v2_event_source(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
         )
@@ -317,15 +415,24 @@ async def stream_refinement(payload: RefinementStreamMessage) -> StreamingRespon
 @router.post("/explore/refinement-sessions/{session_id}/messages")
 async def answer_refinement(session_id: str, payload: RefinementMessage) -> dict[str, Any]:
     settings = get_settings()
-    if settings.research_version == 2:
+    research_version = _refinement_session_version(session_id) or settings.research_version
+    if research_version == 2:
         try:
+            if payload.just_go_now:
+                return start_build_research_session_service(session_id)
             return await submit_user_response_service(
                 session_id=session_id,
                 user_text=payload.answer or "",
-                uncertainty_id=getattr(payload, "uncertainty_id", None),
+                uncertainty_id=payload.uncertainty_id,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            logger.exception("Could not advance Agentic 0.2 research session")
+            raise HTTPException(
+                status_code=503,
+                detail="Agentic research could not continue. Check model health and resume.",
+            ) from exc
     session = refinement.advance_session(session_id, payload.model_dump())
     if session is None:
         raise HTTPException(status_code=404, detail="Refinement session not found")
@@ -426,17 +533,22 @@ async def create_topic_profile_and_queue_build(payload: TopicProfileBuildCreate)
         topic_profile = explore.save_topic_profile(data)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    session_version = _refinement_session_version(refinement_session_id)
     exploration = explore.start_show_now(
         str(topic_profile["topic_id"]),
         mode=mode,
         source_selection=payload.source_selection,
         candidate_limit=candidate_limit,
         lookback_hours=lookback_hours,
+        research_version=session_version,
     )
     if exploration is None:
         raise HTTPException(status_code=404, detail="Topic profile not found")
     if refinement_session_id:
-        database.delete_refinement_session(refinement_session_id)
+        if session_version == 2:
+            update_research_session(refinement_session_id, status="complete")
+        else:
+            database.delete_refinement_session(refinement_session_id)
     return {"topic_profile": topic_profile, "exploration": exploration}
 
 

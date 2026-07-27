@@ -94,6 +94,8 @@ class PlannerAction:
     action_kind: PlannerActionKind
     uncertainty: Optional[ResearchUncertainty] = None
     strategy_delta: Optional[StrategyDelta] = None
+    profile_patch: Dict[str, Any] = field(default_factory=dict)
+    metrics: Dict[str, Any] = field(default_factory=dict)
     confidence: float = 1.0
     summary: str = ""
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())

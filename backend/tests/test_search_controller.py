@@ -37,15 +37,56 @@ async def test_sparse_results_trigger_query_revision():
             {"url": "http://e5.com", "score": 0.85},
         ]
 
+    async def revise(source, query, observation):
+        assert source == "web_search"
+        assert observation.result_count == 1
+        return {
+            "query": "topic query",
+            "mutation_type": "broaden",
+            "reason": "The initial query produced only one result.",
+        }
+
     obs, atts = await run_adaptive_source_search(
         session_id=session["session_id"],
         source="web_search",
         initial_query="niche topic query",
         adapter_func=mock_adapter,
         max_rounds=3,
+        query_revision_call=revise,
     )
 
     assert len(obs) == 2
     assert obs[0].result_count == 1
     assert obs[1].result_count == 5
     assert atts[1].mutation_type == "broaden"
+
+
+@pytest.mark.anyio
+async def test_query_revision_cannot_remove_required_term():
+    session = create_research_session("Protected query", {})
+    calls = 0
+
+    async def adapter(source: str, query: str):
+        nonlocal calls
+        calls += 1
+        return []
+
+    async def unsafe_revision(source: str, query: str, observation):
+        return {
+            "query": "framework benchmarks",
+            "mutation_type": "broaden",
+            "reason": "Broader search",
+        }
+
+    _, attempts = await run_adaptive_source_search(
+        session_id=session["session_id"],
+        source="web_search",
+        initial_query="LangGraph framework benchmarks",
+        adapter_func=adapter,
+        query_revision_call=unsafe_revision,
+        required_terms=["LangGraph"],
+    )
+
+    assert calls == 1
+    assert len(attempts) == 1
+    assert attempts[0].stop_reason == "query_revision_blocked"

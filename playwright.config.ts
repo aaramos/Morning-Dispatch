@@ -1,4 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
+import path from "node:path";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -14,6 +15,9 @@ export default defineConfig({
     reuseExistingServer: false,
     env: {
       MORNING_DISPATCH_RESEARCH_VERSION: "2",
+      MORNING_DISPATCH_DATA_DIR: path.resolve(".playwright-data"),
+      MORNING_DISPATCH_DB_PATH: path.resolve(".playwright-data/morning-dispatch.sqlite3"),
+      MORNING_DISPATCH_TAVILY_API_KEY: "playwright-placeholder",
       PLAYWRIGHT_TEST: "1",
     },
   },

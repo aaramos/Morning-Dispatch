@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 
 from backend.agents.research.types import BriefEvaluation
 from backend.app.db.research import save_brief_evaluation
+from backend.app.services.story_clustering import cluster_story_candidates
 
 
 def evaluate_completed_brief(
@@ -38,7 +39,8 @@ def evaluate_completed_brief(
 
     # Estimate objective coverage based on article count and quality
     coverage_score = min(1.0, (len(included_items) / 10.0) * quality_score)
-    duplication_score = 0.95  # Post-clustering duplication is low
+    # A score of 1.0 means every included item is structurally unique.
+    duplication_score = len(cluster_story_candidates(included_items)) / len(included_items)
 
     evaluation = BriefEvaluation(
         evaluation_id=str(uuid.uuid4()),

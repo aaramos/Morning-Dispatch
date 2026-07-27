@@ -42,6 +42,7 @@ def test_migration_from_prev2_database(tmp_path, monkeypatch):
     from backend.app.core.config import Settings, reset_settings_cache
     reset_settings_cache()
     test_settings = Settings(home_dir=tmp_path, data_dir=tmp_path, secrets_dir=tmp_path, database_path=old_db, gmail_client_secret_path=tmp_path / "g.json", gmail_credentials_path=tmp_path / "c.json", gmail_oauth_state_path=tmp_path / "o.json", model_settings_path=tmp_path / "m.json", brief_settings_path=tmp_path / "b.json")
+    monkeypatch.setattr("backend.app.db.core.database_path", lambda: old_db)
     monkeypatch.setattr("backend.app.db.core.get_settings", lambda: test_settings)
     monkeypatch.setattr("backend.app.core.config.get_settings", lambda: test_settings)
     init_database()

@@ -243,6 +243,7 @@ export type Digest = {
 export type AdminStatus = {
   system?: {
     environment?: string;
+    research_version?: 1 | 2;
     release?: {
       timestamp?: string | null;
       revision?: string | null;
@@ -797,6 +798,7 @@ export type ResearchUncertainty = {
   id: string;
   kind: "source_quality_preference" | "depth_preference" | "subtopic_focus" | "recency_preference" | "entity_exclusion";
   target: string;
+  purpose_key: string;
   question: string;
   reason: string;
   expected_information_gain: number;
@@ -805,13 +807,20 @@ export type ResearchUncertainty = {
 };
 
 export type ResearchSessionEvent = {
-  event: "session_started" | "assumption_inferred" | "uncertainty_opened" | "question_asked" | "question_answered" | "question_blocked_duplicate" | "strategy_revised" | "build_started" | "blocker" | "done";
+  event: "session_started" | "assumption_inferred" | "uncertainty_opened" | "question_asked" | "question_answered" | "question_blocked_duplicate" | "strategy_revised" | "probe_started" | "build_started" | "blocker" | "done";
   session_id: string;
+  research_version: 2;
   statement?: string;
+  status?: string;
+  action_kind?: AgenticResearchSessionResponse["first_action"]["action_kind"];
   uncertainty_id?: string;
   question?: string;
   reason?: string;
   kind?: string;
+  target?: string;
+  purpose_key?: string;
+  expected_information_gain?: number;
+  profile?: Record<string, unknown>;
   summary?: string;
 };
 
@@ -846,6 +855,7 @@ export type AgenticResearchSessionResponse = {
     confidence?: number;
     summary: string;
   };
+  actions?: AgenticResearchSessionResponse["first_action"][];
 };
 
 export type RefinementSessionResponse = LegacyRefinementSessionResponse | AgenticResearchSessionResponse;

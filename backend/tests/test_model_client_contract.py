@@ -28,15 +28,29 @@ async def test_planner_model_routing_uses_keyword_contract(monkeypatch):
     calls: list[dict] = []
 
     class FakeKeywordClient:
-        async def complete_json_with_metrics(self, *, system: str, prompt: str, max_tokens: int = 900):
-            calls.append({"system": system, "prompt": prompt, "max_tokens": max_tokens})
+        async def complete_response(
+            self,
+            *,
+            system: str,
+            prompt: str,
+            max_tokens: int = 900,
+            json_mode: bool = True,
+        ):
+            calls.append(
+                {
+                    "system": system,
+                    "prompt": prompt,
+                    "max_tokens": max_tokens,
+                    "json_mode": json_mode,
+                }
+            )
             class FakeResp:
                 content = json.dumps({"action": "start_build", "summary": "Proceeding to build"})
                 total_ms = 120
                 prompt_tokens = 45
                 completion_tokens = 25
                 tokens_per_sec = 15.0
-            return FakeResp(), {"action": "start_build", "summary": "Proceeding to build"}
+            return FakeResp()
 
     from backend.app.services.model_routing import RouteResolution
     fake_res = RouteResolution(client=FakeKeywordClient(), route={"provider": "local", "model": "test-v2"})
@@ -53,6 +67,7 @@ async def test_planner_model_routing_uses_keyword_contract(monkeypatch):
     assert len(calls) == 1
     assert calls[0]["system"] != ""
     assert "Research Statement: AI research topic" in calls[0]["prompt"]
+    assert calls[0]["json_mode"] is True
     assert action.action_kind == PlannerActionKind.START_BUILD
 
 
@@ -76,3 +91,54 @@ async def test_planner_model_failure_returns_sanitized_report_blocker():
     # Confirm credentials or raw traceback details are not leaked in summary
     assert "xyz123" not in action.summary
     assert "failed" in action.summary.lower()
+
+
+@pytest.mark.anyio
+async def test_production_client_malformed_json_gets_one_repair(monkeypatch):
+    session = create_research_session("Repair test", {})
+    calls = 0
+
+    class FakeRawClient:
+        async def complete_response(
+            self,
+            *,
+            system: str,
+            prompt: str,
+            max_tokens: int,
+            json_mode: bool,
+        ):
+            nonlocal calls
+            calls += 1
+
+            class FakeResp:
+                content = (
+                    "not valid JSON"
+                    if calls == 1
+                    else json.dumps({"action": "start_build", "summary": "Repaired"})
+                )
+                total_ms = 10
+                prompt_tokens = 5
+                completion_tokens = 5
+
+            return FakeResp()
+
+    from backend.app.services.model_routing import RouteResolution
+
+    monkeypatch.setattr(
+        "backend.app.services.model_routing.client_for_agent",
+        lambda *_args, **_kwargs: RouteResolution(
+            client=FakeRawClient(),
+            route={"provider": "local", "model": "repair-test"},
+        ),
+    )
+
+    action = await plan_next_action(
+        session_id=session["session_id"],
+        statement=session["statement"],
+        profile=session["profile"],
+        resolved_uncertainty_ids=[],
+    )
+
+    assert action.action_kind == PlannerActionKind.START_BUILD
+    assert calls == 2
+    assert action.metrics["repairs"] == 1

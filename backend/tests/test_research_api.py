@@ -19,15 +19,12 @@ def setup_db(tmp_path, monkeypatch):
     return db_file
 
 
-def test_create_session_endpoint():
+def test_parallel_session_creation_endpoint_is_disabled():
     app = create_app()
     client = TestClient(app)
 
     res = client.post("/api/research/sessions", json={"statement": "Research quantum computing"})
-    assert res.status_code == 200
-    data = res.json()
-    assert "session" in data
-    assert data["session"]["statement"] == "Research quantum computing"
+    assert res.status_code == 405
 
 
 def test_rollback_strategy_endpoint():
@@ -43,6 +40,10 @@ def test_rollback_strategy_endpoint():
     s2 = SearchStrategyVersion(version_id=f"{tid}_v2", topic_id=tid, version_number=2, created_at="2026-07-27T12:05:00Z", profile_snapshot={}, is_active=True)
     save_strategy_version(s1)
     save_strategy_version(s2)
+
+    listed = client.get(f"/api/research/topics/{tid}/strategies")
+    assert listed.status_code == 200
+    assert [item["version_number"] for item in listed.json()] == [2, 1]
 
     res = client.post(f"/api/research/topics/{tid}/strategies/{tid}_v1/rollback")
     assert res.status_code == 200

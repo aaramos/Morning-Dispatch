@@ -49,14 +49,21 @@ def test_version_2_selects_research_session(monkeypatch):
     # Mock model routing to return fake model resolution
     from backend.app.services.model_routing import RouteResolution
     class FakeModelClient:
-        async def complete_json_with_metrics(self, *, system: str, prompt: str):
+        async def complete_response(
+            self,
+            *,
+            system: str,
+            prompt: str,
+            max_tokens: int = 900,
+            json_mode: bool = True,
+        ):
             class FakeResponse:
                 content = json.dumps({"action": "start_build", "summary": "Clear prompt"})
                 total_ms = 100
                 prompt_tokens = 50
                 completion_tokens = 30
                 tokens_per_sec = 10.0
-            return FakeResponse(), {"action": "start_build", "summary": "Clear prompt"}
+            return FakeResponse()
 
     fake_res = RouteResolution(client=FakeModelClient(), route={"provider": "local", "model": "fake"})
     from backend.app.core.config import reset_settings_cache
@@ -73,5 +80,6 @@ def test_version_2_selects_research_session(monkeypatch):
     )
     assert res.status_code == 201
     data = res.json()
+    assert data["research_version"] == 2
     assert "first_action" in data
     assert data["first_action"]["action_kind"] == "start_build"

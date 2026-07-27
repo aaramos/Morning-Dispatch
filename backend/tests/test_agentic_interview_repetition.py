@@ -36,12 +36,13 @@ async def test_resolved_uncertainty_is_never_reasked():
 
     res = await start_research_session_service("Research AI", llm_call=mock_llm_ask)
     session_id = res["session"]["session_id"]
+    uncertainty_id = res["first_action"].uncertainty.id
 
     # Answer the uncertainty
     await submit_user_response_service(
         session_id=session_id,
         user_text="Yes deep dive",
-        uncertainty_id="unc_depth",
+        uncertainty_id=uncertainty_id,
         llm_call=mock_llm_ask,
     )
 

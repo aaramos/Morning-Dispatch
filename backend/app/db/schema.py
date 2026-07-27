@@ -431,6 +431,7 @@ CREATE TABLE IF NOT EXISTS research_uncertainties (
   session_id        TEXT NOT NULL REFERENCES research_sessions(session_id) ON DELETE CASCADE,
   kind              TEXT NOT NULL,
   target            TEXT NOT NULL,
+  purpose_key       TEXT NOT NULL,
   question          TEXT NOT NULL,
   reason            TEXT NOT NULL,
   gain              REAL NOT NULL,
@@ -446,6 +447,8 @@ CREATE TABLE IF NOT EXISTS agent_actions (
   action_kind    TEXT NOT NULL,
   uncertainty_id TEXT REFERENCES research_uncertainties(uncertainty_id),
   delta_json     TEXT,
+  profile_patch_json TEXT NOT NULL DEFAULT '{}',
+  metrics_json   TEXT NOT NULL DEFAULT '{}',
   confidence     REAL NOT NULL DEFAULT 1.0,
   summary        TEXT NOT NULL,
   created_at     TEXT NOT NULL
@@ -498,10 +501,23 @@ CREATE TABLE IF NOT EXISTS strategy_memory_evidence (
   created_at     TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS strategy_experiment_results (
+  experiment_id         TEXT PRIMARY KEY,
+  topic_id              TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+  champion_version_id   TEXT NOT NULL REFERENCES strategy_versions(version_id),
+  challenger_version_id TEXT NOT NULL REFERENCES strategy_versions(version_id),
+  comparison_key        TEXT NOT NULL,
+  champion_score        REAL NOT NULL,
+  challenger_score      REAL NOT NULL,
+  created_at            TEXT NOT NULL,
+  UNIQUE(challenger_version_id, comparison_key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_research_sessions_topic ON research_sessions(topic_id);
 CREATE INDEX IF NOT EXISTS idx_research_uncertainties_session ON research_uncertainties(session_id);
 CREATE INDEX IF NOT EXISTS idx_agent_actions_session ON agent_actions(session_id);
 CREATE INDEX IF NOT EXISTS idx_strategy_versions_topic ON strategy_versions(topic_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_query_attempts_session ON query_attempts(session_id);
 CREATE INDEX IF NOT EXISTS idx_brief_evaluations_exploration ON brief_evaluations(exploration_id);
+CREATE INDEX IF NOT EXISTS idx_strategy_experiment_challenger ON strategy_experiment_results(challenger_version_id, created_at);
 """

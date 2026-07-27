@@ -1,29 +1,77 @@
-import { test, expect } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
-test.describe("Agentic 0.2 Refinement Vertical Slice Smoke Test", () => {
-  test("submits research request via canonical /api/explore/refinement-sessions facade", async ({ request }) => {
-    // 1. Submit clear research request to canonical API endpoint
-    const response = await request.post("/api/explore/refinement-sessions", {
-      data: {
-        statement: "Comprehensive research on quantum computing hardware developments in 2026",
-      },
+const exploration = {
+  exploration_id: "e2e-agentic-exploration",
+  topic_id: "e2e-agentic-topic",
+  mode: "show_now",
+  source_selection: { web_search: true },
+  progress: {
+    pipeline: { discovery: "done", done: "done" },
+    sources: {},
+    brief: {
+      title: "Agentic 0.2 E2E Brief",
+      html_path: "/api/explore/explorations/e2e-agentic-exploration/brief/html",
+      candidate_count: 3,
+    },
+  },
+  status: "complete",
+  brief_ref: "e2e-agentic-exploration.html",
+  emailed: false,
+  started_at: "2026-07-27T12:00:00Z",
+  finished_at: "2026-07-27T12:01:00Z",
+};
+
+test("uses the canonical V2 interview facade and triggers the normal build UI", async ({ page }) => {
+  let buildPayload: Record<string, unknown> | null = null;
+  await page.route("**/api/explore/topic-profiles/build", async (route) => {
+    buildPayload = route.request().postDataJSON() as Record<string, unknown>;
+    await route.fulfill({
+      status: 202,
+      contentType: "application/json",
+      body: JSON.stringify({
+        topic_profile: {
+          topic_id: exploration.topic_id,
+          statement: "Open-source AI agent frameworks",
+          profile: buildPayload,
+          schedule: null,
+          created_at: "2026-07-27T12:00:00Z",
+          updated_at: "2026-07-27T12:00:00Z",
+        },
+        exploration: { ...exploration, status: "queued", progress: { queue: { status: "queued" } } },
+      }),
     });
-
-    expect(response.status()).toBe(201);
-    const data = await response.json();
-
-    // 2. Validate response has valid structural session or research_version format
-    expect(data.session_id || data.session?.session_id).toBeTruthy();
-
-    if (data.first_action) {
-      // Version 2 response contract
-      const action = data.first_action;
-      expect(["infer", "ask", "probe_search", "revise_strategy", "start_build", "report_blocker"]).toContain(action.action_kind);
-
-      if (action.action_kind === "ask") {
-        expect(action.uncertainty).toBeTruthy();
-        expect(action.uncertainty.purpose_key || action.uncertainty.kind).toBeTruthy();
-      }
-    }
   });
+  await page.route("**/api/explore/explorations/e2e-agentic-exploration", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(exploration),
+    });
+  });
+  await page.route("**/api/explore/explorations/e2e-agentic-exploration/brief/html", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: "<html><body><h1>Agentic 0.2 E2E Brief</h1></body></html>",
+    });
+  });
+
+  await page.goto("/");
+  const webSource = page.getByRole("button", { name: "🌐 Web" });
+  // Wait for source-status hydration. Clicking while status is still null
+  // toggles the default Web selection off instead of selecting it.
+  await expect(webSource).toHaveAttribute("aria-pressed", "true");
+  await page.getByPlaceholder("Describe what you're interested in?").fill(
+    "Open-source AI agent frameworks",
+  );
+  await page.getByRole("button", { name: "Submit" }).click();
+
+  await expect(page.getByTestId("agentic-research-workspace")).toBeVisible();
+  await expect(page.getByText("Should this brief favor technical depth or a concise overview?")).toBeVisible();
+  await page.getByPlaceholder("Type your response...").fill("Favor technical depth.");
+  await page.getByRole("button", { name: "Submit Answer" }).click();
+  await expect.poll(() => buildPayload).not.toBeNull();
+  expect(String(buildPayload?.refinement_session_id || "")).not.toEqual("");
+  await expect(page).toHaveURL(/e2e-agentic-exploration\/brief\/html/);
+  await expect(page.getByRole("heading", { name: "Agentic 0.2 E2E Brief" })).toBeVisible();
 });

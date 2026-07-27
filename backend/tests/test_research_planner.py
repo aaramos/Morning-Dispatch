@@ -76,7 +76,8 @@ async def test_ambiguous_request_returns_structural_ask():
 
     assert action.action_kind == PlannerActionKind.ASK
     assert action.uncertainty is not None
-    assert action.uncertainty.id == "unc_depth_pref"
+    assert action.uncertainty.id.startswith("unc_depth_preference_depth_")
+    assert action.uncertainty.purpose_key == "depth_preference_depth"
     assert action.uncertainty.kind == UncertaintyKind.DEPTH_PREFERENCE
 
 
@@ -93,6 +94,9 @@ def test_already_resolved_uncertainty_rejected():
         },
     }
 
-    action, err = validate_planner_payload(payload, resolved_ids={"unc_already_done"})
+    action, err = validate_planner_payload(
+        payload,
+        seen_identities={("depth_preference", "depth", "depth_preference_depth")},
+    )
     assert action is None
-    assert "already been resolved" in err
+    assert err.startswith("duplicate_uncertainty:")

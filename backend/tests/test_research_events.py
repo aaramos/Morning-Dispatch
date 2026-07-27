@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
+from backend.agents.research.types import PlannerAction, PlannerActionKind
 from backend.app.services.research_events import format_sse_message, sanitize_research_event
+from backend.app.services.research_stream import stream_research_action_events
 
 
 def test_sanitize_research_event():
@@ -27,3 +33,69 @@ def test_format_sse_message():
     assert sse_text.startswith("data: ")
     assert "build_started" in sse_text
     assert sse_text.endswith("\n\n")
+
+
+def test_profile_secrets_are_removed_recursively():
+    sanitized = sanitize_research_event(
+        "done",
+        "session_1",
+        {
+            "profile": {
+                "scope": "Safe",
+                "api_key": "sk-verysecret123",
+                "nested": {
+                    "authorization": "Bearer hidden-token",
+                    "note": "token=also-hidden",
+                },
+            }
+        },
+    )
+
+    encoded = str(sanitized)
+    assert "verysecret" not in encoded
+    assert "hidden-token" not in encoded
+    assert "also-hidden" not in encoded
+    assert sanitized["profile"]["scope"] == "Safe"
+
+
+@pytest.mark.anyio
+async def test_autonomous_action_sequence_is_streamed_in_order():
+    actions = [
+        PlannerAction(
+            id="infer-1",
+            session_id="session_1",
+            action_kind=PlannerActionKind.INFER,
+            summary="Inferred technical depth.",
+        ),
+        PlannerAction(
+            id="build-1",
+            session_id="session_1",
+            action_kind=PlannerActionKind.START_BUILD,
+            summary="Plan ready.",
+        ),
+    ]
+    frames = [
+        frame
+        async for frame in stream_research_action_events(
+            session={
+                "session_id": "session_1",
+                "statement": "Test",
+                "status": "ready",
+                "profile": {"depth": "practitioner"},
+            },
+            action=actions[-1],
+            actions=actions,
+            include_session_started=True,
+        )
+    ]
+    events = [
+        json.loads(frame.removeprefix("data: ").strip())["event"]
+        for frame in frames
+    ]
+
+    assert events == [
+        "session_started",
+        "assumption_inferred",
+        "build_started",
+        "done",
+    ]

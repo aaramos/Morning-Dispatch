@@ -1,46 +1,88 @@
-"""Event streaming service for Agentic 0.2 research sessions."""
+"""SSE projection for already-validated Agentic 0.2 actions."""
 
 from __future__ import annotations
 
-import json
-import logging
-from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Optional
+from dataclasses import asdict
+from typing import Any, AsyncGenerator, Dict
 
-from backend.agents.research.planner import plan_next_action
-from backend.agents.research.types import PlannerActionKind
-
-logger = logging.getLogger(__name__)
+from backend.agents.research.types import PlannerAction, PlannerActionKind
+from backend.app.services.research_events import format_sse_message
 
 
-async def stream_research_session_events(
-    session_id: str,
-    statement: str,
-    profile: Dict[str, Any],
-    llm_call: Optional[Callable[[str, str], Awaitable[str]]] = None,
+async def stream_research_action_events(
+    *,
+    session: Dict[str, Any],
+    action: PlannerAction | Dict[str, Any],
+    actions: list[PlannerAction | Dict[str, Any]] | None = None,
+    include_session_started: bool = False,
 ) -> AsyncGenerator[str, None]:
-    """Stream user-safe research session events.
-    
-    Tokens/text are NEVER streamed until structured validation and deduplication finish completely.
-    """
-    yield f"data: {json.dumps({'event': 'session_started', 'session_id': session_id, 'statement': statement})}\n\n"
+    session_id = str(session["session_id"])
+    if include_session_started:
+        yield format_sse_message(
+            "session_started",
+            session_id,
+            {
+                "statement": session.get("statement"),
+                "status": session.get("status"),
+                "profile": session.get("profile"),
+            },
+        )
 
-    action = await plan_next_action(
-        session_id=session_id,
-        statement=statement,
-        profile=profile,
-        resolved_uncertainty_ids=[],
-        llm_call=llm_call,
+    projected_actions = actions or [action]
+    final_payload: Dict[str, Any] = {}
+    final_kind = ""
+    for projected_action in projected_actions:
+        action_payload = (
+            asdict(projected_action)
+            if isinstance(projected_action, PlannerAction)
+            else dict(projected_action)
+        )
+        raw_kind = action_payload.get("action_kind")
+        action_kind = raw_kind.value if isinstance(raw_kind, PlannerActionKind) else str(raw_kind)
+        uncertainty = action_payload.get("uncertainty")
+        if isinstance(uncertainty, dict):
+            raw_uncertainty_kind = uncertainty.get("kind")
+            raw_state = uncertainty.get("state")
+            uncertainty["kind"] = getattr(raw_uncertainty_kind, "value", raw_uncertainty_kind)
+            uncertainty["state"] = getattr(raw_state, "value", raw_state)
+
+        common = {
+            "action_kind": action_kind,
+            "summary": action_payload.get("summary"),
+            "status": session.get("status"),
+        }
+        if action_kind == PlannerActionKind.REPORT_BLOCKER.value:
+            yield format_sse_message("blocker", session_id, common)
+        elif action_kind == PlannerActionKind.ASK.value and isinstance(uncertainty, dict):
+            question_data = {
+                **common,
+                "uncertainty_id": uncertainty.get("id"),
+                "kind": uncertainty.get("kind"),
+                "target": uncertainty.get("target"),
+                "purpose_key": uncertainty.get("purpose_key"),
+                "question": uncertainty.get("question"),
+                "reason": uncertainty.get("reason"),
+                "expected_information_gain": uncertainty.get("expected_information_gain"),
+            }
+            yield format_sse_message("uncertainty_opened", session_id, question_data)
+            yield format_sse_message("question_asked", session_id, question_data)
+        elif action_kind == PlannerActionKind.START_BUILD.value:
+            yield format_sse_message("build_started", session_id, common)
+        elif action_kind == PlannerActionKind.PROBE_SEARCH.value:
+            yield format_sse_message("probe_started", session_id, common)
+        elif action_kind == PlannerActionKind.REVISE_STRATEGY.value:
+            yield format_sse_message("strategy_revised", session_id, common)
+        elif action_kind == PlannerActionKind.INFER.value:
+            yield format_sse_message("assumption_inferred", session_id, common)
+        final_payload = common
+        final_kind = action_kind
+
+    yield format_sse_message(
+        "done",
+        session_id,
+        {
+            **final_payload,
+            "action_kind": final_kind,
+            "profile": session.get("profile"),
+        },
     )
-
-    if action.action_kind == PlannerActionKind.REPORT_BLOCKER:
-        yield f"data: {json.dumps({'event': 'blocker', 'session_id': session_id, 'summary': action.summary})}\n\n"
-        yield f"data: {json.dumps({'event': 'done', 'session_id': session_id})}\n\n"
-        return
-
-    if action.action_kind == PlannerActionKind.ASK and action.uncertainty:
-        yield f"data: {json.dumps({'event': 'uncertainty_opened', 'session_id': session_id, 'uncertainty_id': action.uncertainty.id, 'kind': action.uncertainty.kind.value})}\n\n"
-        yield f"data: {json.dumps({'event': 'question_asked', 'session_id': session_id, 'uncertainty_id': action.uncertainty.id, 'question': action.uncertainty.question, 'reason': action.uncertainty.reason})}\n\n"
-    elif action.action_kind == PlannerActionKind.START_BUILD:
-        yield f"data: {json.dumps({'event': 'build_started', 'session_id': session_id, 'summary': action.summary})}\n\n"
-
-    yield f"data: {json.dumps({'event': 'done', 'session_id': session_id})}\n\n"

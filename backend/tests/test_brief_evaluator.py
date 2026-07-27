@@ -34,4 +34,26 @@ def test_evaluate_completed_brief():
     assert eval_res.exploration_id == exp["exploration_id"]
     assert eval_res.evidence_quality == 0.8
     assert eval_res.source_diversity == pytest.approx(3 / 4.0)
+    assert eval_res.duplication_score == 1.0
     assert eval_res.user_rating == 5
+
+
+def test_duplication_score_is_measured_from_items():
+    from backend.app.db.topics import upsert_topic_profile
+    from backend.app.db.explorations import create_exploration
+
+    topic = upsert_topic_profile({"topic_id": "top_eval_2", "statement": "Test duplicates"})
+    exp = create_exploration(
+        topic_id=topic["topic_id"],
+        mode="show_now",
+        source_selection={"web_search": True},
+    )
+    items = [
+        {"url": "https://example.com/a", "title": "Same story", "score": 0.8},
+        {"url": "https://example.com/a", "title": "Same story syndicated", "score": 0.8},
+        {"url": "https://example.com/b", "title": "Different story", "score": 0.8},
+    ]
+
+    evaluation = evaluate_completed_brief(exp["exploration_id"], items)
+
+    assert evaluation.duplication_score == pytest.approx(0.67)

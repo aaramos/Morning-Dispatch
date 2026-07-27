@@ -1,4 +1,4 @@
-import type { RefinementSession, SourceScope, StrategyPreview } from "./types";
+import type { RefinementSession, ResearchSessionEvent, SourceScope, StrategyPreview } from "./types";
 
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -66,7 +66,8 @@ export type RefinementStreamEvent =
   | { type: "done"; session: RefinementSession; ready: boolean; trigger_build?: boolean }
   | { type: "gmail_candidates" } & GmailCandidatePayload
   | { type: "gmail_approved"; senders: string[] }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+  | ResearchSessionEvent;
 
 export type StrategyStreamEvent =
   | { type: "token"; text: string }
@@ -87,6 +88,8 @@ export type RefinementStreamBody = {
   lookback_hours?: number | null;
   source_scope_touched?: boolean;
   answer?: string;
+  uncertainty_id?: string | null;
+  topic_id?: string | null;
   models?: Record<string, unknown>;
   just_go_now?: boolean;
 };

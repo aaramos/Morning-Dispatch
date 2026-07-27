@@ -16,6 +16,7 @@ import {
 } from "./lib/types";
 import type {
   AdminStatus,
+  AgenticResearchSessionResponse,
   BriefSettingsResponse,
   ConfirmationDraft,
   ConfirmedProfilePayload,
@@ -24,6 +25,8 @@ import type {
   RefinementProgress,
   RefinementProgressPhase,
   RefinementSession,
+  ResearchSessionEvent,
+  ResearchUncertainty,
   SchedulePreset,
   SourceKey,
   SourceStatusResponse,
@@ -51,6 +54,11 @@ import { ConfirmationPanel } from "./components/ConfirmationPanel";
 import { EnableSourceModal } from "./components/EnableSourceModal";
 import { ProgressPanel } from "./components/ProgressPanel";
 import { RefinementPanel } from "./components/RefinementPanel";
+import { AgentActivity } from "./components/research/AgentActivity";
+import type { ActivityItem } from "./components/research/AgentActivity";
+import { ResearchSessionPanel } from "./components/research/ResearchSessionPanel";
+import { StrategyHistory } from "./components/research/StrategyHistory";
+import type { StrategyVersionItem } from "./components/research/StrategyHistory";
 import { SchedulePanel } from "./components/SchedulePanel";
 import {
   briefPath,
@@ -89,6 +97,8 @@ function DispatchApp() {
     if (params.has("refine_exploration") || params.has("refine_topic")) return null;
     return loadActiveConversationDraft();
   });
+  const handledInitialRefineExplorationId = useRef<string | null>(null);
+  const handledInitialRefineTopicId = useRef<string | null>(null);
   const [sourceStatus, setSourceStatus] = useState<SourceStatusResponse | null>(null);
   const [sourceSelection, setSourceSelection] = useState<Record<SourceKey, boolean>>(
     () => restoredConversation?.sourceSelection ?? defaultSourceSelection,
@@ -96,6 +106,17 @@ function DispatchApp() {
   const [statement, setStatement] = useState(() => restoredConversation?.statement ?? loadInterestDraft());
   const [submittedInterest, setSubmittedInterest] = useState(() => restoredConversation?.submittedInterest ?? "");
   const [session, setSession] = useState<RefinementSession | null>(() => restoredConversation?.session ?? null);
+  const [agenticSession, setAgenticSession] = useState<AgenticResearchSessionResponse["session"] | null>(
+    () => restoredConversation?.agenticSession ?? null,
+  );
+  const [agenticUncertainty, setAgenticUncertainty] = useState<ResearchUncertainty | null>(
+    () => restoredConversation?.agenticUncertainty ?? null,
+  );
+  const [agenticBlocker, setAgenticBlocker] = useState<string | null>(
+    () => restoredConversation?.agenticBlocker ?? null,
+  );
+  const [agentActivity, setAgentActivity] = useState<ActivityItem[]>([]);
+  const [strategyVersions, setStrategyVersions] = useState<StrategyVersionItem[]>([]);
   const [answer, setAnswer] = useState(() => restoredConversation?.answer ?? "");
   const [topicProfile, setTopicProfile] = useState<TopicProfileResponse | null>(
     () => restoredConversation?.topicProfile ?? null,
@@ -200,6 +221,7 @@ function DispatchApp() {
     activeInterest
     || draft.scope
     || session?.profile?.statement
+    || String(agenticSession?.profile?.statement || "")
     || topicProfile?.statement
     || ""
   ).trim();
@@ -278,6 +300,9 @@ function DispatchApp() {
       statement,
       submittedInterest,
       session,
+      agenticSession,
+      agenticUncertainty,
+      agenticBlocker,
       answer,
       topicProfile,
       draft,
@@ -287,6 +312,9 @@ function DispatchApp() {
     };
   }, [
     answer,
+    agenticBlocker,
+    agenticSession,
+    agenticUncertainty,
     draft,
     flow,
     foreignRegionsDraft,
@@ -347,6 +375,21 @@ function DispatchApp() {
   useEffect(() => {
     void loadHome();
   }, [loadHome]);
+
+  const loadStrategyVersions = useCallback(async (topicId: string) => {
+    const versions = await api<StrategyVersionItem[]>(
+      `/api/research/topics/${topicId}/strategies`,
+    ).catch(() => []);
+    setStrategyVersions(versions);
+  }, []);
+
+  useEffect(() => {
+    if (!agenticSession?.topic_id) {
+      setStrategyVersions([]);
+      return;
+    }
+    void loadStrategyVersions(agenticSession.topic_id);
+  }, [agenticSession?.topic_id, loadStrategyVersions]);
 
   useEffect(() => {
     if (!backgroundBuild) return;
@@ -452,6 +495,16 @@ function DispatchApp() {
     setDraft((current) => draftWithStickyRecency(session.profile, defaultControls.content_limits, current));
     setForeignRegionsDraft(session.profile.foreign_regions ?? []);
   }, [defaultControls.content_limits, draftWithStickyRecency, session]);
+
+  useEffect(() => {
+    if (!agenticSession) return;
+    const profile = agenticSession.profile as TopicProfile;
+    setDraft((current) => draftWithStickyRecency(profile, defaultControls.content_limits, current));
+    setForeignRegionsDraft(profile.foreign_regions ?? []);
+    setSourceSelection((current) => (
+      mergeSourceSelections(sourceSelectionFromRecord(profile.source_selection), current)
+    ));
+  }, [agenticSession, defaultControls.content_limits, draftWithStickyRecency]);
 
   useEffect(() => {
     if (session || !topicProfile) return;
@@ -679,9 +732,64 @@ function DispatchApp() {
     let ready = false;
     let triggerBuild = false;
     let streamError = "";
+    let agenticDetected = false;
     try {
       await streamRefinement(body, (event) => {
-        if (event.type === "session") {
+        if ("event" in event) {
+          agenticDetected = true;
+          const researchEvent: ResearchSessionEvent = event;
+          liveSessionId = researchEvent.session_id;
+          const activity: ActivityItem = {
+            id: `${researchEvent.event}-${researchEvent.session_id}-${Date.now()}-${Math.random()}`,
+            timestamp: new Date().toISOString(),
+            summary: researchEvent.summary || researchEvent.question || researchEvent.event.replaceAll("_", " "),
+            action_kind: researchEvent.action_kind || researchEvent.event,
+            uncertainty_id: researchEvent.uncertainty_id,
+          };
+          setAgentActivity((current) => [...current, activity]);
+          if (researchEvent.event === "session_started") {
+            setAgenticSession({
+              session_id: researchEvent.session_id,
+              statement: researchEvent.statement || body.statement || "",
+              profile: researchEvent.profile || {},
+              status: researchEvent.status || "active",
+              research_version: 2,
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            });
+            setAgenticBlocker(null);
+          } else if (researchEvent.event === "question_asked") {
+            setAgenticUncertainty({
+              id: researchEvent.uncertainty_id || "",
+              kind: (researchEvent.kind || "subtopic_focus") as ResearchUncertainty["kind"],
+              target: researchEvent.target || "",
+              purpose_key: researchEvent.purpose_key || "",
+              question: researchEvent.question || "",
+              reason: researchEvent.reason || "",
+              expected_information_gain: researchEvent.expected_information_gain ?? 0.5,
+              state: "open",
+            });
+            setAgenticBlocker(null);
+            setFlow("refining");
+            setMessage("Your answer will materially change the research plan");
+          } else if (researchEvent.event === "blocker") {
+            setAgenticBlocker(researchEvent.summary || "The research planner is blocked.");
+            setFlow("refining");
+            setMessage("Research paused");
+          } else if (researchEvent.event === "build_started") {
+            setAgenticUncertainty(null);
+            setAgenticBlocker(null);
+            ready = true;
+            triggerBuild = true;
+          } else if (researchEvent.event === "done" && researchEvent.profile) {
+            setAgenticSession((current) => current ? {
+              ...current,
+              profile: researchEvent.profile || current.profile,
+              status: researchEvent.status || current.status,
+              updated_at: new Date().toISOString(),
+            } : current);
+          }
+        } else if (event.type === "session") {
           liveSessionId = event.session_id;
         } else if (event.type === "token") {
           live += event.text;
@@ -731,6 +839,14 @@ function DispatchApp() {
       throw error;
     }
     endLiveRefinementStream();
+    if (agenticDetected) {
+      if (triggerBuild) {
+        setFlow("confirm");
+        setMessage("Research plan ready; building the brief...");
+        setAutoBuildRequest((value) => value + 1);
+      }
+      return null;
+    }
     if (!finalSession) {
       throw new Error(streamError || "Refinement stream ended unexpectedly");
     }
@@ -741,6 +857,7 @@ function DispatchApp() {
     // messages in order. Merging the two produced out-of-order / duplicated turns
     // (notably for "Build brief", where the optimistic and persisted text differ).
     setSession(resolved);
+    setAgenticSession(null);
     setDraft((current) => draftWithStickyRecency(resolved.profile, defaultControls.content_limits, current));
     setSourceSelection((current) => mergeSourceSelections(sourceSelectionFromRecord(resolved.profile.source_selection), current));
     if (resolved.topic_profile) setTopicProfile(resolved.topic_profile);
@@ -771,6 +888,10 @@ function DispatchApp() {
     setRefinementTargetExplorationId(null);
     setStatement("");
     setSession(null);
+    setAgenticSession(null);
+    setAgenticUncertainty(null);
+    setAgenticBlocker(null);
+    setAgentActivity([]);
     setFlow("refining");
     setBusy(true);
     setMessage("Starting the conversation...");
@@ -800,7 +921,7 @@ function DispatchApp() {
   const answerRefinement = useCallback(async (justGoNow = false, answerOverride?: string) => {
     if (!activeInterest) return;
     const effectiveAnswer = (answerOverride ?? answer).trim();
-    if (!session && !justGoNow && !effectiveAnswer) return;
+    if (!session && !agenticSession && !justGoNow && !effectiveAnswer) return;
     if (!justGoNow && !effectiveAnswer) return;
     if (busy || streaming || activeRefinementTurns.current > 0) {
       if (!justGoNow && effectiveAnswer) {
@@ -817,7 +938,8 @@ function DispatchApp() {
     try {
       await runRefinementStream(
         {
-          session_id: session?.session_id ?? null,
+          session_id: agenticSession?.session_id ?? session?.session_id ?? null,
+          uncertainty_id: agenticUncertainty?.id ?? null,
           statement: activeInterest,
           source_selection: selectedEnabledSources,
           foreign_regions: foreignRegionsDraft,
@@ -839,6 +961,8 @@ function DispatchApp() {
   }, [
     activeInterest,
     answer,
+    agenticSession,
+    agenticUncertainty,
     busy,
     draft.lookback_hours,
     draft.recency_weighting,
@@ -1003,7 +1127,11 @@ function DispatchApp() {
   }
 
   function confirmedProfilePayload(draftOverride: ConfirmationDraft = draft): ConfirmedProfilePayload {
-    const baseProfile = session?.pending_strategy_refinement?.proposed_profile ?? session?.profile ?? topicProfile?.profile;
+    const agenticProfile = agenticSession?.profile as TopicProfile | undefined;
+    const baseProfile = session?.pending_strategy_refinement?.proposed_profile
+      ?? session?.profile
+      ?? agenticProfile
+      ?? topicProfile?.profile;
     const topicId = topicProfile?.topic_id ?? session?.topic_id ?? baseProfile?.topic_id;
     const interest = buildInterest || baseProfile?.statement || "";
     const lookbackHours = draftOverride.recency_weighting === "all_available"
@@ -1011,7 +1139,9 @@ function DispatchApp() {
       : lookbackHoursForConfirmedDraft(baseProfile, draftOverride, defaultControls.lookback_hours);
     return {
       ...(topicId ? { topic_id: topicId } : {}),
-      ...(session?.session_id ? { refinement_session_id: session.session_id } : {}),
+      ...((agenticSession?.session_id || session?.session_id)
+        ? { refinement_session_id: agenticSession?.session_id || session?.session_id }
+        : {}),
       statement: interest,
       scope: draftOverride.scope.trim() || interest,
       depth: draftOverride.depth,
@@ -1128,6 +1258,7 @@ function DispatchApp() {
   async function buildBrief() {
     if (!canBuild) return;
     const buildHasPendingStrategy = Boolean(session?.pending_strategy_refinement);
+    const agenticBuild = Boolean(agenticSession);
     const buildDraft = draft;
     const blocked = firstBlockedSelectedSource(sourceSelection, sourceStatus);
     if (blocked) {
@@ -1144,7 +1275,10 @@ function DispatchApp() {
     let startedExploration: Exploration | null = null;
     try {
       let strategyReady = true;
-      if (!buildHasPendingStrategy) {
+      if (agenticBuild) {
+        strategyReady = true;
+        setStrategyConfirmation("Agentic research plan validated; starting the production build.");
+      } else if (!buildHasPendingStrategy) {
         try {
           strategyReady = await reviewSearchStrategyBeforeBuild(profilePayload);
         } catch (error) {
@@ -1178,6 +1312,9 @@ function DispatchApp() {
       const returnedTopic = (started as { topic_profile?: TopicProfileResponse }).topic_profile;
       if (returnedTopic) setTopicProfile(returnedTopic);
       setSession(null);
+      setAgenticSession(null);
+      setAgenticUncertainty(null);
+      setAgenticBlocker(null);
       setAnswer("");
       startedExploration = started.exploration;
       setExploration(started.exploration);
@@ -1429,6 +1566,10 @@ function DispatchApp() {
     setStatement("");
     setSubmittedInterest("");
     setSession(null);
+    setAgenticSession(null);
+    setAgenticUncertainty(null);
+    setAgenticBlocker(null);
+    setAgentActivity([]);
     setTopicProfile(null);
     setDraft(emptyDraft());
     setExploration(null);
@@ -1640,6 +1781,8 @@ function DispatchApp() {
 
   useEffect(() => {
     if (!initialRefineExplorationId) return;
+    if (handledInitialRefineExplorationId.current === initialRefineExplorationId) return;
+    handledInitialRefineExplorationId.current = initialRefineExplorationId;
     const explorationId = initialRefineExplorationId;
     let cancelled = false;
     setBusy(true);
@@ -1653,16 +1796,6 @@ function DispatchApp() {
       try {
         const target = await api<Exploration>(`/api/explore/explorations/${explorationId}`);
         const topic = await api<TopicProfileResponse>(`/api/explore/topic-profiles/${target.topic_id}`);
-        const nextSession = await api<RefinementSession>("/api/explore/refinement-sessions", {
-          method: "POST",
-          body: JSON.stringify({
-            statement: topic.statement,
-            topic_id: topic.topic_id,
-            revisit: true,
-            source_selection: target.source_selection,
-            models: {},
-          }),
-        });
         if (cancelled) return;
         clearInterestDraft();
         setExploration(target);
@@ -1671,13 +1804,21 @@ function DispatchApp() {
         setSubmittedInterest(topic.statement);
         setStatement("");
         setSourceSelection(sourceSelectionFromRecord(target.source_selection));
-        setSession(nextSession);
+        setSession(null);
+        setAgenticSession(null);
+        setAgenticUncertainty(null);
+        setAgenticBlocker(null);
         recencyOverrideRef.current = null;
-        setDraft(draftFromProfile(nextSession.profile));
+        setDraft(draftFromProfile(topic.profile));
         setAnswer("");
         setBriefHtml("");
-        setFlow(nextSession.status === "finalized" ? "confirm" : "refining");
-        setMessage(nextSession.status === "finalized" ? "Confirm the refined setup" : "Refine the brief before rebuilding");
+        setFlow("refining");
+        await runRefinementStream({
+          statement: topic.statement,
+          topic_id: topic.topic_id,
+          source_selection: target.source_selection,
+          models: {},
+        });
       } catch (error) {
         if (!cancelled) setMessage(errorMessage(error, "Could not load brief to refine"));
       } finally {
@@ -1692,10 +1833,12 @@ function DispatchApp() {
     return () => {
       cancelled = true;
     };
-  }, [initialRefineExplorationId]);
+  }, [initialRefineExplorationId, runRefinementStream]);
 
   useEffect(() => {
     if (!initialRefineTopicId) return;
+    if (handledInitialRefineTopicId.current === initialRefineTopicId) return;
+    handledInitialRefineTopicId.current = initialRefineTopicId;
     const topicId = initialRefineTopicId;
     let cancelled = false;
     setBusy(true);
@@ -1709,16 +1852,6 @@ function DispatchApp() {
       try {
         const topic = await api<TopicProfileResponse>(`/api/explore/topic-profiles/${topicId}`);
         const nextSourceSelection = sourceSelectionFromRecord(topic.profile.source_selection);
-        const nextSession = await api<RefinementSession>("/api/explore/refinement-sessions", {
-          method: "POST",
-          body: JSON.stringify({
-            statement: topic.statement,
-            topic_id: topic.topic_id,
-            revisit: true,
-            source_selection: nextSourceSelection,
-            models: {},
-          }),
-        });
         if (cancelled) return;
         clearInterestDraft();
         setExploration(null);
@@ -1727,13 +1860,21 @@ function DispatchApp() {
         setSubmittedInterest(topic.statement);
         setStatement("");
         setSourceSelection(nextSourceSelection);
-        setSession(nextSession);
+        setSession(null);
+        setAgenticSession(null);
+        setAgenticUncertainty(null);
+        setAgenticBlocker(null);
         recencyOverrideRef.current = null;
-        setDraft(draftFromProfile(nextSession.profile));
+        setDraft(draftFromProfile(topic.profile));
         setAnswer("");
         setBriefHtml("");
-        setFlow(nextSession.status === "finalized" ? "confirm" : "refining");
-        setMessage(nextSession.status === "finalized" ? "Confirm the cloned strategy" : "Refine the cloned strategy");
+        setFlow("refining");
+        await runRefinementStream({
+          statement: topic.statement,
+          topic_id: topic.topic_id,
+          source_selection: nextSourceSelection,
+          models: {},
+        });
       } catch (error) {
         if (!cancelled) setMessage(errorMessage(error, "Could not load cloned strategy"));
       } finally {
@@ -1748,7 +1889,7 @@ function DispatchApp() {
     return () => {
       cancelled = true;
     };
-  }, [initialRefineTopicId]);
+  }, [initialRefineTopicId, runRefinementStream]);
 
   // Retained for the legacy confirmation panel while the unified refinement UI rolls out.
   void strategyStreamingText;
@@ -1791,54 +1932,81 @@ function DispatchApp() {
           ) : null}
 
           {flow === "idle" || flow === "refining" || flow === "confirm" || streaming ? (
-            <RefinementPanel
-              flow={flow === "idle" || flow === "confirm" ? flow : "refining"}
-              session={session}
-              interest={submittedInterest || statement}
-              profile={session?.profile ?? topicProfile?.profile ?? null}
-              draft={draft}
-              foreignRegions={session?.profile.foreign_regions ?? topicProfile?.profile.foreign_regions ?? foreignRegionsDraft}
-              sourceSelection={sourceSelection}
-              answer={answer}
-              busy={busy}
-              streaming={streaming}
-              streamingText={streamingText}
-              refinementProgress={activeRefinementProgress}
-              progressNow={progressNow}
-              gmailCandidates={gmailCandidates}
-              queuedRefinementTurns={queuedRefinementTurns}
-              queuedBuildRequests={queuedBuildRequests}
-              onAnswerChange={setAnswer}
-              onSend={() => void answerRefinement(false)}
-              onGmailApprove={(approvedSenders, instructions) => {
-                let reply = "none";
-                if (!approvedSenders.length) {
-                  setSourceSelection((current) => ({ ...current, gmail: false }));
-                }
-                if (approvedSenders.length) {
-                  reply = `Approved: ${approvedSenders.join(", ")}`;
-                  if (instructions.trim()) {
-                    reply += `\nInstructions: ${instructions.trim()}`;
+            agenticSession ? (
+              <section className="chat-redesign" data-testid="agentic-research-workspace">
+                <ResearchSessionPanel
+                  statement={agenticSession.statement}
+                  uncertainty={agenticUncertainty}
+                  blocker={agenticBlocker}
+                  onSubmitAnswer={(value) => void answerRefinement(false, value)}
+                  onStartBuild={() => void answerRefinement(true)}
+                  onClearBlocker={() => {
+                    setAgenticBlocker(null);
+                    void runRefinementStream({ session_id: agenticSession.session_id });
+                  }}
+                />
+                <AgentActivity items={agentActivity} />
+                <StrategyHistory
+                  versions={strategyVersions}
+                  onRollback={(versionId) => {
+                    if (!agenticSession.topic_id) return;
+                    void api(
+                      `/api/research/topics/${agenticSession.topic_id}/strategies/${versionId}/rollback`,
+                      { method: "POST" },
+                    ).then(() => loadStrategyVersions(agenticSession.topic_id as string));
+                  }}
+                />
+              </section>
+            ) : (
+              <RefinementPanel
+                flow={flow === "idle" || flow === "confirm" ? flow : "refining"}
+                session={session}
+                interest={submittedInterest || statement}
+                profile={session?.profile ?? topicProfile?.profile ?? null}
+                draft={draft}
+                foreignRegions={session?.profile.foreign_regions ?? topicProfile?.profile.foreign_regions ?? foreignRegionsDraft}
+                sourceSelection={sourceSelection}
+                answer={answer}
+                busy={busy}
+                streaming={streaming}
+                streamingText={streamingText}
+                refinementProgress={activeRefinementProgress}
+                progressNow={progressNow}
+                gmailCandidates={gmailCandidates}
+                queuedRefinementTurns={queuedRefinementTurns}
+                queuedBuildRequests={queuedBuildRequests}
+                onAnswerChange={setAnswer}
+                onSend={() => void answerRefinement(false)}
+                onGmailApprove={(approvedSenders, instructions) => {
+                  let reply = "none";
+                  if (!approvedSenders.length) {
+                    setSourceSelection((current) => ({ ...current, gmail: false }));
                   }
-                }
-                void answerRefinement(false, reply);
-              }}
-              statement={statement}
-              onStatementChange={setStatement}
-              onDraftChange={updateDraft}
-              onForeignRegionsChange={updateForeignRegions}
-              sourceStatus={sourceStatus}
-              sourceLocked={sourceLocked}
-              onSourceToggle={updateSource}
-              onSearchQueryEdit={updateSearchQuery}
-              onBuild={requestBuildBrief}
-              onEnsurePodcastTopicId={ensurePodcastTopicId}
-              canSubmitInterest={canSubmitInterest}
-              onSubmitInterest={(event) => {
-                if (event) event.preventDefault();
-                void startFlow();
-              }}
-            />
+                  if (approvedSenders.length) {
+                    reply = `Approved: ${approvedSenders.join(", ")}`;
+                    if (instructions.trim()) {
+                      reply += `\nInstructions: ${instructions.trim()}`;
+                    }
+                  }
+                  void answerRefinement(false, reply);
+                }}
+                statement={statement}
+                onStatementChange={setStatement}
+                onDraftChange={updateDraft}
+                onForeignRegionsChange={updateForeignRegions}
+                sourceStatus={sourceStatus}
+                sourceLocked={sourceLocked}
+                onSourceToggle={updateSource}
+                onSearchQueryEdit={updateSearchQuery}
+                onBuild={requestBuildBrief}
+                onEnsurePodcastTopicId={ensurePodcastTopicId}
+                canSubmitInterest={canSubmitInterest}
+                onSubmitInterest={(event) => {
+                  if (event) event.preventDefault();
+                  void startFlow();
+                }}
+              />
+            )
           ) : null}
 
           {flow === "building" && !exploration ? (
@@ -1928,20 +2096,6 @@ function DispatchApp() {
 
 
 void ConfirmationPanel;
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

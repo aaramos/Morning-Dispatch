@@ -67,7 +67,7 @@ async def test_structural_deduplication_blocks_matching_purpose_key():
         llm_call=mock_llm_paraphrased_repeat,
     )
 
-    # Replan runs max 2 attempts, then defaults to start_build instead of looping or asking duplicate
-    assert calls == 2
+    # Initial proposal plus at most two replans, then proceed without a duplicate.
+    assert calls == 3
     assert action.action_kind == PlannerActionKind.START_BUILD
     assert "proceeding to build" in action.summary.lower()

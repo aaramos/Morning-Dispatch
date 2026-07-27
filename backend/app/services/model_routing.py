@@ -88,25 +88,47 @@ def client_for_agent(
     route = normalized_routes(settings)[agent]
     if os.getenv("PLAYWRIGHT_TEST") == "1":
         class _PlaywrightMockClient:
+            @staticmethod
+            def _payload(prompt: str) -> dict[str, Any]:
+                if "uncertainty_answers" not in prompt:
+                    return {
+                        "action": "ask",
+                        "uncertainty": {
+                            "kind": "depth_preference",
+                            "target": "depth",
+                            "purpose_key": "depth_preference",
+                            "question": "Should this brief favor technical depth or a concise overview?",
+                            "reason": "The answer changes retrieval depth and ranking.",
+                            "expected_information_gain": 0.8,
+                        },
+                        "summary": "One material depth preference remains.",
+                    }
+                return {
+                    "action": "start_build",
+                    "summary": "The request is clear after the structural answer.",
+                }
+
             async def complete_json_with_metrics(self, *, system: str, prompt: str, max_tokens: int = 900):
+                payload = self._payload(prompt)
                 class _Resp:
-                    content = json.dumps({"action": "start_build", "summary": "Clear request proceeding to build"})
+                    content = json.dumps(payload)
                     total_ms = 10
                     prompt_tokens = 50
                     completion_tokens = 20
                     tokens_per_sec = 10.0
-                return _Resp(), {"action": "start_build", "summary": "Clear request proceeding to build"}
+                return _Resp(), payload
 
             async def complete_json(self, *args: Any, **kwargs: Any):
-                return {"action": "start_build", "summary": "Clear request proceeding to build"}
+                return self._payload(str(kwargs.get("prompt") or ""))
 
             async def complete_response(self, *args: Any, **kwargs: Any):
+                payload = self._payload(str(kwargs.get("prompt") or ""))
                 class _Resp:
-                    content = json.dumps({"action": "start_build", "summary": "Clear request proceeding to build"})
+                    content = json.dumps(payload)
                 return _Resp()
 
             async def complete(self, *args: Any, **kwargs: Any):
-                return json.dumps({"action": "start_build", "summary": "Clear request proceeding to build"})
+                return json.dumps(self._payload(str(kwargs.get("prompt") or "")))
 
         return RouteResolution(client=_PlaywrightMockClient(), route={"provider": "local", "model": "mock"}, unavailable_reason=None)
 

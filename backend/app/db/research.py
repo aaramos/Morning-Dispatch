@@ -72,14 +72,15 @@ def save_uncertainty(session_id: str, uncertainty: ResearchUncertainty) -> None:
         conn.execute(
             """
             INSERT OR REPLACE INTO research_uncertainties
-            (uncertainty_id, session_id, kind, target, question, reason, gain, state, answer, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (uncertainty_id, session_id, kind, target, purpose_key, question, reason, gain, state, answer, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uncertainty.id,
                 session_id,
                 uncertainty.kind.value if isinstance(uncertainty.kind, UncertaintyKind) else uncertainty.kind,
                 uncertainty.target,
+                uncertainty.purpose_key,
                 uncertainty.question,
                 uncertainty.reason,
                 uncertainty.expected_information_gain,
@@ -126,8 +127,9 @@ def record_agent_action(session_id: str, action: PlannerAction) -> None:
         conn.execute(
             """
             INSERT INTO agent_actions
-            (action_id, session_id, action_kind, uncertainty_id, delta_json, confidence, summary, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (action_id, session_id, action_kind, uncertainty_id, delta_json, profile_patch_json,
+             metrics_json, confidence, summary, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 action.id or new_id(),
@@ -135,12 +137,61 @@ def record_agent_action(session_id: str, action: PlannerAction) -> None:
                 action.action_kind.value if isinstance(action.action_kind, PlannerActionKind) else action.action_kind,
                 unc_id,
                 delta_str,
+                json.dumps(action.profile_patch, sort_keys=True),
+                json.dumps(action.metrics, sort_keys=True),
                 action.confidence,
                 action.summary,
                 now,
             ),
         )
         conn.commit()
+
+
+def update_research_session(
+    session_id: str,
+    *,
+    profile: Dict[str, Any] | None = None,
+    status: str | None = None,
+) -> Optional[Dict[str, Any]]:
+    existing = get_research_session(session_id)
+    if existing is None:
+        return None
+    next_profile = existing["profile"] if profile is None else profile
+    next_status = existing["status"] if status is None else status
+    now = utc_now()
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE research_sessions
+            SET profile_json = ?, status = ?, updated_at = ?
+            WHERE session_id = ?
+            """,
+            (json.dumps(next_profile, sort_keys=True), next_status, now, session_id),
+        )
+    return get_research_session(session_id)
+
+
+def list_agent_actions(session_id: str) -> List[Dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM agent_actions WHERE session_id = ? ORDER BY created_at, action_id",
+            (session_id,),
+        ).fetchall()
+    return [
+        {
+            "id": row["action_id"],
+            "session_id": row["session_id"],
+            "action_kind": row["action_kind"],
+            "uncertainty_id": row["uncertainty_id"],
+            "strategy_delta": json.loads(row["delta_json"]) if row["delta_json"] else None,
+            "profile_patch": json.loads(row["profile_patch_json"] or "{}"),
+            "metrics": json.loads(row["metrics_json"] or "{}"),
+            "confidence": row["confidence"],
+            "summary": row["summary"],
+            "timestamp": row["created_at"],
+        }
+        for row in rows
+    ]
 
 
 def save_strategy_version(strategy: SearchStrategyVersion) -> None:
@@ -191,6 +242,31 @@ def get_active_strategy_version(topic_id: str) -> Optional[SearchStrategyVersion
         is_active=bool(row["is_active"]),
         deactivated_at=row["deactivated_at"],
     )
+
+
+def list_strategy_versions(topic_id: str) -> List[SearchStrategyVersion]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM strategy_versions
+            WHERE topic_id = ?
+            ORDER BY version_number DESC, created_at DESC
+            """,
+            (topic_id,),
+        ).fetchall()
+    return [
+        SearchStrategyVersion(
+            version_id=row["version_id"],
+            topic_id=row["topic_id"],
+            version_number=row["version_number"],
+            created_at=row["created_at"],
+            profile_snapshot=json.loads(row["profile_json"]),
+            query_configs=json.loads(row["query_configs"]),
+            is_active=bool(row["is_active"]),
+            deactivated_at=row["deactivated_at"],
+        )
+        for row in rows
+    ]
 
 
 def activate_strategy_version(topic_id: str, version_id: str) -> Optional[SearchStrategyVersion]:
@@ -307,3 +383,50 @@ def get_brief_evaluation(exploration_id: str) -> Optional[BriefEvaluation]:
         feedback_reason=row["feedback_reason"],
         evaluated_at=row["evaluated_at"],
     )
+
+
+def save_strategy_experiment_result(
+    *,
+    topic_id: str,
+    champion_version_id: str,
+    challenger_version_id: str,
+    comparison_key: str,
+    champion_score: float,
+    challenger_score: float,
+) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO strategy_experiment_results (
+              experiment_id, topic_id, champion_version_id, challenger_version_id,
+              comparison_key, champion_score, challenger_score, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                new_id(),
+                topic_id,
+                champion_version_id,
+                challenger_version_id,
+                comparison_key,
+                champion_score,
+                challenger_score,
+                utc_now(),
+            ),
+        )
+
+
+def list_strategy_experiment_results(
+    challenger_version_id: str,
+) -> List[Dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM strategy_experiment_results
+            WHERE challenger_version_id = ?
+            ORDER BY created_at, comparison_key
+            """,
+            (challenger_version_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]

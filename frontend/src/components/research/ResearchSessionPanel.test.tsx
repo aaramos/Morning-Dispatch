@@ -31,6 +31,7 @@ describe("ResearchSessionPanel", () => {
           id: "unc_depth_1",
           kind: "depth_preference",
           target: "depth",
+          purpose_key: "depth_preference",
           question: "Would you prefer a deep technical breakdown?",
           reason: "Selects article detail level",
           expected_information_gain: 0.8,

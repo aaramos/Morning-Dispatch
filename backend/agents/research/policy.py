@@ -29,15 +29,35 @@ def apply_strategy_delta(
     new_query_configs = copy.deepcopy(current.query_configs)
 
     user_hard_sources = new_profile.get("user_hard_sources", {})
+    explicit_fields = {
+        str(field)
+        for field in new_profile.get("_explicit_user_fields", [])
+        if isinstance(field, str)
+    }
+    source_field = (
+        "source_selection"
+        if "source_selection" in new_profile
+        else "sources"
+        if "sources" in new_profile
+        else "source_selection"
+    )
+    selected_sources = dict(new_profile.get(source_field) or {})
 
     # Process source adjustments
     for source, enabled in delta.adjust_sources.items():
-        if authority == ChangeAuthority.AGENT and source in user_hard_sources:
+        source_is_hard = (
+            source in user_hard_sources
+            or (
+                source_field in explicit_fields
+                and source in selected_sources
+            )
+        )
+        if authority == ChangeAuthority.AGENT and source_is_hard:
             result.rejected_changes.append(
                 f"Agent cannot modify hard user source constraint: {source}"
             )
             continue
-        new_profile.setdefault("sources", {})[source] = enabled
+        new_profile.setdefault(source_field, {})[source] = enabled
         if authority == ChangeAuthority.USER:
             user_hard_sources[source] = enabled
         result.applied_changes.append(f"Adjusted source {source} to {enabled}")
@@ -54,7 +74,11 @@ def apply_strategy_delta(
     # Process keyword removals
     for kw in delta.remove_keywords:
         existing_kws = new_profile.get("keywords", [])
-        user_hard_keywords = new_profile.get("user_hard_keywords", [])
+        user_hard_keywords = {
+            *new_profile.get("user_hard_keywords", []),
+            *new_profile.get("must_have_terms", []),
+            *new_profile.get("priority_terms", []),
+        }
         if authority == ChangeAuthority.AGENT and kw in user_hard_keywords:
             result.rejected_changes.append(
                 f"Agent cannot remove hard user keyword: {kw}"
@@ -66,6 +90,18 @@ def apply_strategy_delta(
 
     # Process source weight adjustments
     for source, weight in delta.weight_adjustments.items():
+        source_is_hard = (
+            source in user_hard_sources
+            or (
+                source_field in explicit_fields
+                and source in selected_sources
+            )
+        )
+        if authority == ChangeAuthority.AGENT and source_is_hard:
+            result.rejected_changes.append(
+                f"Agent cannot reweight hard user source constraint: {source}"
+            )
+            continue
         new_query_configs.setdefault("source_weights", {})[source] = weight
         result.applied_changes.append(f"Set source weight for {source} to {weight}")
 

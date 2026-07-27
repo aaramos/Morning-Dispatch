@@ -49,7 +49,7 @@ def connect() -> Iterator[sqlite3.Connection]:
         runtime_dir_ensurer = getattr(facade, "ensure_runtime_dirs", ensure_runtime_dirs) if facade else ensure_runtime_dirs
         runtime_dir_ensurer(settings)
         _RUNTIME_DIRS_READY.add(settings.data_dir)
-    connection = sqlite3.connect(settings.database_path)
+    connection = sqlite3.connect(database_path())
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     # The database runs in WAL mode (set at init); these per-connection pragmas
@@ -81,6 +81,7 @@ def init_database() -> None:
         _ensure_inference_metric_status_values(connection)
         _ensure_inference_metric_route_name_column(connection)
         _ensure_research_version_columns(connection)
+        _ensure_agentic_v2_columns(connection)
         _ensure_default_profile(connection)
 
 def _ensure_research_version_columns(connection: sqlite3.Connection) -> None:
@@ -93,10 +94,56 @@ def _ensure_research_version_columns(connection: sqlite3.Connection) -> None:
         try:
             columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table_name})").fetchall()]
             if columns and "research_version" not in columns:
-                connection.execute(f"ALTER TABLE {table_name} ADD COLUMN research_version INTEGER NOT NULL DEFAULT {default_ver}")
+                connection.execute(
+                    f"""
+                    ALTER TABLE {table_name}
+                    ADD COLUMN research_version INTEGER NOT NULL DEFAULT {default_ver}
+                    CHECK(research_version IN (1, 2))
+                    """
+                )
                 connection.execute(f"UPDATE {table_name} SET research_version = {default_ver} WHERE research_version IS NULL")
         except sqlite3.OperationalError:
             pass
+
+
+def _ensure_agentic_v2_columns(connection: sqlite3.Connection) -> None:
+    """Add fields introduced after the initial Agentic 0.2 schema landed."""
+    table_columns = {
+        "research_uncertainties": {
+            "purpose_key": "TEXT NOT NULL DEFAULT ''",
+        },
+        "agent_actions": {
+            "profile_patch_json": "TEXT NOT NULL DEFAULT '{}'",
+            "metrics_json": "TEXT NOT NULL DEFAULT '{}'",
+        },
+    }
+    for table_name, additions in table_columns.items():
+        columns = {
+            str(row["name"])
+            for row in connection.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+        for column_name, definition in additions.items():
+            if column_name not in columns:
+                connection.execute(
+                    f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"
+                )
+    if "purpose_key" in {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(research_uncertainties)").fetchall()
+    }:
+        connection.execute(
+            """
+            UPDATE research_uncertainties
+            SET purpose_key = lower(kind || ':' || target)
+            WHERE purpose_key IS NULL OR trim(purpose_key) = ''
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_research_uncertainties_identity
+            ON research_uncertainties(session_id, kind, target, purpose_key)
+            """
+        )
 
 def _ensure_default_profile(connection: sqlite3.Connection) -> None:
     existing = connection.execute("SELECT id FROM profiles WHERE is_default = 1 LIMIT 1").fetchone()
@@ -265,6 +312,7 @@ def _ensure_explore_tables(connection: sqlite3.Connection) -> None:
           turn_count     INTEGER NOT NULL DEFAULT 0,
           status         TEXT NOT NULL CHECK(status IN ('active','finalized')),
           topic_id       TEXT REFERENCES topic_profiles(topic_id),
+          research_version INTEGER NOT NULL DEFAULT 1 CHECK(research_version IN (1, 2)),
           created_at     TEXT NOT NULL,
           updated_at     TEXT NOT NULL
         ) STRICT;
@@ -278,6 +326,7 @@ def _ensure_explore_tables(connection: sqlite3.Connection) -> None:
           status                 TEXT NOT NULL CHECK(status IN ('queued','running','complete','failed')),
           brief_ref              TEXT,
           emailed                INTEGER NOT NULL DEFAULT 0,
+          research_version       INTEGER NOT NULL DEFAULT 1 CHECK(research_version IN (1, 2)),
           started_at             TEXT NOT NULL,
           finished_at            TEXT,
           deleted_at             TEXT,
@@ -379,6 +428,7 @@ def _ensure_exploration_status_allows_queued(connection: sqlite3.Connection) -> 
           status                 TEXT NOT NULL CHECK(status IN ('queued','running','complete','failed')),
           brief_ref              TEXT,
           emailed                INTEGER NOT NULL DEFAULT 0,
+          research_version       INTEGER NOT NULL DEFAULT 1 CHECK(research_version IN (1, 2)),
           started_at             TEXT NOT NULL,
           finished_at            TEXT,
           deleted_at             TEXT,
@@ -391,12 +441,12 @@ def _ensure_exploration_status_allows_queued(connection: sqlite3.Connection) -> 
         """
         INSERT INTO explorations (
           exploration_id, topic_id, mode, source_selection_json, progress_json,
-          status, brief_ref, emailed, started_at, finished_at, deleted_at,
+          status, brief_ref, emailed, research_version, started_at, finished_at, deleted_at,
           delete_after, purged_at
         )
         SELECT
           exploration_id, topic_id, mode, source_selection_json,
-          COALESCE(progress_json, '{}'), status, brief_ref, emailed, started_at,
+          COALESCE(progress_json, '{}'), status, brief_ref, emailed, 1, started_at,
           finished_at, deleted_at, delete_after, purged_at
         FROM explorations_old
         """

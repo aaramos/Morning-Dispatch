@@ -19,10 +19,19 @@ def setup_db(tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_missing_model_returns_report_blocker():
+async def test_missing_model_returns_report_blocker(monkeypatch):
     from backend.app.db.research import create_research_session
     session = create_research_session("Test statement", {})
 
+    from backend.app.services.model_routing import RouteResolution
+    monkeypatch.setattr(
+        "backend.app.services.model_routing.client_for_agent",
+        lambda *_args, **_kwargs: RouteResolution(
+            client=None,
+            route={"provider": "local", "model": None},
+            unavailable_reason="not configured",
+        ),
+    )
     action = await plan_next_action(
         session_id=session["session_id"],
         statement="Test statement",
@@ -52,7 +61,8 @@ async def test_model_exception_returns_report_blocker():
     )
 
     assert action.action_kind == PlannerActionKind.REPORT_BLOCKER
-    assert "timeout" in action.summary.lower()
+    assert "model request failed" in action.summary.lower()
+    assert "timeout" not in action.summary.lower()
 
 
 @pytest.mark.anyio
@@ -72,4 +82,4 @@ async def test_unrepairable_invalid_json_returns_report_blocker():
     )
 
     assert action.action_kind == PlannerActionKind.REPORT_BLOCKER
-    assert "failed" in action.summary.lower()
+    assert "invalid plan" in action.summary.lower()

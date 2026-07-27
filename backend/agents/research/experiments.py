@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 from backend.agents.research.types import BriefEvaluation, SearchStrategyVersion
-from backend.app.db.research import activate_strategy_version, save_strategy_version
+from backend.app.db.research import (
+    activate_strategy_version,
+    list_strategy_experiment_results,
+    save_strategy_experiment_result,
+    save_strategy_version,
+)
 
 
 class StrategyExperimentManager:
@@ -14,22 +19,36 @@ class StrategyExperimentManager:
     def __init__(self) -> None:
         self._champions: Dict[str, SearchStrategyVersion] = {}
         self._challengers: Dict[str, SearchStrategyVersion] = {}
-        self._challenger_evaluations: Dict[str, List[BriefEvaluation]] = {}
 
     def register_champion(self, topic_id: str, strategy: SearchStrategyVersion) -> None:
         self._champions[topic_id] = strategy
+        save_strategy_version(strategy)
 
     def register_challenger(self, topic_id: str, challenger: SearchStrategyVersion) -> None:
         self._challengers[topic_id] = challenger
-        self._challenger_evaluations[challenger.version_id] = []
+        save_strategy_version(challenger)
 
     def get_champion(self, topic_id: str) -> Optional[SearchStrategyVersion]:
         return self._champions.get(topic_id)
 
-    def record_challenger_evaluation(self, topic_id: str, evaluation: BriefEvaluation) -> None:
+    def record_challenger_evaluation(
+        self,
+        topic_id: str,
+        evaluation: BriefEvaluation,
+        *,
+        champion_score: float = 0.70,
+    ) -> None:
         challenger = self._challengers.get(topic_id)
-        if challenger and challenger.version_id in self._challenger_evaluations:
-            self._challenger_evaluations[challenger.version_id].append(evaluation)
+        champion = self._champions.get(topic_id)
+        if challenger and champion:
+            save_strategy_experiment_result(
+                topic_id=topic_id,
+                champion_version_id=champion.version_id,
+                challenger_version_id=challenger.version_id,
+                comparison_key=evaluation.exploration_id,
+                champion_score=champion_score,
+                challenger_score=evaluation.evidence_quality,
+            )
 
     def evaluate_challenger_promotion(
         self,
@@ -42,14 +61,21 @@ class StrategyExperimentManager:
         if not challenger:
             return False, None
 
-        evals = self._challenger_evaluations.get(challenger.version_id, [])
-        if len(evals) < min_evaluations:
+        comparisons = list_strategy_experiment_results(challenger.version_id)
+        if len(comparisons) < min_evaluations:
             return False, None
 
-        scores = [e.evidence_quality for e in evals[-min_evaluations:]]
-        avg_challenger = sum(scores) / len(scores)
+        recent = comparisons[-min_evaluations:]
+        if any(
+            row["champion_version_id"] != self._champions[topic_id].version_id
+            for row in recent
+        ):
+            return False, None
+        avg_challenger = sum(float(row["challenger_score"]) for row in recent) / len(recent)
+        persisted_champion_avg = sum(float(row["champion_score"]) for row in recent) / len(recent)
+        required_champion_score = max(champion_avg_score, persisted_champion_avg)
 
-        if avg_challenger >= champion_avg_score + 0.05:
+        if avg_challenger >= required_champion_score + 0.05:
             # Promote challenger to champion while retaining reversible previous champion version
             previous_champion = self._champions.get(topic_id)
             if previous_champion:

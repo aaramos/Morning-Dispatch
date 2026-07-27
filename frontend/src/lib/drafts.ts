@@ -1,7 +1,9 @@
 import type {
   ConfirmationDraft,
   FlowState,
+  AgenticResearchSessionResponse,
   RefinementSession,
+  ResearchUncertainty,
   SourceKey,
   TopicProfileResponse,
 } from "./types";
@@ -17,6 +19,9 @@ export type ActiveConversationSnapshot = {
   statement: string;
   submittedInterest: string;
   session: RefinementSession | null;
+  agenticSession?: AgenticResearchSessionResponse["session"] | null;
+  agenticUncertainty?: ResearchUncertainty | null;
+  agenticBlocker?: string | null;
   answer: string;
   topicProfile: TopicProfileResponse | null;
   draft: ConfirmationDraft;
@@ -89,6 +94,9 @@ export function loadActiveConversationDraft(): ActiveConversationSnapshot | null
       statement: typeof payload.statement === "string" ? payload.statement : "",
       submittedInterest: typeof payload.submittedInterest === "string" ? payload.submittedInterest : "",
       session: payload.session ?? null,
+      agenticSession: payload.agenticSession ?? null,
+      agenticUncertainty: payload.agenticUncertainty ?? null,
+      agenticBlocker: typeof payload.agenticBlocker === "string" ? payload.agenticBlocker : null,
       answer: typeof payload.answer === "string" ? payload.answer : "",
       topicProfile: payload.topicProfile ?? null,
       draft: payload.draft,
