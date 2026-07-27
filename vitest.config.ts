@@ -6,5 +6,6 @@ export default defineConfig({
   test: {
     environment: "happy-dom",
     globals: true,
+    include: ["frontend/src/**/*.{test,spec}.{ts,tsx}"],
   },
 });

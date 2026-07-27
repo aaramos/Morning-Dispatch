@@ -5,7 +5,6 @@ from __future__ import annotations
 import sqlite3
 import pytest
 from backend.app.db.core import init_database
-from backend.app.db.explorations import create_exploration, get_exploration
 from backend.app.db.topics import create_refinement_session as start_legacy_session, get_refinement_session as get_legacy_session
 from backend.app.db.research import create_research_session, get_research_session
 

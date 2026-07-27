@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import React from "react";
-import { RefinementPanel } from "./RefinementPanel";
+import { ResearchSessionPanel } from "./ResearchSessionPanel";
 
 describe("RefinementPanel Component", () => {
   it("renders version 2 research session panel when session version is 2", () => {
@@ -24,10 +24,10 @@ describe("RefinementPanel Component", () => {
     };
 
     render(
-      <RefinementPanel
-        sessionResponse={v2Session}
-        onStartBuild={() => {}}
+      <ResearchSessionPanel
+        statement={v2Session.session.statement}
         onSubmitAnswer={() => {}}
+        onStartBuild={() => {}}
       />
     );
 

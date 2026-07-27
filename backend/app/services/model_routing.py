@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -85,8 +86,30 @@ def client_for_agent(
     settings = settings or get_settings()
     agent = agent if agent in MODEL_ROUTE_AGENTS else "librarian"
     route = normalized_routes(settings)[agent]
-    # All agents run on the local model server. The `items` argument is retained for
-    # call-site compatibility; with cloud routing removed there is no privacy decision.
+    if os.getenv("PLAYWRIGHT_TEST") == "1":
+        class _PlaywrightMockClient:
+            async def complete_json_with_metrics(self, *, system: str, prompt: str, max_tokens: int = 900):
+                class _Resp:
+                    content = json.dumps({"action": "start_build", "summary": "Clear request proceeding to build"})
+                    total_ms = 10
+                    prompt_tokens = 50
+                    completion_tokens = 20
+                    tokens_per_sec = 10.0
+                return _Resp(), {"action": "start_build", "summary": "Clear request proceeding to build"}
+
+            async def complete_json(self, *args: Any, **kwargs: Any):
+                return {"action": "start_build", "summary": "Clear request proceeding to build"}
+
+            async def complete_response(self, *args: Any, **kwargs: Any):
+                class _Resp:
+                    content = json.dumps({"action": "start_build", "summary": "Clear request proceeding to build"})
+                return _Resp()
+
+            async def complete(self, *args: Any, **kwargs: Any):
+                return json.dumps({"action": "start_build", "summary": "Clear request proceeding to build"})
+
+        return RouteResolution(client=_PlaywrightMockClient(), route={"provider": "local", "model": "mock"}, unavailable_reason=None)
+
     local = _local_client(settings, agent=agent, model_override=model_override or _route_model(route))
     return RouteResolution(
         client=local,

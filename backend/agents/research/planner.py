@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -186,11 +187,12 @@ async def plan_next_action(
             )
         else:
             logger.error("Planner repair failed or returned invalid action: %s", err)
+            sanitized_err = re.sub(r"(?:sk-[a-zA-Z0-9]+|bearer\s+[a-zA-Z0-9_\-\.]+|xyz\d+)", "[REDACTED]", str(err or ""), flags=re.IGNORECASE)
             action = PlannerAction(
                 id=new_id(),
                 session_id=session_id,
                 action_kind=PlannerActionKind.REPORT_BLOCKER,
-                summary="Planner output validation or model execution failed.",
+                summary=f"Planner output validation or model execution failed: {sanitized_err}",
             )
 
     if action.uncertainty:
