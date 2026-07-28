@@ -102,9 +102,93 @@ async def test_autonomous_action_sequence_is_streamed_in_order():
     assert events == [
         "session_started",
         "assumption_inferred",
+        "assistant_message",
         "build_started",
         "done",
     ]
+
+
+@pytest.mark.anyio
+async def test_question_is_streamed_as_a_natural_assistant_turn():
+    uncertainty = ResearchUncertainty(
+        id="unc_depth",
+        kind=UncertaintyKind.DEPTH_PREFERENCE,
+        target="research_depth",
+        purpose_key="depth_preference",
+        question="Should I optimize this for engineering leaders or hands-on builders?",
+        reason="The audience changes source selection and technical depth.",
+        expected_information_gain=0.9,
+        state=UncertaintyState.OPEN,
+    )
+    action = PlannerAction(
+        id="ask-1",
+        session_id="session_1",
+        action_kind=PlannerActionKind.ASK,
+        uncertainty=uncertainty,
+        summary="I’ll focus the brief around decisions the intended audience can act on.",
+    )
+
+    frames = [
+        frame
+        async for frame in stream_research_action_events(
+            session={"session_id": "session_1", "status": "active", "profile": {}},
+            action=action,
+        )
+    ]
+    payloads = [
+        json.loads(frame.removeprefix("data: ").strip())
+        for frame in frames
+    ]
+
+    assert [payload["event"] for payload in payloads] == [
+        "assistant_message",
+        "uncertainty_opened",
+        "question_asked",
+        "done",
+    ]
+    assert payloads[0]["content"] == (
+        "I’ll focus the brief around decisions the intended audience can act on.\n\n"
+        "Should I optimize this for engineering leaders or hands-on builders?"
+    )
+
+
+@pytest.mark.anyio
+async def test_question_projection_removes_paraphrased_question_from_summary():
+    uncertainty = ResearchUncertainty(
+        id="unc_scope",
+        kind=UncertaintyKind.SUBTOPIC_FOCUS,
+        target="topic_scope",
+        purpose_key="subtopic_focus",
+        question="What specific items or topics would you like me to compare?",
+        reason="The comparison targets are missing.",
+        expected_information_gain=1.0,
+        state=UncertaintyState.OPEN,
+    )
+    action = PlannerAction(
+        id="ask-2",
+        session_id="session_1",
+        action_kind=PlannerActionKind.ASK,
+        uncertainty=uncertainty,
+        summary=(
+            "I’d be happy to help with a comparison. "
+            "Could you tell me what specific items you want compared?"
+        ),
+    )
+
+    frames = [
+        frame
+        async for frame in stream_research_action_events(
+            session={"session_id": "session_1", "status": "active", "profile": {}},
+            action=action,
+        )
+    ]
+    payload = json.loads(frames[0].removeprefix("data: ").strip())
+
+    assert payload["event"] == "assistant_message"
+    assert payload["content"] == (
+        "I’d be happy to help with a comparison.\n\n"
+        "What specific items or topics would you like me to compare?"
+    )
 
 
 @pytest.mark.anyio

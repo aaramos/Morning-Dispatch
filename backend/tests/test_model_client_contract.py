@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import pytest
-from backend.agents.research.planner import plan_next_action
+from backend.agents.research.planner import plan_next_action, planner_response_schema
 from backend.agents.research.types import PlannerActionKind
 from backend.app.db.database import init_database
 from backend.app.db.research import create_research_session
@@ -35,6 +35,7 @@ async def test_planner_model_routing_uses_keyword_contract(monkeypatch):
             prompt: str,
             max_tokens: int = 900,
             json_mode: bool = True,
+            response_schema: dict | None = None,
         ):
             calls.append(
                 {
@@ -42,10 +43,15 @@ async def test_planner_model_routing_uses_keyword_contract(monkeypatch):
                     "prompt": prompt,
                     "max_tokens": max_tokens,
                     "json_mode": json_mode,
+                    "response_schema": response_schema,
                 }
             )
             class FakeResp:
-                content = json.dumps({"action": "start_build", "summary": "Proceeding to build"})
+                content = json.dumps({
+                    "action": "start_build",
+                    "confidence": 0.95,
+                    "summary": "I have what I need, so I’m starting the research now.",
+                })
                 total_ms = 120
                 prompt_tokens = 45
                 completion_tokens = 25
@@ -68,6 +74,8 @@ async def test_planner_model_routing_uses_keyword_contract(monkeypatch):
     assert calls[0]["system"] != ""
     assert "Research Statement: AI research topic" in calls[0]["prompt"]
     assert calls[0]["json_mode"] is True
+    assert calls[0]["response_schema"] == planner_response_schema()
+    assert len(calls[0]["response_schema"]["oneOf"]) == len(PlannerActionKind)
     assert action.action_kind == PlannerActionKind.START_BUILD
 
 
@@ -106,6 +114,7 @@ async def test_production_client_malformed_json_gets_one_repair(monkeypatch):
             prompt: str,
             max_tokens: int,
             json_mode: bool,
+            response_schema: dict | None = None,
         ):
             nonlocal calls
             calls += 1
@@ -114,7 +123,11 @@ async def test_production_client_malformed_json_gets_one_repair(monkeypatch):
                 content = (
                     "not valid JSON"
                     if calls == 1
-                    else json.dumps({"action": "start_build", "summary": "Repaired"})
+                    else json.dumps({
+                        "action": "start_build",
+                        "confidence": 0.9,
+                        "summary": "I repaired the plan and can begin the research.",
+                    })
                 )
                 total_ms = 10
                 prompt_tokens = 5
@@ -142,3 +155,19 @@ async def test_production_client_malformed_json_gets_one_repair(monkeypatch):
     assert action.action_kind == PlannerActionKind.START_BUILD
     assert calls == 2
     assert action.metrics["repairs"] == 1
+
+
+def test_planner_schema_prevents_cross_action_payloads():
+    branches = {
+        branch["properties"]["action"]["const"]: branch
+        for branch in planner_response_schema()["oneOf"]
+    }
+
+    assert branches["start_build"]["additionalProperties"] is False
+    assert set(branches["start_build"]["properties"]) == {
+        "action",
+        "confidence",
+        "summary",
+    }
+    assert "profile_patch" in branches["infer"]["required"]
+    assert "uncertainty" in branches["ask"]["required"]

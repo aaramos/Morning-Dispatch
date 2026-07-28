@@ -64,25 +64,28 @@ test("uses the canonical V2 interview facade and triggers the normal build UI", 
   await previewVersion.click();
   await expect(previewVersion).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("heading", { name: "Research pulse" })).toBeVisible();
-
-  const webSource = page.getByRole("button", { name: "🌐 Web" });
-  // Wait for source-status hydration. Clicking while status is still null
-  // toggles the default Web selection off instead of selecting it.
-  await expect(webSource).toHaveAttribute("aria-pressed", "true");
-  await page.getByPlaceholder("Describe what you're interested in?").fill(
+  await expect(
+    page.getByRole("listitem").filter({ hasText: "Web" }).getByText("Ready"),
+  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "What should Dispatch research?" })).toBeVisible();
+  await page.getByLabel("Research request").fill(
     "Open-source AI agent frameworks",
   );
-  await page.getByRole("button", { name: "Submit" }).click();
+  await page.getByRole("button", { name: "Start conversation" }).click();
 
   await expect(page.getByTestId("agentic-research-workspace")).toBeVisible();
   const workspace = page.getByTestId("agentic-research-workspace");
-  await expect(workspace.getByRole("heading", { name: "Agentic Research Session" })).toBeVisible();
-  await expect(workspace.getByRole("heading", { name: "What I understand" })).toBeVisible();
+  await expect(workspace.getByRole("heading", { name: "Conversation with Dispatch" })).toBeVisible();
+  await expect(workspace.getByText("Open-source AI agent frameworks")).toBeVisible();
+  await expect(
+    workspace.getByText("Should this brief favor technical depth or a concise overview?"),
+  ).toBeVisible();
+  await expect(workspace.getByLabel("Current interpretation")).toBeHidden();
+  await workspace.getByText("Review or adjust what Dispatch inferred").click();
   await workspace.getByLabel("Current interpretation").fill("Production-grade agent framework reliability");
   await workspace.getByLabel("Must include").fill("evaluation harnesses");
-  await expect(page.getByText("Should this brief favor technical depth or a concise overview?")).toBeVisible();
-  await page.getByPlaceholder("Type your response...").fill("Favor technical depth.");
-  await page.getByRole("button", { name: "Submit Answer" }).click();
+  await page.getByPlaceholder("Reply naturally…").fill("Favor technical depth.");
+  await page.getByRole("button", { name: "Send" }).click();
   await expect.poll(() => buildPayload).not.toBeNull();
   expect(String(buildPayload?.refinement_session_id || "")).not.toEqual("");
   expect(buildPayload?.research_version).toBe(2);
@@ -109,18 +112,14 @@ test("shows a retryable V2 blocker when startup fails before session creation", 
     "aria-pressed",
     "true",
   );
-  await expect(page.getByRole("button", { name: "🌐 Web" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await page.getByPlaceholder("Describe what you're interested in?").fill(
+  await page.getByLabel("Research request").fill(
     "A V2 request that encounters an outage",
   );
-  await page.getByRole("button", { name: "Submit" }).click();
+  await page.getByRole("button", { name: "Start conversation" }).click();
 
   const workspace = page.getByTestId("agentic-research-workspace");
   await expect(workspace).toBeVisible();
-  await expect(workspace.getByRole("alert")).toContainText("The V2 planner could not start.");
+  await expect(workspace.getByRole("alert")).toContainText("No fallback question was substituted.");
   await expect(
     workspace.getByText("The V2 planner could not start.").first(),
   ).toBeVisible();
@@ -159,6 +158,14 @@ test("starts a clear V2 request without rendering an interview question", async 
           statement: profile.statement,
           status: "active",
           profile,
+        },
+        {
+          event: "assistant_message",
+          session_id: "clear-session",
+          research_version: 2,
+          action_kind: "start_build",
+          message_id: "clear-build-message",
+          content: "I understand the request and have enough detail to begin the research.",
         },
         {
           event: "build_started",
@@ -205,16 +212,12 @@ test("starts a clear V2 request without rendering an interview question", async 
 
   await page.goto("/");
   await page.getByRole("button", { name: /V2 Preview/i }).click();
-  await expect(page.getByRole("button", { name: "🌐 Web" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await page.getByPlaceholder("Describe what you're interested in?").fill(profile.statement);
-  await page.getByRole("button", { name: "Submit" }).click();
+  await page.getByLabel("Research request").fill(profile.statement);
+  await page.getByRole("button", { name: "Start conversation" }).click();
 
   await expect.poll(() => buildPayload).not.toBeNull();
   await expect(page.getByText(/answer will materially change/i)).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Submit Answer" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Send" })).toHaveCount(0);
   expect(buildPayload?.refinement_session_id).toBe("clear-session");
   expect(buildPayload?.research_version).toBe(2);
 });
@@ -333,14 +336,10 @@ test("keeps V2 selected and retries a failed build as V2", async ({ page }) => {
 
   await page.goto("/");
   await page.getByRole("button", { name: /V2 Preview/i }).click();
-  await expect(page.getByRole("button", { name: "🌐 Web" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await page.getByPlaceholder("Describe what you're interested in?").fill(
+  await page.getByLabel("Research request").fill(
     profile.statement,
   );
-  await page.getByRole("button", { name: "Submit" }).click();
+  await page.getByRole("button", { name: "Start conversation" }).click();
 
   const blocker = page.getByRole("alert").filter({ hasText: "V2 build paused" });
   await expect(blocker).toContainText(
@@ -428,6 +427,14 @@ test("does not render a paraphrased duplicate uncertainty on the next V2 turn", 
             profile,
           },
           {
+            event: "assistant_message",
+            session_id: "dedupe-session",
+            research_version: 2,
+            action_kind: "ask",
+            message_id: "depth-question-message",
+            content: "I can tune this for a technical or concise audience.\n\nShould the brief favor technical depth or a concise overview?",
+          },
+          {
             event: "question_asked",
             session_id: "dedupe-session",
             research_version: 2,
@@ -457,6 +464,14 @@ test("does not render a paraphrased duplicate uncertainty on the next V2 turn", 
             uncertainty_id: "different-id-same-purpose",
             summary: "A paraphrased duplicate uncertainty was blocked.",
             profile: { ...profile, depth: "technical" },
+          },
+          {
+            event: "assistant_message",
+            session_id: "dedupe-session",
+            research_version: 2,
+            action_kind: "start_build",
+            message_id: "dedupe-build-message",
+            content: "I’ve incorporated the technical-depth preference and can start the research.",
           },
           {
             event: "build_started",
@@ -500,20 +515,16 @@ test("does not render a paraphrased duplicate uncertainty on the next V2 turn", 
 
   await page.goto("/");
   await page.getByRole("button", { name: /V2 Preview/i }).click();
-  await expect(page.getByRole("button", { name: "🌐 Web" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await page.getByPlaceholder("Describe what you're interested in?").fill(profile.statement);
-  await page.getByRole("button", { name: "Submit" }).click();
+  await page.getByLabel("Research request").fill(profile.statement);
+  await page.getByRole("button", { name: "Start conversation" }).click();
   await expect(
     page.getByTestId("agentic-research-workspace").getByText(
       "Should the brief favor technical depth or a concise overview?",
     ).first(),
   ).toBeVisible();
 
-  await page.getByPlaceholder("Type your response...").fill("Use technical depth.");
-  await page.getByRole("button", { name: "Submit Answer" }).click();
+  await page.getByPlaceholder("Reply naturally…").fill("Use technical depth.");
+  await page.getByRole("button", { name: "Send" }).click();
 
   await expect.poll(() => buildPayload).not.toBeNull();
   await expect(page.getByText("Which technical depth should it use?")).toHaveCount(0);
@@ -608,6 +619,7 @@ test("rolls back to an exact prior strategy version and refreshes history", asyn
   const history = page.getByRole("region", { name: "Research history" });
   const workspace = page.getByTestId("agentic-research-workspace");
   await expect(workspace).toBeVisible();
+  await workspace.getByText("View agent decisions and strategy history").click();
   await expect(workspace.getByText("Version 2")).toBeVisible();
   await expect(
     workspace.getByRole("button", { name: "Roll back to strategy version 1" }),

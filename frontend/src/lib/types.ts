@@ -839,8 +839,14 @@ export type ResearchUncertainty = {
   answer?: string;
 };
 
+export type AgenticConversationMessage = {
+  id: string;
+  role: "assistant" | "user";
+  content: string;
+};
+
 export type ResearchSessionEvent = {
-  event: "session_started" | "assumption_inferred" | "uncertainty_opened" | "question_asked" | "question_answered" | "question_blocked_duplicate" | "strategy_revised" | "probe_started" | "build_started" | "blocker" | "done";
+  event: "session_started" | "assistant_message" | "assumption_inferred" | "uncertainty_opened" | "question_asked" | "question_answered" | "question_blocked_duplicate" | "strategy_revised" | "probe_started" | "build_started" | "blocker" | "done";
   session_id: string;
   research_version: 2;
   statement?: string;
@@ -855,6 +861,8 @@ export type ResearchSessionEvent = {
   expected_information_gain?: number;
   profile?: Record<string, unknown>;
   summary?: string;
+  message_id?: string;
+  content?: string;
 };
 
 export type AgentActivityRecord = {

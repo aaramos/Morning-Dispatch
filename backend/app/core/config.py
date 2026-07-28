@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DEFAULT_LIBRARIAN_MODEL = "Gemma4-MTP-26B-8Bit"
+DEFAULT_LIBRARIAN_MODEL = "Qwen3.6-27B-MLX-8bit"
 DEFAULT_LIBRARIAN_MODEL_MAX_ITEMS = 250
 DEFAULT_MODEL_TIMEOUT_SECONDS = 90.0
 DEFAULT_SCHEDULER_DAILY_RUN_TIME = "05:00"

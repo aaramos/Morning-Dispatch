@@ -19,6 +19,8 @@ _ALLOWED_FIELDS = {
     "research_version",
     "timestamp",
     "summary",
+    "content",
+    "message_id",
     "statement",
     "status",
     "action_kind",
@@ -73,7 +75,16 @@ def sanitize_research_event(
         if key not in data or data[key] is None:
             continue
         value = data[key]
-        if key in {"summary", "statement", "question", "reason", "target", "purpose_key"}:
+        if key in {
+            "summary",
+            "content",
+            "message_id",
+            "statement",
+            "question",
+            "reason",
+            "target",
+            "purpose_key",
+        }:
             sanitized[key] = _safe_text(value)
         elif key == "profile":
             sanitized[key] = _safe_profile_value(value) if isinstance(value, dict) else {}

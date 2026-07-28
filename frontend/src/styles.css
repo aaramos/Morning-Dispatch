@@ -2624,6 +2624,11 @@ label {
   align-items: stretch;
   min-height: 540px;
 }
+.chat-redesign.agentic-chat-redesign {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  min-height: 0;
+}
 @media (max-width: 920px) {
   .chat-redesign { grid-template-columns: 1fr; }
   .chat-plan { order: -1; }
@@ -2812,6 +2817,89 @@ label {
 }
 
 /* ===== Agentic research workspace ===== */
+.agentic-start-panel {
+  display: grid;
+  gap: 24px;
+  max-width: 780px;
+  margin: 52px auto 0;
+  padding: 34px;
+  border: 1px solid var(--border-color);
+  border-radius: 18px;
+  background: #fff;
+}
+.agentic-start-copy {
+  display: grid;
+  gap: 9px;
+}
+.agentic-start-copy h1 {
+  margin: 0;
+  color: #24231f;
+  font-size: clamp(1.75rem, 4vw, 2.5rem);
+  letter-spacing: -0.035em;
+}
+.agentic-start-copy > p:last-child {
+  max-width: 640px;
+  margin: 0;
+  color: #6d6a62;
+  line-height: 1.55;
+}
+.agentic-start-eyebrow {
+  margin: 0;
+  color: #2d7246;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+.agentic-start-composer {
+  display: grid;
+  gap: 12px;
+}
+.agentic-start-composer textarea {
+  width: 100%;
+  min-height: 140px;
+  resize: vertical;
+  border: 1px solid #cfcdc4;
+  border-radius: 13px;
+  padding: 15px 16px;
+  background: #fcfbf7;
+  color: #262522;
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.agentic-start-composer textarea:focus,
+.research-reply-composer input:focus {
+  border-color: #57846a;
+  outline: 3px solid rgb(45 114 70 / 12%);
+}
+.agentic-start-submit {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  align-items: center;
+}
+.agentic-start-submit span {
+  color: #77746c;
+  font-size: 0.75rem;
+}
+.agentic-start-submit button,
+.research-reply-composer button {
+  border: 0;
+  border-radius: 9px;
+  padding: 10px 15px;
+  background: #2d7246;
+  color: #fff;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 750;
+  cursor: pointer;
+}
+.agentic-start-submit button:disabled,
+.research-reply-composer button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
 .research-session-panel,
 .agent-activity,
 .strategy-history {
@@ -2823,7 +2911,101 @@ label {
 .research-session-panel {
   display: grid;
   gap: 20px;
+  width: min(100%, 780px);
+  max-width: 780px;
+  margin: 0 auto;
   padding: 22px;
+}
+.research-conversation-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  align-items: flex-start;
+}
+.research-conversation-heading p {
+  margin: 0 0 4px;
+  color: #2d7246;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.research-conversation-heading h2 {
+  margin: 0;
+  color: #262522;
+  font-size: 1.15rem;
+}
+.research-conversation-heading .status-pill {
+  border-radius: 999px;
+  padding: 5px 9px;
+  background: #efeee8;
+  color: #615e56;
+  font-size: 0.68rem;
+  font-weight: 750;
+}
+.research-conversation-heading .status-pill.working {
+  background: #edf5ef;
+  color: #2d7246;
+}
+.research-conversation {
+  display: grid;
+  gap: 15px;
+  min-height: 180px;
+  padding: 18px;
+  border: 1px solid #e2e0d8;
+  border-radius: 13px;
+  background: #faf9f5;
+}
+.research-conversation .chat-bubble2 p {
+  white-space: pre-wrap;
+}
+.research-reply-composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+}
+.research-reply-composer input {
+  width: 100%;
+  border: 1px solid #d1cfc6;
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: #fff;
+  color: #262522;
+  font: inherit;
+}
+.research-assumptions,
+.research-agent-details {
+  border: 1px solid #dedcd4;
+  border-radius: 11px;
+  background: #faf9f5;
+}
+.research-assumptions > summary,
+.research-agent-details > summary {
+  padding: 12px 14px;
+  color: #656259;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.research-assumptions[open] > summary,
+.research-agent-details[open] > summary {
+  border-bottom: 1px solid #dedcd4;
+}
+.research-assumptions .research-interpretation {
+  border: 0;
+  border-radius: 0 0 11px 11px;
+}
+.research-agent-details {
+  display: grid;
+  gap: 12px;
+  width: min(100%, 780px);
+  max-width: 780px;
+  margin: 14px auto 0;
+  padding-bottom: 12px;
+}
+.research-agent-details > .agent-activity,
+.research-agent-details > .strategy-history {
+  margin: 0 12px;
 }
 .research-session-heading h3,
 .research-interpretation h4,
@@ -2909,6 +3091,9 @@ label {
   border: 1px solid #d6a642;
   background: #fff8e6;
   color: #6b4c0b;
+}
+.research-session-blocker span {
+  font-size: 0.78rem;
 }
 .research-session-blocker p,
 .research-question p {

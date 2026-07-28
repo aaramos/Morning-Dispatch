@@ -16,6 +16,7 @@ import {
 } from "./lib/types";
 import type {
   AdminStatus,
+  AgenticConversationMessage,
   AgenticResearchSessionResponse,
   BriefSettingsResponse,
   ConfirmationDraft,
@@ -63,6 +64,7 @@ import { ResearchVersionToggle } from "./components/ResearchVersionToggle";
 import type { ResearchVersion } from "./components/ResearchVersionToggle";
 import { AgentActivity } from "./components/research/AgentActivity";
 import type { ActivityItem } from "./components/research/AgentActivity";
+import { ResearchStartPanel } from "./components/research/ResearchStartPanel";
 import { ResearchSessionPanel } from "./components/research/ResearchSessionPanel";
 import { StrategyHistory } from "./components/research/StrategyHistory";
 import type { StrategyVersionItem } from "./components/research/StrategyHistory";
@@ -119,6 +121,9 @@ function DispatchApp() {
   const [agenticSession, setAgenticSession] = useState<AgenticResearchSessionResponse["session"] | null>(
     () => restoredConversation?.agenticSession ?? null,
   );
+  const [agenticMessages, setAgenticMessages] = useState<AgenticConversationMessage[]>(
+    () => restoredConversation?.agenticMessages ?? [],
+  );
   const [agenticUncertainty, setAgenticUncertainty] = useState<ResearchUncertainty | null>(
     () => restoredConversation?.agenticUncertainty ?? null,
   );
@@ -147,6 +152,19 @@ function DispatchApp() {
           : explicitResearchVersion.current ?? 1
     ),
   );
+  const appendAgenticMessage = useCallback((message: AgenticConversationMessage) => {
+    setAgenticMessages((current) => {
+      if (current.some((item) => item.id === message.id)) return current;
+      const previous = current.at(-1);
+      if (
+        previous?.role === message.role
+        && previous.content.trim() === message.content.trim()
+      ) {
+        return current;
+      }
+      return [...current, message].slice(-40);
+    });
+  }, []);
   const [answer, setAnswer] = useState(() => restoredConversation?.answer ?? "");
   const [topicProfile, setTopicProfile] = useState<TopicProfileResponse | null>(
     () => restoredConversation?.topicProfile ?? null,
@@ -338,6 +356,7 @@ function DispatchApp() {
       submittedInterest,
       session,
       agenticSession,
+      agenticMessages,
       agenticUncertainty,
       agenticBlocker,
       agenticProfileEdits,
@@ -354,6 +373,7 @@ function DispatchApp() {
     answer,
     agentActivity,
     agenticBlocker,
+    agenticMessages,
     agenticProfileEdits,
     agenticSession,
     agenticUncertainty,
@@ -549,6 +569,7 @@ function DispatchApp() {
       setSubmittedInterest("");
       setSession(null);
       setAgenticSession(null);
+      setAgenticMessages([]);
       setAgenticUncertainty(null);
       setAgenticBlocker(null);
       setTopicProfile(null);
@@ -817,35 +838,51 @@ function DispatchApp() {
           agenticDetected = true;
           const researchEvent: ResearchSessionEvent = event;
           liveSessionId = researchEvent.session_id;
-          const activity: ActivityItem = {
-            id: `${researchEvent.event}-${researchEvent.session_id}-${Date.now()}-${Math.random()}`,
-            timestamp: new Date().toISOString(),
-            summary: researchEvent.summary || researchEvent.question || researchEvent.event.replaceAll("_", " "),
-            action_kind: researchEvent.action_kind || researchEvent.event,
-            uncertainty_id: researchEvent.uncertainty_id,
-          };
-          setAgentActivity((current) => {
-            const previous = current.at(-1);
-            if (
-              previous?.action_kind === activity.action_kind
-              && previous.uncertainty_id === activity.uncertainty_id
-              && previous.summary === activity.summary
-            ) {
-              return current;
-            }
-            return [...current, activity].slice(-100);
-          });
+          if (researchEvent.event !== "assistant_message") {
+            const activity: ActivityItem = {
+              id: `${researchEvent.event}-${researchEvent.session_id}-${Date.now()}-${Math.random()}`,
+              timestamp: new Date().toISOString(),
+              summary: researchEvent.summary || researchEvent.question || researchEvent.event.replaceAll("_", " "),
+              action_kind: researchEvent.action_kind || researchEvent.event,
+              uncertainty_id: researchEvent.uncertainty_id,
+            };
+            setAgentActivity((current) => {
+              const previous = current.at(-1);
+              if (
+                previous?.action_kind === activity.action_kind
+                && previous.uncertainty_id === activity.uncertainty_id
+                && previous.summary === activity.summary
+              ) {
+                return current;
+              }
+              return [...current, activity].slice(-100);
+            });
+          }
           if (researchEvent.event === "session_started") {
+            const sessionStatement = researchEvent.statement || body.statement || "";
             setAgenticSession({
               session_id: researchEvent.session_id,
-              statement: researchEvent.statement || body.statement || "",
+              statement: sessionStatement,
               profile: { ...(researchEvent.profile || {}), ...agenticProfileEditsRef.current },
               status: researchEvent.status || "active",
               research_version: 2,
               created_at: new Date().toISOString(),
               updated_at: new Date().toISOString(),
             });
+            if (sessionStatement) {
+              appendAgenticMessage({
+                id: `request-${researchEvent.session_id}`,
+                role: "user",
+                content: sessionStatement,
+              });
+            }
             setAgenticBlocker(null);
+          } else if (researchEvent.event === "assistant_message" && researchEvent.content?.trim()) {
+            appendAgenticMessage({
+              id: researchEvent.message_id || `assistant-${researchEvent.session_id}-${Date.now()}`,
+              role: "assistant",
+              content: researchEvent.content.trim(),
+            });
           } else if (researchEvent.event === "question_asked") {
             setAgenticUncertainty({
               id: researchEvent.uncertainty_id || "",
@@ -861,7 +898,13 @@ function DispatchApp() {
             setFlow("refining");
             setMessage("Your answer will materially change the research plan");
           } else if (researchEvent.event === "blocker") {
-            setAgenticBlocker(researchEvent.summary || "The research planner is blocked.");
+            const blockerSummary = researchEvent.summary || "The research planner is blocked.";
+            appendAgenticMessage({
+              id: `blocker-${researchEvent.session_id}-${Date.now()}`,
+              role: "assistant",
+              content: blockerSummary,
+            });
+            setAgenticBlocker(blockerSummary);
             setFlow("refining");
             setMessage("Research paused");
           } else if (researchEvent.event === "build_started") {
@@ -953,6 +996,7 @@ function DispatchApp() {
     // (notably for "Build brief", where the optimistic and persisted text differ).
     setSession(resolved);
     setAgenticSession(null);
+    setAgenticMessages([]);
     setDraft((current) => draftWithStickyRecency(resolved.profile, defaultControls.content_limits, current));
     setSourceSelection((current) => mergeSourceSelections(sourceSelectionFromRecord(resolved.profile.source_selection), current));
     if (resolved.topic_profile) setTopicProfile(resolved.topic_profile);
@@ -961,7 +1005,13 @@ function DispatchApp() {
     setMessage(triggerBuild ? "Building the brief..." : finalized ? "Confirm the brief setup" : "Your turn");
     if (triggerBuild) setAutoBuildRequest((value) => value + 1);
     return resolved;
-  }, [beginLiveRefinementStream, defaultControls.content_limits, draftWithStickyRecency, endLiveRefinementStream]);
+  }, [
+    appendAgenticMessage,
+    beginLiveRefinementStream,
+    defaultControls.content_limits,
+    draftWithStickyRecency,
+    endLiveRefinementStream,
+  ]);
 
   async function startFlow(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
@@ -984,6 +1034,11 @@ function DispatchApp() {
     setStatement("");
     setSession(null);
     setAgenticSession(null);
+    setAgenticMessages(selectedResearchVersion === 2 ? [{
+      id: `request-pending-${Date.now()}`,
+      role: "user",
+      content: interest,
+    }] : []);
     setAgenticUncertainty(null);
     setAgenticBlocker(null);
     agenticProfileEditsRef.current = {};
@@ -1034,6 +1089,13 @@ function DispatchApp() {
     }
     const pendingAnswer = effectiveAnswer;
     setAnswer("");
+    if (!justGoNow && selectedResearchVersion === 2) {
+      appendAgenticMessage({
+        id: `answer-${agenticSession?.session_id ?? "pending"}-${Date.now()}`,
+        role: "user",
+        content: pendingAnswer,
+      });
+    }
     beginRefinementTurn();
     setMessage(justGoNow ? "Confirming search strategy..." : "Thinking...");
     try {
@@ -1063,6 +1125,7 @@ function DispatchApp() {
   }, [
     activeInterest,
     answer,
+    appendAgenticMessage,
     agenticSession,
     agenticUncertainty,
     busy,
@@ -1434,6 +1497,7 @@ function DispatchApp() {
       }
       setSession(null);
       setAgenticSession(null);
+      setAgenticMessages([]);
       setAgenticUncertainty(null);
       setAgenticBlocker(null);
       setAnswer("");
@@ -1548,6 +1612,7 @@ function DispatchApp() {
       setSourceSelection(sourceSelectionFromRecord(targetExploration.source_selection));
       setSession(null);
       setAgenticSession(null);
+      setAgenticMessages([]);
       setAgenticUncertainty(null);
       setAgenticBlocker(null);
       recencyOverrideRef.current = null;
@@ -1689,6 +1754,7 @@ function DispatchApp() {
     setSubmittedInterest("");
     setSession(null);
     setAgenticSession(null);
+    setAgenticMessages([]);
     setAgenticUncertainty(null);
     setAgenticBlocker(null);
     agenticProfileEditsRef.current = {};
@@ -1958,6 +2024,7 @@ function DispatchApp() {
         setSourceSelection(sourceSelectionFromRecord(target.source_selection));
         setSession(null);
         setAgenticSession(null);
+        setAgenticMessages([]);
         setAgenticUncertainty(null);
         setAgenticBlocker(null);
         recencyOverrideRef.current = null;
@@ -2015,6 +2082,7 @@ function DispatchApp() {
         setSourceSelection(nextSourceSelection);
         setSession(null);
         setAgenticSession(null);
+        setAgenticMessages([]);
         setAgenticUncertainty(null);
         setAgenticBlocker(null);
         recencyOverrideRef.current = null;
@@ -2111,50 +2179,65 @@ function DispatchApp() {
           ) : null}
 
           {flow === "idle" || flow === "refining" || flow === "confirm" || streaming ? (
-            agenticSession || (selectedResearchVersion === 2 && agenticBlocker) ? (
-              <section className="chat-redesign" data-testid="agentic-research-workspace">
-                <ResearchSessionPanel
-                  statement={agenticSession?.statement ?? activeInterest}
-                  profile={agenticSession?.profile as Partial<TopicProfile> | undefined}
-                  onProfileChange={updateAgenticProfile}
-                  uncertainty={agenticUncertainty}
-                  blocker={agenticBlocker}
-                  onSubmitAnswer={(value) => void answerRefinement(false, value)}
-                  onStartBuild={() => void answerRefinement(true)}
-                  blockerActionLabel={agenticSession ? "Resume Session" : "Retry V2"}
-                  onClearBlocker={() => {
-                    setAgenticBlocker(null);
-                    if (agenticSession) {
+            selectedResearchVersion === 2 ? (
+              flow === "idle" && !agenticSession && !agenticBlocker && agenticMessages.length === 0 ? (
+                <ResearchStartPanel
+                  statement={statement}
+                  busy={busy}
+                  onStatementChange={setStatement}
+                  onSubmit={(event) => void startFlow(event)}
+                />
+              ) : (
+                <section className="chat-redesign agentic-chat-redesign" data-testid="agentic-research-workspace">
+                  <ResearchSessionPanel
+                    statement={agenticSession?.statement ?? activeInterest}
+                    messages={agenticMessages}
+                    profile={agenticSession?.profile as Partial<TopicProfile> | undefined}
+                    onProfileChange={updateAgenticProfile}
+                    uncertainty={agenticUncertainty}
+                    blocker={agenticBlocker}
+                    working={busy || streaming}
+                    onSubmitAnswer={(value) => void answerRefinement(false, value)}
+                    blockerActionLabel={agenticSession ? "Retry planner" : "Retry V2"}
+                    onClearBlocker={() => {
+                      setAgenticBlocker(null);
+                      if (agenticSession) {
+                        void runRefinementStream({
+                          session_id: agenticSession.session_id,
+                          research_version: 2,
+                        });
+                        return;
+                      }
                       void runRefinementStream({
-                        session_id: agenticSession.session_id,
                         research_version: 2,
+                        statement: activeInterest,
+                        source_selection: selectedEnabledSources,
+                        foreign_regions: foreignRegionsDraft,
+                        recency_weighting: draft.recency_weighting,
+                        lookback_hours: draft.lookback_hours,
+                        source_scope_touched: draft.sourceScopeTouched === true,
+                        models: {},
                       });
-                      return;
-                    }
-                    void runRefinementStream({
-                      research_version: 2,
-                      statement: activeInterest,
-                      source_selection: selectedEnabledSources,
-                      foreign_regions: foreignRegionsDraft,
-                      recency_weighting: draft.recency_weighting,
-                      lookback_hours: draft.lookback_hours,
-                      source_scope_touched: draft.sourceScopeTouched === true,
-                      models: {},
-                    });
-                  }}
-                />
-                <AgentActivity items={agentActivity} />
-                <StrategyHistory
-                  versions={strategyVersions}
-                  onRollback={(versionId) => {
-                    if (!strategyTopicId) return;
-                    void api(
-                      `/api/research/topics/${strategyTopicId}/strategies/${versionId}/rollback`,
-                      { method: "POST" },
-                    ).then(() => loadStrategyVersions(strategyTopicId));
-                  }}
-                />
-              </section>
+                    }}
+                  />
+                  {(agentActivity.length > 0 || strategyVersions.length > 0) ? (
+                    <details className="research-agent-details">
+                      <summary>View agent decisions and strategy history</summary>
+                      <AgentActivity items={agentActivity} />
+                      <StrategyHistory
+                        versions={strategyVersions}
+                        onRollback={(versionId) => {
+                          if (!strategyTopicId) return;
+                          void api(
+                            `/api/research/topics/${strategyTopicId}/strategies/${versionId}/rollback`,
+                            { method: "POST" },
+                          ).then(() => loadStrategyVersions(strategyTopicId));
+                        }}
+                      />
+                    </details>
+                  ) : null}
+                </section>
+              )
             ) : (
               <RefinementPanel
                 flow={flow === "idle" || flow === "confirm" ? flow : "refining"}
@@ -2319,11 +2402,6 @@ function DispatchApp() {
 
 
 void ConfirmationPanel;
-
-
-
-
-
 
 
 

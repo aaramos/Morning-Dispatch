@@ -161,7 +161,7 @@ def test_admin_can_restore_model_defaults(monkeypatch, tmp_path):
 
     assert response.status_code == 200
     payload = json.loads((runtime / "data" / "model-settings.json").read_text(encoding="utf-8"))
-    assert payload["librarian_model"] == "Gemma4-MTP-26B-8Bit"
+    assert payload["librarian_model"] == "Qwen3.6-27B-MLX-8bit"
     assert "ollama_cloud_model" not in payload
 
 

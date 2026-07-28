@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict
 from typing import Any, AsyncGenerator, Dict
 
 from backend.agents.research.types import PlannerAction, PlannerActionKind
 from backend.app.services.research_events import format_sse_message
+
+
+def _question_free_summary(summary: str) -> str:
+    """Keep acknowledgement prose while preventing a paraphrased double-question."""
+    sentences = re.split(r"(?<=[.!?])\s+", summary.strip())
+    return " ".join(sentence for sentence in sentences if "?" not in sentence).strip()
 
 
 async def stream_research_action_events(
@@ -81,8 +88,24 @@ async def stream_research_action_events(
                 },
             )
         elif action_kind == PlannerActionKind.REPORT_BLOCKER.value:
+            yield format_sse_message(
+                "assistant_message",
+                session_id,
+                {
+                    **common,
+                    "message_id": action_payload.get("id"),
+                    "content": action_payload.get("summary"),
+                },
+            )
             yield format_sse_message("blocker", session_id, common)
         elif action_kind == PlannerActionKind.ASK.value and isinstance(uncertainty, dict):
+            summary = _question_free_summary(str(action_payload.get("summary") or ""))
+            question = str(uncertainty.get("question") or "").strip()
+            conversational_reply = (
+                question
+                if not summary or question.lower() in summary.lower()
+                else f"{summary}\n\n{question}"
+            )
             question_data = {
                 **common,
                 "uncertainty_id": uncertainty.get("id"),
@@ -93,9 +116,27 @@ async def stream_research_action_events(
                 "reason": uncertainty.get("reason"),
                 "expected_information_gain": uncertainty.get("expected_information_gain"),
             }
+            yield format_sse_message(
+                "assistant_message",
+                session_id,
+                {
+                    **common,
+                    "message_id": action_payload.get("id"),
+                    "content": conversational_reply,
+                },
+            )
             yield format_sse_message("uncertainty_opened", session_id, question_data)
             yield format_sse_message("question_asked", session_id, question_data)
         elif action_kind == PlannerActionKind.START_BUILD.value:
+            yield format_sse_message(
+                "assistant_message",
+                session_id,
+                {
+                    **common,
+                    "message_id": action_payload.get("id"),
+                    "content": action_payload.get("summary"),
+                },
+            )
             yield format_sse_message("build_started", session_id, common)
         elif action_kind == PlannerActionKind.PROBE_SEARCH.value:
             yield format_sse_message("probe_started", session_id, common)

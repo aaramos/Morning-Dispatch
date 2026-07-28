@@ -1,82 +1,102 @@
-import { render, screen, fireEvent } from "@testing-library/react";
-import { describe, it, expect, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import React from "react";
 import { ResearchSessionPanel } from "./ResearchSessionPanel";
 
+const messages = [
+  { id: "user-1", role: "user" as const, content: "Research reliable AI agents" },
+  {
+    id: "assistant-1",
+    role: "assistant" as const,
+    content: "I’ll focus on evidence from production systems and recent evaluations.",
+  },
+];
+
 describe("ResearchSessionPanel", () => {
-  it("renders statement and build button when no questions or blockers exist", () => {
-    const onBuild = vi.fn();
+  it("renders the user and Dispatch as a conversation without a manual build bypass", () => {
     render(
       <ResearchSessionPanel
-        statement="Research AI market"
+        statement="Research reliable AI agents"
+        messages={messages}
         onSubmitAnswer={() => {}}
-        onStartBuild={onBuild}
-      />
+      />,
     );
 
-    expect(screen.getByText("Agentic Research Session")).toBeTruthy();
-    expect(screen.getByText("Research AI market")).toBeTruthy();
-
-    const buildBtn = screen.getByText("Proceed & Build Brief");
-    fireEvent.click(buildBtn);
-    expect(onBuild).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Conversation with Dispatch")).toBeTruthy();
+    expect(screen.getByText("Research reliable AI agents")).toBeTruthy();
+    expect(screen.getByText(/focus on evidence from production systems/)).toBeTruthy();
+    expect(screen.queryByText("Proceed & Build Brief")).toBeNull();
+    expect(screen.queryByText("Current interpretation")).toBeNull();
   });
 
-  it("renders open uncertainty question and submits response", () => {
+  it("accepts one natural reply when Dispatch has an open uncertainty", () => {
     const onSubmit = vi.fn();
     render(
       <ResearchSessionPanel
         statement="Research AI market"
+        messages={[
+          { id: "user-1", role: "user", content: "Research AI market" },
+          {
+            id: "assistant-1",
+            role: "assistant",
+            content: "I can make this useful for either builders or investors. Which audience matters most?",
+          },
+        ]}
         uncertainty={{
           id: "unc_depth_1",
           kind: "depth_preference",
-          target: "depth",
+          target: "research_depth",
           purpose_key: "depth_preference",
-          question: "Would you prefer a deep technical breakdown?",
-          reason: "Selects article detail level",
+          question: "Which audience matters most?",
+          reason: "Changes source selection and depth",
           expected_information_gain: 0.8,
           state: "open",
         }}
         onSubmitAnswer={onSubmit}
-        onStartBuild={() => {}}
-      />
+      />,
     );
 
-    expect(screen.getByText("Would you prefer a deep technical breakdown?")).toBeTruthy();
-    const input = screen.getByPlaceholderText("Type your response...");
-    fireEvent.change(input, { target: { value: "Yes deep dive" } });
+    expect(screen.getByText(/Which audience matters most/)).toBeTruthy();
+    const input = screen.getByPlaceholderText("Reply naturally…");
+    fireEvent.change(input, { target: { value: "Engineering leaders" } });
+    fireEvent.click(screen.getByText("Send"));
 
-    const submitBtn = screen.getByText("Submit Answer");
-    fireEvent.click(submitBtn);
-
-    expect(onSubmit).toHaveBeenCalledWith("Yes deep dive", "unc_depth_1");
+    expect(onSubmit).toHaveBeenCalledWith("Engineering leaders", "unc_depth_1");
+    expect(screen.queryByText("Selects article detail level")).toBeNull();
   });
 
-  it("renders resumable blocker and triggers resume handler", () => {
-    const onResume = vi.fn();
+  it("shows the real blocker in the transcript and allows an explicit retry", () => {
+    const onRetry = vi.fn();
     render(
       <ResearchSessionPanel
         statement="Research AI market"
-        blocker="Refinement model is offline"
+        messages={[
+          { id: "user-1", role: "user", content: "Research AI market" },
+          {
+            id: "assistant-1",
+            role: "assistant",
+            content: "The planner returned an invalid action payload twice.",
+          },
+        ]}
+        blocker="The planner returned an invalid action payload twice."
         onSubmitAnswer={() => {}}
-        onStartBuild={() => {}}
-        onClearBlocker={onResume}
-      />
+        onClearBlocker={onRetry}
+        blockerActionLabel="Retry planner"
+      />,
     );
 
-    expect(screen.getByText("Resumable Blocker")).toBeTruthy();
-    expect(screen.getByText("Refinement model is offline")).toBeTruthy();
-
-    const resumeBtn = screen.getByText("Resume Session");
-    fireEvent.click(resumeBtn);
-    expect(onResume).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("The planner returned an invalid action payload twice.")).toBeTruthy();
+    expect(screen.getByText(/No fallback question was substituted/)).toBeTruthy();
+    fireEvent.click(screen.getByText("Retry planner"));
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it("renders editable inferred assumptions and emits profile patches", () => {
+  it("keeps inferred assumptions collapsed and optional", () => {
     const onProfileChange = vi.fn();
     render(
       <ResearchSessionPanel
         statement="Research AI market"
+        messages={messages}
         profile={{
           scope: "AI infrastructure vendors",
           depth: "practitioner",
@@ -88,27 +108,17 @@ describe("ResearchSessionPanel", () => {
         }}
         onProfileChange={onProfileChange}
         onSubmitAnswer={() => {}}
-        onStartBuild={() => {}}
       />,
     );
 
-    expect(screen.getByRole("heading", { name: "What I understand" })).toBeTruthy();
+    const details = screen.getByText("Review or adjust what Dispatch inferred");
+    expect(details.closest("details")?.open).toBe(false);
+    fireEvent.click(details);
+    expect(details.closest("details")?.open).toBe(true);
+
     fireEvent.change(screen.getByLabelText("Current interpretation"), {
       target: { value: "Production agent reliability" },
     });
     expect(onProfileChange).toHaveBeenCalledWith({ scope: "Production agent reliability" });
-
-    const mustInclude = screen.getByLabelText("Must include");
-    fireEvent.change(mustInclude, { target: { value: "evaluations, reliability" } });
-    fireEvent.blur(mustInclude);
-    expect(onProfileChange).toHaveBeenCalledWith({
-      must_have_terms: ["evaluations", "reliability"],
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "30d" }));
-    expect(onProfileChange).toHaveBeenCalledWith({
-      lookback_hours: 720,
-      recency_weighting: "recent",
-    });
   });
 });

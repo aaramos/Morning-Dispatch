@@ -9,6 +9,7 @@ import math
 import re
 import uuid
 from dataclasses import asdict
+from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
 from backend.agents.research.prompts import PLANNER_SYSTEM_PROMPT
@@ -43,6 +44,195 @@ _CANONICAL_UNCERTAINTY_PURPOSES: dict[UncertaintyKind, tuple[str, str]] = {
     UncertaintyKind.RECENCY_PREFERENCE: ("time_window", "recency_preference"),
     UncertaintyKind.ENTITY_EXCLUSION: ("excluded_entities", "entity_exclusion"),
 }
+_PLANNER_TEXT_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 240,
+}
+_PLANNER_STRING_LIST_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "maxItems": 20,
+    "items": _PLANNER_TEXT_ITEM_SCHEMA,
+}
+
+
+def planner_response_schema() -> Dict[str, Any]:
+    """Provider-enforced discriminated planner contract.
+
+    The previous prompt described every possible action field in one object,
+    which encouraged models to emit mutually exclusive payloads together. The
+    server rejected those responses and the UI never received an AI turn.
+    """
+
+    summary = {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 600,
+        "description": (
+            "A natural first-person reply to the user. Do not describe JSON, "
+            "validation, planner state, or internal action names."
+        ),
+    }
+    confidence = {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1,
+    }
+    common_required = ["action", "confidence", "summary"]
+
+    def action_schema(
+        action: PlannerActionKind,
+        *,
+        properties: Dict[str, Any] | None = None,
+        required: list[str] | None = None,
+        summary_schema: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "const": action.value},
+                "confidence": confidence,
+                "summary": summary_schema or summary,
+                **(properties or {}),
+            },
+            "required": [*common_required, *(required or [])],
+            "additionalProperties": False,
+        }
+
+    infer_profile = {
+        "type": "object",
+        "minProperties": 1,
+        "properties": {
+            "scope": {"type": "string", "minLength": 1, "maxLength": 1_000},
+            "depth": {
+                "type": "string",
+                "enum": ["informed-generalist", "practitioner"],
+            },
+            "keywords": _PLANNER_STRING_LIST_SCHEMA,
+            "subtopics": _PLANNER_STRING_LIST_SCHEMA,
+            "priority_terms": _PLANNER_STRING_LIST_SCHEMA,
+            "search_queries": _PLANNER_STRING_LIST_SCHEMA,
+            "recency_weighting": {
+                "type": "string",
+                "enum": ["breaking", "recent", "last_year", "all_available"],
+            },
+            "lookback_hours": {
+                "anyOf": [
+                    {"type": "integer", "minimum": 1, "maximum": 17_520},
+                    {"type": "null"},
+                ]
+            },
+        },
+        "additionalProperties": False,
+    }
+    probe_profile = {
+        "type": "object",
+        "properties": {
+            "probe_source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80,
+            },
+            "probe_query": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300,
+            },
+        },
+        "required": ["probe_source", "probe_query"],
+        "additionalProperties": False,
+    }
+    uncertainty = {
+        "type": "object",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": [kind.value for kind in UncertaintyKind],
+            },
+            "target": {"type": "string", "minLength": 1, "maxLength": 160},
+            "question": {"type": "string", "minLength": 1, "maxLength": 500},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+            "expected_information_gain": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+            },
+        },
+        "required": [
+            "kind",
+            "target",
+            "question",
+            "reason",
+            "expected_information_gain",
+        ],
+        "additionalProperties": False,
+    }
+    strategy_delta = {
+        "type": "object",
+        "properties": {
+            "add_keywords": _PLANNER_STRING_LIST_SCHEMA,
+            "remove_keywords": _PLANNER_STRING_LIST_SCHEMA,
+            "adjust_sources": {
+                "type": "object",
+                "additionalProperties": {"type": "boolean"},
+            },
+            "weight_adjustments": {
+                "type": "object",
+                "additionalProperties": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                },
+            },
+            "reasoning": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 600,
+            },
+        },
+        "required": [
+            "add_keywords",
+            "remove_keywords",
+            "adjust_sources",
+            "weight_adjustments",
+            "reasoning",
+        ],
+        "additionalProperties": False,
+    }
+    return {
+        "oneOf": [
+            action_schema(
+                PlannerActionKind.INFER,
+                properties={"profile_patch": infer_profile},
+                required=["profile_patch"],
+            ),
+            action_schema(
+                PlannerActionKind.ASK,
+                properties={"uncertainty": uncertainty},
+                required=["uncertainty"],
+                summary_schema={
+                    **summary,
+                    "description": (
+                        "A brief acknowledgement or useful context for the user. "
+                        "Do not ask a question here; the single user-visible question "
+                        "must appear only in uncertainty.question."
+                    ),
+                },
+            ),
+            action_schema(
+                PlannerActionKind.PROBE_SEARCH,
+                properties={"profile_patch": probe_profile},
+                required=["profile_patch"],
+            ),
+            action_schema(
+                PlannerActionKind.REVISE_STRATEGY,
+                properties={"strategy_delta": strategy_delta},
+                required=["strategy_delta"],
+            ),
+            action_schema(PlannerActionKind.START_BUILD),
+            action_schema(PlannerActionKind.REPORT_BLOCKER),
+        ]
+    }
 
 
 def new_id() -> str:
@@ -264,6 +454,13 @@ def validate_planner_payload(
         return None, "confidence must be numeric"
     if not 0.0 <= confidence <= 1.0:
         return None, "confidence must be between 0 and 1"
+    summary = str(payload.get("summary") or "").strip()
+    if not summary and uncertainty is not None:
+        summary = uncertainty.question
+    if not summary:
+        return None, "Planner action requires a user-facing summary"
+    if len(summary) > 600:
+        return None, "Planner action summary must be at most 600 characters"
 
     return PlannerAction(
         id=new_id(),
@@ -273,7 +470,7 @@ def validate_planner_payload(
         strategy_delta=delta,
         profile_patch=profile_patch,
         confidence=confidence,
-        summary=str(payload.get("summary") or "Planner action evaluated"),
+        summary=summary,
     ), None
 
 
@@ -341,6 +538,7 @@ async def _production_llm_call(
             prompt=user_prompt,
             max_tokens=1200,
             json_mode=True,
+            response_schema=planner_response_schema(),
         )
         metrics.update(
             {
@@ -364,6 +562,7 @@ def _planner_prompt(
         for kind, target, purpose in sorted(seen)
     ]
     return (
+        f"Current UTC date: {datetime.now(UTC).date().isoformat()}\n"
         f"Research Statement: {statement}\n"
         f"Current Profile: {json.dumps(profile, sort_keys=True)}\n"
         f"Already asked or resolved structural uncertainties: {json.dumps(seen_payload)}\n\n"

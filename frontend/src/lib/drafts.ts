@@ -1,5 +1,6 @@
 import type {
   ConfirmationDraft,
+  AgenticConversationMessage,
   FlowState,
   AgenticResearchSessionResponse,
   AgentActivityRecord,
@@ -45,6 +46,7 @@ export type ActiveConversationSnapshot = {
   agenticSession?: AgenticResearchSessionResponse["session"] | null;
   agenticUncertainty?: ResearchUncertainty | null;
   agenticBlocker?: string | null;
+  agenticMessages?: AgenticConversationMessage[];
   agenticProfileEdits?: Partial<TopicProfile>;
   agentActivity?: AgentActivityRecord[];
   strategyVersions?: StrategyVersionRecord[];
@@ -134,6 +136,15 @@ export function loadActiveConversationDraft(): ActiveConversationSnapshot | null
       agenticSession: payload.agenticSession ?? null,
       agenticUncertainty: payload.agenticUncertainty ?? null,
       agenticBlocker: typeof payload.agenticBlocker === "string" ? payload.agenticBlocker : null,
+      agenticMessages: Array.isArray(payload.agenticMessages)
+        ? payload.agenticMessages.filter(
+            (message): message is AgenticConversationMessage => (
+              typeof message?.id === "string"
+              && (message?.role === "assistant" || message?.role === "user")
+              && typeof message?.content === "string"
+            ),
+          ).slice(-40)
+        : [],
       agenticProfileEdits: payload.agenticProfileEdits ?? {},
       agentActivity: Array.isArray(payload.agentActivity) ? payload.agentActivity : [],
       strategyVersions: Array.isArray(payload.strategyVersions) ? payload.strategyVersions : [],
