@@ -103,4 +103,7 @@ def test_feedback_controls_render_only_when_v2_enables_them() -> None:
 
     assert '<section class="feedback-controls brief-feedback"' not in legacy
     assert '<section class="feedback-controls brief-feedback"' in agentic
+    assert 'value="trusted_source"' in agentic
+    assert 'value="low_quality_source"' in agentic
+    assert 'value="too_stale"' in agentic
     assert "/api/research/explorations/${issueId}/feedback" in agentic

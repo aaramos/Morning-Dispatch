@@ -2620,6 +2620,9 @@ def _render_brief_feedback_controls(issue_id: str | None) -> str:
             <option value="useful_angle">Useful angle</option>
             <option value="weak_source">Weak source</option>
             <option value="strong_source">Strong source</option>
+            <option value="trusted_source">Trusted source</option>
+            <option value="low_quality_source">Low-quality source</option>
+            <option value="too_stale">Too stale</option>
             <option value="too_shallow">Too shallow</option>
             <option value="too_long">Too long</option>
             <option value="good_depth">Good depth</option>
