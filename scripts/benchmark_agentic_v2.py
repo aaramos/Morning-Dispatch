@@ -3081,6 +3081,16 @@ def summarize_live_source_evidence(
     source_only = [
         build for build in v2_builds if int(build.get("source_only_retries") or 0) > 0
     ]
+    reuse_applicable = [
+        build
+        for build in source_only
+        if isinstance(build.get("source_retry_evidence"), dict)
+        and isinstance(
+            build["source_retry_evidence"].get("reused_sources"),
+            list,
+        )
+        and bool(build["source_retry_evidence"]["reused_sources"])
+    ]
     primary_payload_sizes = [
         int(build.get("max_primary_endpoint_bytes") or 0)
         for build in completed_v2
@@ -3211,14 +3221,15 @@ def summarize_live_source_evidence(
         "source_only_retry_count": sum(
             int(build.get("source_only_retries") or 0) for build in v2_builds
         ),
+        "source_artifact_reuse_applicable_count": len(reuse_applicable),
         "source_artifact_reuse_rate_pct": _percent(
             sum(
                 build.get("source_artifact_reuse_observed") is True
-                for build in source_only
+                for build in reuse_applicable
             ),
-            len(source_only),
+            len(reuse_applicable),
         )
-        if source_only
+        if reuse_applicable
         else None,
         "model_call_gate_population": "completed_v2_production_builds",
         "model_call_gate_sample_size": len(v2_model_call_counts),

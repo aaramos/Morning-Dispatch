@@ -1029,6 +1029,39 @@ def test_live_source_summary_fails_closed_when_builds_are_incomplete():
     assert summary["v2_quality_score"] is None
 
 
+def test_live_source_summary_excludes_all_source_retries_from_reuse_rate():
+    no_reuse_possible = _observed_live_build(
+        version=2,
+        sample_id="all-source-retry",
+        pair_id=None,
+        duration_s=80.0,
+        model_calls=7,
+        quality_score=0.8,
+    )
+    no_reuse_possible.update(
+        {
+            "source_only_retries": 1,
+            "query_revisions": [{"retry_scope": "source_only"}],
+            "source_retry_evidence": {
+                "retry_scope": "source_only",
+                "retried_sources": ["google_news", "hacker_news"],
+                "reused_sources": [],
+            },
+        }
+    )
+
+    summary = benchmark.summarize_live_source_evidence(
+        [no_reuse_possible],
+        {"status": "success", "bytes": 12_345},
+        adapters_requested=2,
+        configured_sources=["google_news", "hacker_news"],
+    )
+
+    assert summary["source_only_retry_count"] == 1
+    assert summary["source_artifact_reuse_applicable_count"] == 0
+    assert summary["source_artifact_reuse_rate_pct"] is None
+
+
 def test_query_and_error_evidence_do_not_retain_sensitive_text():
     secret = "sk-proj-super-secret"
     query_evidence = benchmark._query_evidence(f"find {secret}")
