@@ -26,7 +26,19 @@ from backend.app.core.prompt_loader import load_prompt
 
 MAX_CRITIC_ARTICLES = 250
 MAX_NEWSLETTER_RECORDS = 20
+MAX_CRITIC_SUMMARY_CHARS = 280
+MAX_CRITIC_REASON_CHARS = 280
 AUTO_REPAIR_ACTIONS = {"drop_article", "demote_article", "replace_lead", "clean_text"}
+CRITIC_FINDING_TYPES = {
+    "duplicate",
+    "promotional",
+    "weak_lead",
+    "raw_newsletter_junk",
+    "thin_context",
+    "broken_link_noise",
+    "low_value",
+}
+CRITIC_SEVERITIES = {"low", "medium", "high"}
 DROP_FINDING_TYPES = {"duplicate", "promotional", "broken_link_noise", "low_value"}
 DEMOTE_FINDING_TYPES = {"weak_lead", "thin_context", "low_confidence"}
 
@@ -82,6 +94,11 @@ async def apply_critic_repairs(
         max_articles=max_articles,
         max_newsletter_records=max_newsletter_records,
     )
+    active_indexes = _critic_article_indexes(
+        result_list,
+        max_articles=max_articles,
+    )
+    response_schema = _critic_response_schema(active_indexes)
     started_at = perf_counter()
     system_prompt = load_prompt("critic")
     payload: dict[str, Any] = {}
@@ -96,14 +113,19 @@ async def apply_critic_repairs(
             )
         )
         try:
+            request_kwargs: dict[str, Any] = {
+                "system": system_prompt,
+                "prompt": attempt_prompt,
+                "max_tokens": 1400,
+                "on_token": reasoning_callback,
+            }
+            if required_inference:
+                request_kwargs["response_schema"] = response_schema
             if hasattr(client, "complete_json_with_metrics"):
                 response, payload = await client.complete_json_with_metrics(
-                    system=system_prompt,
-                    prompt=attempt_prompt,
-                    max_tokens=1400,
-                    on_token=reasoning_callback,
+                    **request_kwargs
                 )
-                valid = _valid_critic_payload(payload)
+                valid = _valid_critic_payload(payload, active_indexes)
                 record_model_response_metric(
                     run_id=inference_run_id,
                     article_id=(
@@ -124,13 +146,8 @@ async def apply_critic_repairs(
                     ),
                 )
             else:
-                payload = await client.complete_json(
-                    system=system_prompt,
-                    prompt=attempt_prompt,
-                    max_tokens=1400,
-                    on_token=reasoning_callback,
-                )
-                valid = _valid_critic_payload(payload)
+                payload = await client.complete_json(**request_kwargs)
+                valid = _valid_critic_payload(payload, active_indexes)
         except TimeoutError as exc:
             if required_inference:
                 raise required_timeout("critic") from exc
@@ -177,7 +194,10 @@ async def apply_critic_repairs(
             break
     else:  # pragma: no cover - loop always exits through break or exception.
         raise required_invalid_response("critic")
-    if required_inference and not _valid_critic_payload(payload):
+    if required_inference and not _valid_critic_payload(
+        payload,
+        active_indexes,
+    ):
         raise required_invalid_response("critic")
 
     updated, decisions = _apply_critic_payload(result_list, payload, model_name=model_name)
@@ -195,13 +215,136 @@ async def apply_critic_repairs(
     return _normalize_lead(updated), decisions
 
 
-def _valid_critic_payload(payload: object) -> bool:
+def _valid_critic_payload(
+    payload: object,
+    active_indexes: list[int],
+) -> bool:
     if not isinstance(payload, dict):
         return False
-    return (
-        isinstance(payload.get("publishable"), bool)
-        and isinstance(payload.get("findings"), list)
+    if set(payload) != {"publishable", "summary", "findings"}:
+        return False
+    summary = payload.get("summary")
+    if (
+        not isinstance(payload.get("publishable"), bool)
+        or not isinstance(summary, str)
+        or not summary.strip()
+        or len(summary) > MAX_CRITIC_SUMMARY_CHARS
+    ):
+        return False
+    findings = payload.get("findings")
+    if not isinstance(findings, list) or len(findings) > len(active_indexes):
+        return False
+    allowed_indexes = set(active_indexes)
+    required_fields = {
+        "type",
+        "target_index",
+        "severity",
+        "recommended_action",
+        "reason",
+    }
+    for finding in findings:
+        if not isinstance(finding, dict) or set(finding) != required_fields:
+            return False
+        target_index = finding.get("target_index")
+        if (
+            target_index is not None
+            and (
+                isinstance(target_index, bool)
+                or not isinstance(target_index, int)
+                or target_index not in allowed_indexes
+            )
+        ):
+            return False
+        reason = finding.get("reason")
+        if (
+            finding.get("type") not in CRITIC_FINDING_TYPES
+            or finding.get("severity") not in CRITIC_SEVERITIES
+            or finding.get("recommended_action")
+            not in AUTO_REPAIR_ACTIONS | {"none"}
+            or not isinstance(reason, str)
+            or not reason.strip()
+            or len(reason) > MAX_CRITIC_REASON_CHARS
+        ):
+            return False
+    return True
+
+
+def _critic_article_indexes(
+    results: list[ArticleFetchResult],
+    *,
+    max_articles: int | None,
+) -> list[int]:
+    article_limit = _prompt_limit(
+        max_articles,
+        MAX_CRITIC_ARTICLES,
+        minimum=1,
     )
+    return [
+        index
+        for index, result in enumerate(results[:article_limit])
+        if result.tier != "dropped"
+    ]
+
+
+def _critic_response_schema(active_indexes: list[int]) -> dict[str, Any]:
+    finding_schema = {
+        "type": "object",
+        "properties": {
+            "type": {
+                "type": "string",
+                "enum": sorted(CRITIC_FINDING_TYPES),
+            },
+            "target_index": {
+                "anyOf": [
+                    {
+                        "type": "integer",
+                        "enum": active_indexes,
+                    },
+                    {"type": "null"},
+                ]
+            },
+            "severity": {
+                "type": "string",
+                "enum": sorted(CRITIC_SEVERITIES),
+            },
+            "recommended_action": {
+                "type": "string",
+                "enum": sorted(AUTO_REPAIR_ACTIONS | {"none"}),
+            },
+            "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_CRITIC_REASON_CHARS,
+            },
+        },
+        "required": [
+            "type",
+            "target_index",
+            "severity",
+            "recommended_action",
+            "reason",
+        ],
+        "additionalProperties": False,
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "publishable": {"type": "boolean"},
+            "summary": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_CRITIC_SUMMARY_CHARS,
+            },
+            "findings": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": len(active_indexes),
+                "items": finding_schema,
+            },
+        },
+        "required": ["publishable", "summary", "findings"],
+        "additionalProperties": False,
+    }
 
 
 def _deterministic_repairs(results: list[ArticleFetchResult]) -> list[ArticleFetchResult]:
@@ -237,6 +380,12 @@ def _critic_prompt(
         for payload in payloads
         if payload.source_type == "gmail"
     ][:newsletter_limit]
+    active_indexes = set(
+        _critic_article_indexes(
+            results,
+            max_articles=max_articles,
+        )
+    )
     article_records = [
         {
             "index": index,
@@ -249,7 +398,7 @@ def _critic_prompt(
             "score": result.relevance_score,
         }
         for index, result in enumerate(results[:article_limit])
-        if result.tier != "dropped"
+        if index in active_indexes
     ]
     return json.dumps(
         {
