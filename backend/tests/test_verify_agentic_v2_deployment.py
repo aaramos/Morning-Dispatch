@@ -20,6 +20,7 @@ class _FakeDeploymentHandler(BaseHTTPRequestHandler):
     default_version = 1
     active_count = 0
     include_openapi_versions = True
+    release_source = "environment"
     post_requests: list[tuple[str, dict[str, Any]]] = []
     sessions: dict[str, int] = {}
 
@@ -51,7 +52,10 @@ class _FakeDeploymentHandler(BaseHTTPRequestHandler):
                 {
                     "system": {
                         "research_version": self.default_version,
-                        "release": {"revision": self.revision},
+                        "release": {
+                            "revision": self.revision,
+                            "source": self.release_source,
+                        },
                     }
                 }
             )
@@ -208,6 +212,7 @@ def test_explicit_session_exercise_checks_v1_and_v2_pinning() -> None:
     [
         ("active_count", 1, "compact activity/no active builds"),
         ("include_openapi_versions", False, "OpenAPI version contract"),
+        ("release_source", "git", "admin release/default"),
     ],
 )
 def test_verification_fails_closed(

@@ -11,6 +11,7 @@ from scripts.agentic_v2_rollout import (
     RolloutError,
     activate_release,
     build_report,
+    install_release,
     main,
     prepare_release,
     rollback_release,
@@ -93,6 +94,8 @@ def _create_checkout(
     database = project_root / "runtime/data/db/morning_dispatch.sqlite3"
     env_file = project_root / "runtime/local.env"
     frontend_dist = project_root / "frontend/dist"
+    candidate_frontend = project_root / "runtime/staged/v2-rc1/frontend_dist"
+    evidence_dir = project_root / "runtime/release_evidence"
     release_root = project_root / "runtime/releases"
     _create_database(database, active_status=active_status)
     env_file.parent.mkdir(parents=True, exist_ok=True)
@@ -106,11 +109,50 @@ def _create_checkout(
     (frontend_dist / "index.html").write_text("old bundle", encoding="utf-8")
     (frontend_dist / "assets").mkdir()
     (frontend_dist / "assets/app.js").write_text("old js", encoding="utf-8")
+    candidate_frontend.mkdir(parents=True)
+    (candidate_frontend / "index.html").write_text(
+        '<script type="module" src="/assets/app.js"></script>',
+        encoding="utf-8",
+    )
+    (candidate_frontend / "assets").mkdir()
+    (candidate_frontend / "assets/app.js").write_text(
+        'const v=["V1 Stable","V2 Preview",'
+        '"morning_dispatch_research_version"];',
+        encoding="utf-8",
+    )
+    evidence_dir.mkdir(parents=True)
+    revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=project_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    for mode, filename in (
+        ("offline", "benchmark_offline.json"),
+        ("live-inference", "benchmark_live_inference.json"),
+        ("live-sources", "benchmark_live_sources.json"),
+    ):
+        (evidence_dir / filename).write_text(
+            json.dumps(
+                {
+                    "mode": mode,
+                    "provenance": {
+                        "git_revision": revision,
+                        "git_dirty": False,
+                        "completed_at": "2026-01-01T00:00:00+00:00",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
     return {
         "project_root": project_root,
         "database": database,
         "env_file": env_file,
         "frontend_dist": frontend_dist,
+        "candidate_frontend": candidate_frontend,
+        "evidence_dir": evidence_dir,
         "release_root": release_root,
     }
 
@@ -121,6 +163,8 @@ def _prepare(paths: dict[str, Path], *, apply: bool) -> dict[str, object]:
         database_path=paths["database"],
         env_file=paths["env_file"],
         frontend_dist=paths["frontend_dist"],
+        candidate_frontend=paths["candidate_frontend"],
+        evidence_dir=paths["evidence_dir"],
         release_root=paths["release_root"],
         release_id="v2-rc1",
         apply=apply,
@@ -179,6 +223,17 @@ def test_prepare_dry_run_has_no_side_effects(tmp_path: Path) -> None:
     assert result["default_research_version"] == 1
     assert result["ui_selectable_versions"] == [1, 2]
     assert result["ui_selection_requires_activation"] is False
+    assert result["candidate"]["code"]["git_revision"] == result["git_revision"]
+    assert result["candidate"]["frontend"]["toggle_markers"] == [
+        "V1 Stable",
+        "V2 Preview",
+        "morning_dispatch_research_version",
+    ]
+    assert sorted(result["candidate"]["qualification_evidence"]["files"]) == [
+        "benchmark_live_inference.json",
+        "benchmark_live_sources.json",
+        "benchmark_offline.json",
+    ]
     assert not paths["release_root"].exists()
 
 
@@ -261,6 +316,106 @@ def test_prepare_plans_then_normalizes_null_schedules_after_verified_backup(
         ).fetchone()[0] == 2
 
 
+def test_prepare_backup_first_adds_missing_schedule_version_column(
+    tmp_path: Path,
+) -> None:
+    paths = _create_checkout(tmp_path)
+    with sqlite3.connect(paths["database"]) as connection:
+        connection.execute(
+            "ALTER TABLE topic_profiles DROP COLUMN scheduled_research_version"
+        )
+        before_rows = connection.execute(
+            """
+            SELECT topic_id, schedule
+            FROM topic_profiles
+            ORDER BY topic_id
+            """
+        ).fetchall()
+
+    before_database = paths["database"].read_bytes()
+    dry_run = _prepare(paths, apply=False)
+
+    assert dry_run["scheduled_schema_migration"] == {
+        "planned": True,
+        "column": "topic_profiles.scheduled_research_version",
+        "operation": (
+            "ADD COLUMN INTEGER NOT NULL DEFAULT 1 CHECK(value IN (1, 2))"
+        ),
+        "existing_topic_rows_default_to_v1": 3,
+        "content_sha256_before": dry_run["scheduled_schema_migration"][
+            "content_sha256_before"
+        ],
+        "applied": False,
+    }
+    assert dry_run["scheduled_normalization"]["count"] == 2
+    assert paths["database"].read_bytes() == before_database
+
+    prepared = _prepare(paths, apply=True)
+    manifest_path = Path(str(prepared["manifest"]))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    migration = manifest["scheduled_schema_migration"]
+    assert migration["planned"] is True
+    assert migration["applied"] is True
+    assert migration["existing_topic_rows_default_to_v1"] == 3
+    assert migration["content_sha256_before"] == migration["content_sha256_after"]
+
+    with sqlite3.connect(paths["database"]) as connection:
+        columns = [
+            row[1]
+            for row in connection.execute("PRAGMA table_info(topic_profiles)")
+        ]
+        after_rows = connection.execute(
+            """
+            SELECT topic_id, schedule, scheduled_research_version
+            FROM topic_profiles
+            ORDER BY topic_id
+            """
+        ).fetchall()
+    assert "scheduled_research_version" in columns
+    assert [(row[0], row[1]) for row in after_rows] == before_rows
+    assert {row[2] for row in after_rows} == {1}
+
+    with sqlite3.connect(manifest_path.parent / "database.sqlite3") as backup:
+        backup_columns = [
+            row[1] for row in backup.execute("PRAGMA table_info(topic_profiles)")
+        ]
+    assert "scheduled_research_version" not in backup_columns
+
+
+def test_prepare_preserves_verified_backup_if_post_migration_manifest_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _create_checkout(tmp_path)
+    with sqlite3.connect(paths["database"]) as connection:
+        connection.execute(
+            """
+            UPDATE topic_profiles
+            SET scheduled_research_version = NULL
+            WHERE topic_id = 'scheduled-v1'
+            """
+        )
+    monkeypatch.setattr(
+        "scripts.agentic_v2_rollout._atomic_json_write",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk failure")),
+    )
+
+    with pytest.raises(RolloutError, match="recovery snapshot was preserved"):
+        _prepare(paths, apply=True)
+
+    recovery_directories = list(paths["release_root"].glob(".v2-rc1.*"))
+    assert len(recovery_directories) == 1
+    assert (recovery_directories[0] / "database.sqlite3").is_file()
+    with sqlite3.connect(paths["database"]) as connection:
+        assert connection.execute(
+            """
+            SELECT scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = 'scheduled-v1'
+            """
+        ).fetchone()[0] == 1
+
+
 def test_prepare_requires_v1_default_and_rejects_invalid_scheduled_versions(
     tmp_path: Path,
 ) -> None:
@@ -335,6 +490,15 @@ def test_prepare_creates_online_backup_and_release_manifest(tmp_path: Path) -> N
     assert manifest["artifacts"]["database.sqlite3"]
     assert manifest["artifacts"]["local.env"]
     assert manifest["artifacts"]["frontend_dist/index.html"]
+    assert manifest["artifacts"]["candidate_source.tar"]
+    assert manifest["artifacts"]["candidate_frontend_dist/index.html"]
+    assert manifest["artifacts"][
+        "qualification_evidence/benchmark_live_sources.json"
+    ]
+    assert manifest["candidate"]["code"]["git_revision"] == manifest["git_revision"]
+    assert manifest["candidate"]["runtime_identity"]["revision"] == manifest[
+        "git_revision"
+    ]
     assert (release_path / "local.env").read_text(encoding="utf-8") == (
         paths["env_file"].read_text(encoding="utf-8")
     )
@@ -353,6 +517,7 @@ def test_activate_is_dry_run_then_edits_only_version_assignment(
     paths = _create_checkout(tmp_path)
     prepared = _prepare(paths, apply=True)
     manifest_path = Path(str(prepared["manifest"]))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     before = paths["env_file"].read_text(encoding="utf-8")
 
     dry_run = activate_release(
@@ -366,10 +531,52 @@ def test_activate_is_dry_run_then_edits_only_version_assignment(
 
     activate_release(manifest_path=manifest_path, target=2, apply=True)
     after = paths["env_file"].read_text(encoding="utf-8")
-    assert after == before.replace(
+    assert before.replace(
         "MORNING_DISPATCH_RESEARCH_VERSION=1",
         "MORNING_DISPATCH_RESEARCH_VERSION=2",
+    ) in after
+    assert f"MORNING_DISPATCH_RELEASE_REVISION={manifest['git_revision']}" in after
+    assert "MORNING_DISPATCH_RELEASE_TIMESTAMP=" in after
+
+
+def test_install_is_dry_run_then_atomically_publishes_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _create_checkout(tmp_path)
+    prepared = _prepare(paths, apply=True)
+    manifest_path = Path(str(prepared["manifest"]))
+    old_index = (paths["frontend_dist"] / "index.html").read_text(encoding="utf-8")
+
+    dry_run = install_release(
+        manifest_path=manifest_path,
+        apply=False,
+        service_stopped=False,
     )
+
+    assert dry_run["apply"] is False
+    assert dry_run["restart_performed"] is False
+    assert (paths["frontend_dist"] / "index.html").read_text(
+        encoding="utf-8"
+    ) == old_index
+
+    monkeypatch.setattr(
+        "scripts.agentic_v2_rollout._detect_pids",
+        lambda **_kwargs: ([], "test"),
+    )
+    result = install_release(
+        manifest_path=manifest_path,
+        apply=True,
+        service_stopped=True,
+    )
+
+    assert result["apply"] is True
+    assert (paths["frontend_dist"] / "index.html").read_text(
+        encoding="utf-8"
+    ) == (paths["candidate_frontend"] / "index.html").read_text(encoding="utf-8")
+    env_text = paths["env_file"].read_text(encoding="utf-8")
+    assert "MORNING_DISPATCH_RESEARCH_VERSION=1" in env_text
+    assert "MORNING_DISPATCH_RELEASE_REVISION=" in env_text
 
 
 def test_rollback_restores_v1_and_frontend_but_preserves_v2_database_rows(
@@ -498,15 +705,43 @@ def test_cli_help_and_rollback_dry_run_contract(
 
     paths = _create_checkout(tmp_path)
     prepared = _prepare(paths, apply=True)
+    manifest_path = str(prepared["manifest"])
+
+    install_exit = main(
+        [
+            "--project-root",
+            str(paths["project_root"]),
+            "install",
+            "--manifest",
+            manifest_path,
+        ]
+    )
+    install_output = json.loads(capsys.readouterr().out)
+    assert install_exit == 0
+    assert install_output["command"] == "install"
+    assert install_output["apply"] is False
+
+    backend_revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=paths["project_root"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     exit_code = main(
         [
+            "--project-root",
+            str(paths["project_root"]),
             "rollback",
             "--manifest",
-            str(prepared["manifest"]),
+            manifest_path,
             "--to-v1",
+            "--backend-revision",
+            backend_revision,
         ]
     )
     output = json.loads(capsys.readouterr().out)
     assert exit_code == 0
     assert output["apply"] is False
     assert output["database_restore_performed"] is False
+    assert output["runtime_identity"]["revision"] == backend_revision

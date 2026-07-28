@@ -185,7 +185,13 @@ def _verify_read_only_target(
         payload = _read_json(response, "admin status endpoint")
         system = payload["system"]
         actual_default = int(system["research_version"])
-        actual_revision = str(system["release"]["revision"]).strip()
+        release = system["release"]
+        actual_revision = str(release["revision"]).strip()
+        identity_source = str(release.get("source") or "").strip()
+        if identity_source != "environment":
+            raise VerificationError(
+                "deployed release identity is not pinned to the process environment"
+            )
         if actual_default != expected_default:
             raise VerificationError(
                 f"default research version is {actual_default}, expected {expected_default}"
@@ -199,7 +205,8 @@ def _verify_read_only_target(
         observations["revision"] = actual_revision
         observations["default_version"] = actual_default
         return (
-            f"revision={actual_revision}, default research_version={actual_default}",
+            f"revision={actual_revision}, identity=environment, "
+            f"default research_version={actual_default}",
             payload,
         )
 

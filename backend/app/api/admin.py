@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 from datetime import UTC, datetime
+from functools import lru_cache
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Any
@@ -601,6 +602,7 @@ def admin_library_detail(exploration_id: str) -> dict[str, Any]:
     return _bounded_detail_payload(payload)
 
 
+@lru_cache(maxsize=1)
 def _release_info() -> dict[str, str | None]:
     repo_root = Path(__file__).resolve().parents[3]
     env_timestamp = os.environ.get("MORNING_DISPATCH_RELEASE_TIMESTAMP", "").strip()
@@ -611,11 +613,22 @@ def _release_info() -> dict[str, str | None]:
         timestamp = _git_value(repo_root, ["log", "-1", "--format=%cI"])
     if not revision:
         revision = _git_value(repo_root, ["rev-parse", "--short", "HEAD"])
+    if env_timestamp and env_revision:
+        source = "environment"
+    elif env_timestamp or env_revision:
+        source = "mixed"
+    else:
+        source = "git"
     return {
         "timestamp": timestamp or None,
         "revision": revision or None,
-        "source": "environment" if env_timestamp or env_revision else "git",
+        "source": source,
     }
+
+
+def capture_release_identity() -> dict[str, str | None]:
+    """Freeze release identity when the application process is created."""
+    return dict(_release_info())
 
 
 def _git_value(repo_root: Path, args: list[str]) -> str:

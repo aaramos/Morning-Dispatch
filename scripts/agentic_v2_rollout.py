@@ -7,8 +7,8 @@ never starts, stops, or restarts Morning Dispatch.
 Typical safe sequence::
 
     uv run python scripts/agentic_v2_rollout.py report
-    uv run python scripts/agentic_v2_rollout.py prepare --release-id v2-rc1
-    uv run python scripts/agentic_v2_rollout.py prepare --release-id v2-rc1 --apply
+    uv run python scripts/agentic_v2_rollout.py prepare \
+      --release-id v2-rc1 --candidate-frontend runtime/staged/v2-rc1/frontend_dist
 
 The prepared release keeps V1 as the process default while the UI can select
 V2 per request. No ``activate`` command is needed for that posture. A later,
@@ -48,8 +48,20 @@ from typing import Any
 
 FORMAT_VERSION = 1
 VERSION_ENV_KEY = "MORNING_DISPATCH_RESEARCH_VERSION"
+RELEASE_REVISION_ENV_KEY = "MORNING_DISPATCH_RELEASE_REVISION"
+RELEASE_TIMESTAMP_ENV_KEY = "MORNING_DISPATCH_RELEASE_TIMESTAMP"
 VALID_VERSIONS = {1, 2}
 ACTIVE_BUILD_STATUSES = ("queued", "running")
+QUALIFICATION_FILENAMES = {
+    "offline": "benchmark_offline.json",
+    "live-inference": "benchmark_live_inference.json",
+    "live-sources": "benchmark_live_sources.json",
+}
+V2_FRONTEND_MARKERS = (
+    "V1 Stable",
+    "V2 Preview",
+    "morning_dispatch_research_version",
+)
 RELEASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ENV_ASSIGNMENT_PATTERN = re.compile(
     rf"^(?P<prefix>\s*(?:export\s+)?{VERSION_ENV_KEY}\s*=\s*)"
@@ -128,6 +140,109 @@ def _artifact_checksums(root: Path) -> dict[str, str]:
             raise RolloutError(f"release artifacts cannot be symlinks: {path}")
         checksums[path.relative_to(root).as_posix()] = _sha256(path)
     return checksums
+
+
+def _git_tree(project_root: Path) -> str:
+    return _run_git(project_root, "rev-parse", "HEAD^{tree}")
+
+
+def _candidate_frontend_evidence(candidate_frontend: Path) -> dict[str, Any]:
+    if (
+        not candidate_frontend.is_dir()
+        or candidate_frontend.is_symlink()
+        or not (candidate_frontend / "index.html").is_file()
+        or not (candidate_frontend / "assets").is_dir()
+    ):
+        raise RolloutError(
+            "candidate frontend must be a real Vite distribution with "
+            "index.html and assets/"
+        )
+    javascript = bytearray()
+    for path in sorted((candidate_frontend / "assets").glob("*.js")):
+        if path.is_symlink() or not path.is_file():
+            raise RolloutError(f"candidate frontend contains an unsafe asset: {path}")
+        javascript.extend(path.read_bytes())
+    if not javascript:
+        raise RolloutError("candidate frontend has no JavaScript bundle")
+    decoded = javascript.decode("utf-8", errors="replace")
+    missing = [marker for marker in V2_FRONTEND_MARKERS if marker not in decoded]
+    if missing:
+        raise RolloutError(
+            f"candidate frontend is missing V1/V2 toggle markers: {missing}"
+        )
+    return {
+        "source_path": str(candidate_frontend),
+        "tree_sha256": _tree_digest(candidate_frontend),
+        "toggle_markers": list(V2_FRONTEND_MARKERS),
+    }
+
+
+def _qualification_evidence(
+    evidence_dir: Path,
+    *,
+    git_revision: str,
+) -> dict[str, Any]:
+    if not evidence_dir.is_dir() or evidence_dir.is_symlink():
+        raise RolloutError(
+            f"qualification evidence directory is missing or unsafe: {evidence_dir}"
+        )
+    files: dict[str, dict[str, Any]] = {}
+    for mode, filename in QUALIFICATION_FILENAMES.items():
+        path = evidence_dir / filename
+        if not path.is_file() or path.is_symlink():
+            raise RolloutError(f"required qualification evidence is missing: {path}")
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RolloutError(
+                f"qualification evidence is unreadable: {path}"
+            ) from exc
+        if not isinstance(report, dict) or report.get("mode") != mode:
+            raise RolloutError(
+                f"qualification evidence mode mismatch for {filename}"
+            )
+        provenance = report.get("provenance")
+        if not isinstance(provenance, dict):
+            raise RolloutError(
+                f"qualification evidence lacks provenance: {filename}"
+            )
+        if provenance.get("git_revision") != git_revision:
+            raise RolloutError(
+                f"qualification evidence revision mismatch for {filename}"
+            )
+        if provenance.get("git_dirty") is not False:
+            raise RolloutError(
+                f"qualification evidence was produced from dirty source: {filename}"
+            )
+        files[filename] = {
+            "mode": mode,
+            "sha256": _sha256(path),
+            "completed_at": provenance.get("completed_at"),
+        }
+    return {
+        "source_path": str(evidence_dir),
+        "files": files,
+    }
+
+
+def _write_git_archive(project_root: Path, destination: Path) -> None:
+    result = subprocess.run(
+        [
+            "git",
+            "archive",
+            "--format=tar",
+            "--output",
+            str(destination),
+            "HEAD",
+        ],
+        cwd=project_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "git archive failed"
+        raise RolloutError(detail)
 
 
 def _atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
@@ -275,6 +390,42 @@ def _scheduled_assignment_counts(
     return counts
 
 
+def _topic_profile_content_evidence(
+    connection: sqlite3.Connection,
+    tables: set[str],
+) -> dict[str, Any]:
+    if "topic_profiles" not in tables:
+        return {"row_count": 0, "content_sha256": None}
+    columns = [
+        column
+        for column in _columns(connection, "topic_profiles")
+        if column != "scheduled_research_version"
+    ]
+    if not columns:
+        return {"row_count": 0, "content_sha256": hashlib.sha256(b"").hexdigest()}
+    quoted_columns = ", ".join(f'"{column}"' for column in columns)
+    order_column = '"topic_id"' if "topic_id" in columns else "rowid"
+    rows = connection.execute(
+        f"SELECT {quoted_columns} FROM topic_profiles ORDER BY {order_column}"
+    ).fetchall()
+    digest = hashlib.sha256()
+    for row in rows:
+        payload = [row[column] for column in columns]
+        digest.update(
+            json.dumps(
+                payload,
+                sort_keys=False,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        )
+        digest.update(b"\n")
+    return {
+        "row_count": len(rows),
+        "content_sha256": digest.hexdigest(),
+    }
+
+
 def _active_builds(
     connection: sqlite3.Connection,
     tables: set[str],
@@ -369,6 +520,7 @@ def build_report(
             for table in tracked_tables[:3]
         }
         scheduled_assignments = _scheduled_assignment_counts(connection, tables)
+        topic_profile_content = _topic_profile_content_evidence(connection, tables)
         active_builds = _active_builds(connection, tables)
 
     invalid_records = {
@@ -386,6 +538,7 @@ def build_report(
         "schema": schema,
         "version_counts": version_counts,
         "scheduled_assignments": scheduled_assignments,
+        "topic_profile_content": topic_profile_content,
         "invalid_records": invalid_records,
         "active_builds": active_builds,
         "runtime": {
@@ -437,7 +590,7 @@ def _normalize_unversioned_schedules(
     database_path: Path,
     *,
     expected_count: int,
-) -> int:
+) -> dict[str, Any]:
     connection = sqlite3.connect(database_path)
     connection.row_factory = sqlite3.Row
     try:
@@ -445,47 +598,71 @@ def _normalize_unversioned_schedules(
         tables = _table_names(connection)
         if "topic_profiles" not in tables:
             raise RolloutError("topic_profiles table is missing")
-        if "scheduled_research_version" not in _columns(
-            connection,
-            "topic_profiles",
-        ):
-            raise RolloutError(
-                "topic_profiles.scheduled_research_version column is missing"
+        content_before = _topic_profile_content_evidence(connection, tables)
+        columns = _columns(connection, "topic_profiles")
+        column_added = "scheduled_research_version" not in columns
+        if column_added:
+            before = _scheduled_assignment_counts(connection, tables)
+            if int(before["unversioned"]) != expected_count:
+                raise RolloutError(
+                    "scheduled assignments changed after backup; refusing "
+                    "additive migration"
+                )
+            connection.execute(
+                """
+                ALTER TABLE topic_profiles
+                ADD COLUMN scheduled_research_version INTEGER NOT NULL DEFAULT 1
+                CHECK(scheduled_research_version IN (1, 2))
+                """
             )
-        before = _scheduled_assignment_counts(connection, tables)
-        invalid = int(before["invalid"])
-        unversioned = int(before["unversioned"])
-        if invalid:
-            raise RolloutError(
-                "scheduled topics contain invalid explicit research versions "
-                f"(invalid={invalid})"
+            defaulted_rows = int(content_before["row_count"])
+            normalized_count = expected_count
+        else:
+            before = _scheduled_assignment_counts(connection, tables)
+            invalid = int(before["invalid"])
+            unversioned = int(before["unversioned"])
+            if invalid:
+                raise RolloutError(
+                    "scheduled topics contain invalid explicit research versions "
+                    f"(invalid={invalid})"
+                )
+            if unversioned != expected_count:
+                raise RolloutError(
+                    "scheduled assignments changed after backup; refusing "
+                    f"normalization (expected={expected_count}, actual={unversioned})"
+                )
+            cursor = connection.execute(
+                """
+                UPDATE topic_profiles
+                SET scheduled_research_version = 1
+                WHERE schedule IS NOT NULL
+                  AND trim(schedule) <> ''
+                  AND scheduled_research_version IS NULL
+                """
             )
-        if unversioned != expected_count:
-            raise RolloutError(
-                "scheduled assignments changed after backup; refusing "
-                f"normalization (expected={expected_count}, actual={unversioned})"
-            )
-        cursor = connection.execute(
-            """
-            UPDATE topic_profiles
-            SET scheduled_research_version = 1
-            WHERE schedule IS NOT NULL
-              AND trim(schedule) <> ''
-              AND scheduled_research_version IS NULL
-            """
-        )
-        if int(cursor.rowcount) != expected_count:
-            raise RolloutError(
-                "scheduled assignment normalization updated an unexpected "
-                f"number of rows (expected={expected_count}, actual={cursor.rowcount})"
-            )
+            if int(cursor.rowcount) != expected_count:
+                raise RolloutError(
+                    "scheduled assignment normalization updated an unexpected "
+                    f"number of rows (expected={expected_count}, actual={cursor.rowcount})"
+                )
+            defaulted_rows = 0
+            normalized_count = int(cursor.rowcount)
         after = _scheduled_assignment_counts(connection, tables)
         if int(after["invalid"]) or int(after["unversioned"]):
             raise RolloutError(
                 "scheduled assignment normalization did not produce explicit "
                 "V1/V2 assignments"
             )
-        if (
+        if column_added:
+            if (
+                int(after["v1"]) != int(after["scheduled_total"])
+                or int(after["v2"]) != 0
+            ):
+                raise RolloutError(
+                    "additive schedule-version migration did not preserve all "
+                    "existing schedules as V1"
+                )
+        elif (
             int(after["v1"]) != int(before["v1"]) + expected_count
             or int(after["v2"]) != int(before["v2"])
         ):
@@ -493,8 +670,19 @@ def _normalize_unversioned_schedules(
                 "scheduled assignment normalization changed explicit V1/V2 "
                 "assignments"
             )
+        content_after = _topic_profile_content_evidence(connection, tables)
+        if content_after != content_before:
+            raise RolloutError(
+                "additive schedule-version migration changed existing topic content"
+            )
         connection.commit()
-        return expected_count
+        return {
+            "column_added": column_added,
+            "existing_topic_rows_defaulted_to_v1": defaulted_rows,
+            "scheduled_rows_normalized_to_v1": normalized_count,
+            "preserved_content_sha256": content_after["content_sha256"],
+            "row_count": content_after["row_count"],
+        }
     except Exception:
         connection.rollback()
         raise
@@ -515,6 +703,8 @@ def _prepare_plan(
     database_path: Path,
     env_file: Path,
     frontend_dist: Path,
+    candidate_frontend: Path,
+    evidence_dir: Path,
     release_root: Path,
     release_id: str,
     explicit_pid: int | None,
@@ -532,6 +722,17 @@ def _prepare_plan(
         explicit_pid=explicit_pid,
         pid_file=pid_file,
     )
+    git_revision = str(report["git_revision"])
+    git_tree = _git_tree(project_root)
+    if candidate_frontend == frontend_dist:
+        raise RolloutError(
+            "candidate frontend must be built outside the deployed frontend/dist"
+        )
+    frontend_evidence = _candidate_frontend_evidence(candidate_frontend)
+    qualification_evidence = _qualification_evidence(
+        evidence_dir,
+        git_revision=git_revision,
+    )
     unversioned_schedules = _require_ui_selectable_v1_default(
         report,
         allow_unversioned=True,
@@ -543,6 +744,9 @@ def _prepare_plan(
     release_path = release_root / release_id
     if release_path.exists():
         raise RolloutError(f"release already exists: {release_path}")
+    topic_columns = report["schema"]["columns"].get("topic_profiles", [])
+    scheduled_column_missing = "scheduled_research_version" not in topic_columns
+    topic_row_count = int(report["topic_profile_content"]["row_count"])
     plan = {
         "command": "prepare",
         "apply": False,
@@ -553,7 +757,22 @@ def _prepare_plan(
         "frontend_snapshot": (
             str(release_path / "frontend_dist") if frontend_dist.exists() else None
         ),
-        "git_revision": report["git_revision"],
+        "candidate": {
+            "code": {
+                "git_revision": git_revision,
+                "git_tree": git_tree,
+                "snapshot": str(release_path / "candidate_source.tar"),
+            },
+            "frontend": {
+                **frontend_evidence,
+                "snapshot": str(release_path / "candidate_frontend_dist"),
+            },
+            "qualification_evidence": {
+                **qualification_evidence,
+                "snapshot": str(release_path / "qualification_evidence"),
+            },
+        },
+        "git_revision": git_revision,
         "active_builds": 0,
         "runtime_pids": report["runtime"]["pids"],
         "default_research_version": 1,
@@ -565,6 +784,22 @@ def _prepare_plan(
             "from": None,
             "to": 1,
             "count": unversioned_schedules,
+            "applied": False,
+        },
+        "scheduled_schema_migration": {
+            "planned": scheduled_column_missing,
+            "column": "topic_profiles.scheduled_research_version",
+            "operation": (
+                "ADD COLUMN INTEGER NOT NULL DEFAULT 1 CHECK(value IN (1, 2))"
+                if scheduled_column_missing
+                else None
+            ),
+            "existing_topic_rows_default_to_v1": (
+                topic_row_count if scheduled_column_missing else 0
+            ),
+            "content_sha256_before": report["topic_profile_content"][
+                "content_sha256"
+            ],
             "applied": False,
         },
         "restart_performed": False,
@@ -609,6 +844,8 @@ def prepare_release(
     database_path: Path,
     env_file: Path,
     frontend_dist: Path,
+    candidate_frontend: Path,
+    evidence_dir: Path,
     release_root: Path,
     release_id: str,
     apply: bool,
@@ -619,12 +856,16 @@ def prepare_release(
     database_path = database_path.resolve()
     env_file = env_file.resolve()
     frontend_dist = frontend_dist.resolve()
+    candidate_frontend = candidate_frontend.resolve()
+    evidence_dir = evidence_dir.resolve()
     release_root = release_root.resolve()
     plan, report = _prepare_plan(
         project_root=project_root,
         database_path=database_path,
         env_file=env_file,
         frontend_dist=frontend_dist,
+        candidate_frontend=candidate_frontend,
+        evidence_dir=evidence_dir,
         release_root=release_root,
         release_id=release_id,
         explicit_pid=explicit_pid,
@@ -637,6 +878,7 @@ def prepare_release(
     temporary_path = Path(
         tempfile.mkdtemp(prefix=f".{release_id}.", dir=release_root)
     )
+    database_mutated = False
     try:
         database_snapshot = temporary_path / "database.sqlite3"
         _backup_database(database_path, database_snapshot)
@@ -667,6 +909,28 @@ def prepare_release(
             shutil.copytree(frontend_dist, target)
             frontend_snapshot = target.name
 
+        candidate_source_snapshot = temporary_path / "candidate_source.tar"
+        _write_git_archive(project_root, candidate_source_snapshot)
+        candidate_frontend_snapshot = temporary_path / "candidate_frontend_dist"
+        shutil.copytree(candidate_frontend, candidate_frontend_snapshot)
+        if (
+            _tree_digest(candidate_frontend_snapshot)
+            != plan["candidate"]["frontend"]["tree_sha256"]
+        ):
+            raise RolloutError("candidate frontend changed during preparation")
+        qualification_snapshot = temporary_path / "qualification_evidence"
+        qualification_snapshot.mkdir(mode=0o700)
+        for filename, evidence in plan["candidate"]["qualification_evidence"][
+            "files"
+        ].items():
+            source = evidence_dir / filename
+            target = qualification_snapshot / filename
+            shutil.copy2(source, target)
+            if _sha256(target) != evidence["sha256"]:
+                raise RolloutError(
+                    f"qualification evidence changed during preparation: {filename}"
+                )
+
         pre_normalization_report = build_report(
             project_root=project_root,
             database_path=database_path,
@@ -690,10 +954,16 @@ def prepare_release(
             raise RolloutError("the Git worktree changed during prepare; release was not created")
         if pre_normalization_report["git_revision"] != report["git_revision"]:
             raise RolloutError("the Git revision changed during prepare; release was not created")
+        if _git_tree(project_root) != plan["candidate"]["code"]["git_tree"]:
+            raise RolloutError("the Git tree changed during prepare; release was not created")
 
-        normalized_count = _normalize_unversioned_schedules(
+        migration_evidence = _normalize_unversioned_schedules(
             database_path,
             expected_count=expected_unversioned,
+        )
+        database_mutated = bool(
+            migration_evidence["column_added"]
+            or migration_evidence["scheduled_rows_normalized_to_v1"]
         )
         qualification_report = build_report(
             project_root=project_root,
@@ -708,12 +978,30 @@ def prepare_release(
         scheduled_normalization = {
             **plan["scheduled_normalization"],
             "applied": True,
-            "count": normalized_count,
+            "count": migration_evidence["scheduled_rows_normalized_to_v1"],
         }
+        scheduled_schema_migration = {
+            **plan["scheduled_schema_migration"],
+            "applied": bool(migration_evidence["column_added"]),
+            "existing_topic_rows_default_to_v1": migration_evidence[
+                "existing_topic_rows_defaulted_to_v1"
+            ],
+            "content_sha256_after": migration_evidence[
+                "preserved_content_sha256"
+            ],
+        }
+        if (
+            scheduled_schema_migration["content_sha256_before"]
+            != scheduled_schema_migration["content_sha256_after"]
+        ):
+            raise RolloutError(
+                "scheduled schema migration did not preserve topic content"
+            )
+        prepared_at = _utc_now()
         manifest = {
             "format_version": FORMAT_VERSION,
             "release_id": release_id,
-            "prepared_at": _utc_now(),
+            "prepared_at": prepared_at,
             "project_root": str(project_root),
             "git_revision": report["git_revision"],
             "restart_performed": False,
@@ -736,14 +1024,43 @@ def prepare_release(
                 "source_tree_sha256": frontend_digest,
                 "snapshot": frontend_snapshot,
             },
+            "candidate": {
+                "code": {
+                    "git_revision": plan["candidate"]["code"]["git_revision"],
+                    "git_tree": plan["candidate"]["code"]["git_tree"],
+                    "snapshot": candidate_source_snapshot.name,
+                    "sha256": _sha256(candidate_source_snapshot),
+                },
+                "frontend": {
+                    "tree_sha256": plan["candidate"]["frontend"]["tree_sha256"],
+                    "toggle_markers": plan["candidate"]["frontend"][
+                        "toggle_markers"
+                    ],
+                    "snapshot": candidate_frontend_snapshot.name,
+                },
+                "qualification_evidence": {
+                    "files": plan["candidate"]["qualification_evidence"]["files"],
+                    "snapshot": qualification_snapshot.name,
+                },
+                "runtime_identity": {
+                    "revision": report["git_revision"],
+                    "timestamp": prepared_at,
+                },
+            },
             "scheduled_normalization": scheduled_normalization,
+            "scheduled_schema_migration": scheduled_schema_migration,
             "qualification_report": qualification_report,
         }
         manifest["artifacts"] = _artifact_checksums(temporary_path)
         _atomic_json_write(temporary_path / "manifest.json", manifest)
         final_path = release_root / release_id
         os.replace(temporary_path, final_path)
-    except Exception:
+    except Exception as exc:
+        if database_mutated:
+            raise RolloutError(
+                "prepare failed after database migration; the verified recovery "
+                f"snapshot was preserved at {temporary_path}"
+            ) from exc
         shutil.rmtree(temporary_path, ignore_errors=True)
         raise
 
@@ -751,6 +1068,7 @@ def prepare_release(
         **plan,
         "apply": True,
         "scheduled_normalization": scheduled_normalization,
+        "scheduled_schema_migration": scheduled_schema_migration,
         "manifest": str(release_root / release_id / "manifest.json"),
     }
 
@@ -805,11 +1123,77 @@ def _env_text_with_version(text: str, target: int) -> str:
     return f"{text}{VERSION_ENV_KEY}={target}\n"
 
 
-def _atomic_env_version_write(env_file: Path, target: int) -> None:
+def _env_text_with_setting(text: str, key: str, value: str) -> str:
+    pattern = re.compile(
+        rf"^(?P<prefix>\s*(?:export\s+)?{re.escape(key)}\s*=\s*)"
+        r"(?P<value>[^#\r\n]*?)"
+        r"(?P<suffix>\s*(?:#.*)?)(?P<newline>\r?\n)?$"
+    )
+    lines = text.splitlines(keepends=True)
+    matching_indices = [
+        index for index, line in enumerate(lines) if pattern.match(line)
+    ]
+    if len(matching_indices) > 1:
+        raise RolloutError(f"{key} appears more than once")
+    if matching_indices:
+        index = matching_indices[0]
+        match = pattern.match(lines[index])
+        assert match is not None
+        lines[index] = (
+            f"{match.group('prefix')}{value}"
+            f"{match.group('suffix')}{match.group('newline') or ''}"
+        )
+        return "".join(lines)
+    if text and not text.endswith(("\n", "\r")):
+        text += "\n"
+    return f"{text}{key}={value}\n"
+
+
+def _manifest_runtime_identity(manifest: dict[str, Any]) -> tuple[str, str]:
+    candidate = manifest.get("candidate")
+    identity = candidate.get("runtime_identity") if isinstance(candidate, dict) else None
+    if not isinstance(identity, dict):
+        raise RolloutError("release manifest has no candidate runtime identity")
+    revision = identity.get("revision")
+    timestamp = identity.get("timestamp")
+    if (
+        not isinstance(revision, str)
+        or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+        or not isinstance(timestamp, str)
+        or not timestamp.strip()
+    ):
+        raise RolloutError("release manifest has malformed candidate runtime identity")
+    return revision, timestamp
+
+
+def _env_text_for_release(
+    text: str,
+    *,
+    target: int,
+    revision: str,
+    timestamp: str,
+) -> str:
+    updated = _env_text_with_version(text, target)
+    updated = _env_text_with_setting(updated, RELEASE_REVISION_ENV_KEY, revision)
+    return _env_text_with_setting(updated, RELEASE_TIMESTAMP_ENV_KEY, timestamp)
+
+
+def _atomic_env_release_write(
+    env_file: Path,
+    *,
+    target: int,
+    revision: str,
+    timestamp: str,
+) -> None:
     if env_file.exists() and env_file.is_symlink():
         raise RolloutError(f"environment file cannot be a symlink: {env_file}")
     original = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
-    updated = _env_text_with_version(original, target)
+    updated = _env_text_for_release(
+        original,
+        target=target,
+        revision=revision,
+        timestamp=timestamp,
+    )
     if updated == original:
         return
     env_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -858,8 +1242,17 @@ def _validate_config_state(
         baseline = ""
     current = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
     allowed_states = {baseline}
+    revision, timestamp = _manifest_runtime_identity(manifest)
     for version in sorted(VALID_VERSIONS):
         allowed_states.add(_env_text_with_version(baseline, version))
+        allowed_states.add(
+            _env_text_for_release(
+                baseline,
+                target=version,
+                revision=revision,
+                timestamp=timestamp,
+            )
+        )
     if current not in allowed_states:
         raise RolloutError(
             "environment file drifted since prepare; refusing to overwrite unrelated changes"
@@ -889,6 +1282,7 @@ def activate_release(
         env_file=selected_env_file,
         allow_config_drift=allow_config_drift,
     )
+    revision, timestamp = _manifest_runtime_identity(manifest)
     result = {
         "command": "activate",
         "apply": apply,
@@ -896,10 +1290,20 @@ def activate_release(
         "target_research_version": target,
         "env_file": str(selected_env_file),
         "restart_performed": False,
+        "runtime_identity": {
+            "revision": revision,
+            "timestamp": timestamp,
+            "pinned_on_apply": True,
+        },
         "note": "A process restart or reload remains a separate operator action.",
     }
     if apply:
-        _atomic_env_version_write(selected_env_file, target)
+        _atomic_env_release_write(
+            selected_env_file,
+            target=target,
+            revision=revision,
+            timestamp=timestamp,
+        )
     return result
 
 
@@ -947,6 +1351,108 @@ def _restore_frontend_snapshot(
         shutil.rmtree(staging, ignore_errors=True)
 
 
+def install_release(
+    *,
+    manifest_path: Path,
+    apply: bool,
+    service_stopped: bool,
+    env_file: Path | None = None,
+    allow_config_drift: bool = False,
+) -> dict[str, Any]:
+    manifest, release_root = _load_manifest(manifest_path)
+    project_root = Path(str(manifest.get("project_root", ""))).resolve()
+    candidate = manifest.get("candidate")
+    code = candidate.get("code") if isinstance(candidate, dict) else None
+    frontend = candidate.get("frontend") if isinstance(candidate, dict) else None
+    if not isinstance(code, dict) or not isinstance(frontend, dict):
+        raise RolloutError("release manifest has no complete candidate package")
+    revision = code.get("git_revision")
+    git_tree = code.get("git_tree")
+    if _dirty_paths(project_root):
+        raise RolloutError("candidate installation requires a clean Git worktree")
+    if _git_revision(project_root) != revision or _git_tree(project_root) != git_tree:
+        raise RolloutError(
+            "checked-out backend does not match the prepared candidate"
+        )
+
+    expected_env_file = _manifest_env_path(manifest)
+    selected_env_file = (env_file or expected_env_file).resolve()
+    if selected_env_file != expected_env_file:
+        raise RolloutError(
+            "specified environment file does not match the prepared release manifest"
+        )
+    _validate_config_state(
+        manifest=manifest,
+        release_root=release_root,
+        env_file=selected_env_file,
+        allow_config_drift=allow_config_drift,
+    )
+
+    deployed_frontend = manifest.get("frontend")
+    if not isinstance(deployed_frontend, dict):
+        raise RolloutError("release manifest has no deployed frontend record")
+    destination = Path(str(deployed_frontend.get("source_path", ""))).resolve()
+    snapshot_name = frontend.get("snapshot")
+    if not isinstance(snapshot_name, str) or not snapshot_name:
+        raise RolloutError("release manifest has no candidate frontend snapshot")
+    snapshot = (release_root / snapshot_name).resolve()
+    try:
+        snapshot.relative_to(release_root)
+    except ValueError as exc:
+        raise RolloutError(
+            "candidate frontend snapshot escapes the release directory"
+        ) from exc
+    if not snapshot.is_dir() or snapshot.is_symlink():
+        raise RolloutError("candidate frontend snapshot is missing or unsafe")
+    _assert_safe_frontend_path(destination, project_root)
+    if _tree_digest(snapshot) != frontend.get("tree_sha256"):
+        raise RolloutError("candidate frontend tree fingerprint mismatch")
+
+    pids, pid_source = _detect_pids(explicit_pid=None, pid_file=None)
+    result = {
+        "command": "install",
+        "apply": apply,
+        "release_id": manifest["release_id"],
+        "candidate_revision": revision,
+        "candidate_frontend_tree_sha256": frontend["tree_sha256"],
+        "frontend_path": str(destination),
+        "env_file": str(selected_env_file),
+        "default_research_version": 1,
+        "runtime_pids": pids,
+        "pid_source": pid_source,
+        "service_stop_acknowledged": service_stopped,
+        "restart_performed": False,
+        "note": (
+            "Installation never stops or starts the service. An approved operator "
+            "must stop it before --apply and start it afterward."
+        ),
+    }
+    if not apply:
+        return result
+    if not service_stopped:
+        raise RolloutError(
+            "install --apply requires the explicit --service-stopped acknowledgement"
+        )
+    if pids:
+        raise RolloutError(
+            f"install refuses while Morning Dispatch PID(s) are running: {pids}"
+        )
+
+    identity_revision, identity_timestamp = _manifest_runtime_identity(manifest)
+    _atomic_env_release_write(
+        selected_env_file,
+        target=1,
+        revision=identity_revision,
+        timestamp=identity_timestamp,
+    )
+    _restore_frontend_snapshot(
+        snapshot=snapshot,
+        destination=destination,
+        project_root=project_root,
+    )
+    return {**result, "apply": True}
+
+
 def rollback_release(
     *,
     manifest_path: Path,
@@ -955,6 +1461,7 @@ def rollback_release(
     apply: bool,
     env_file: Path | None = None,
     allow_config_drift: bool = False,
+    backend_revision: str | None = None,
 ) -> dict[str, Any]:
     if not to_v1:
         raise RolloutError("rollback requires the explicit --to-v1 acknowledgement")
@@ -980,6 +1487,21 @@ def rollback_release(
     if restore_frontend and not snapshot_name:
         raise RolloutError("release has no prepared frontend snapshot to restore")
     project_root = Path(str(manifest.get("project_root", ""))).resolve()
+    identity_revision, identity_timestamp = _manifest_runtime_identity(manifest)
+    if backend_revision is not None:
+        if re.fullmatch(r"[0-9a-f]{40}", backend_revision) is None:
+            raise RolloutError("backend rollback revision must be a full Git SHA")
+        commit_check = subprocess.run(
+            ["git", "cat-file", "-e", f"{backend_revision}^{{commit}}"],
+            cwd=project_root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if commit_check.returncode != 0:
+            raise RolloutError("backend rollback revision is not available locally")
+        identity_revision = backend_revision
+        identity_timestamp = _utc_now()
     if restore_frontend:
         _assert_safe_frontend_path(frontend_path, project_root)
 
@@ -993,6 +1515,11 @@ def rollback_release(
         "frontend_path": str(frontend_path) if restore_frontend else None,
         "database_restore_performed": False,
         "restart_performed": False,
+        "runtime_identity": {
+            "revision": identity_revision,
+            "timestamp": identity_timestamp,
+            "pinned_on_apply": True,
+        },
         "note": "V2 database records and the prepared SQLite backup are preserved.",
     }
     if not apply:
@@ -1004,7 +1531,12 @@ def rollback_release(
             destination=frontend_path,
             project_root=project_root,
         )
-    _atomic_env_version_write(selected_env_file, 1)
+    _atomic_env_release_write(
+        selected_env_file,
+        target=1,
+        revision=identity_revision,
+        timestamp=identity_timestamp,
+    )
     return result
 
 
@@ -1017,6 +1549,7 @@ def _default_paths(project_root: Path) -> dict[str, Path]:
         "database": project_root / "runtime/data/db/morning_dispatch.sqlite3",
         "env_file": project_root / "runtime/local.env",
         "frontend_dist": project_root / "frontend/dist",
+        "evidence_dir": project_root / "runtime/release_evidence",
         "release_root": project_root / "runtime/releases",
     }
 
@@ -1025,6 +1558,17 @@ def _add_common_prepare_paths(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--database", type=Path, help="SQLite database path")
     parser.add_argument("--env-file", type=Path, help="runtime environment file")
     parser.add_argument("--frontend-dist", type=Path, help="deployed frontend dist")
+    parser.add_argument(
+        "--candidate-frontend",
+        required=True,
+        type=Path,
+        help="isolated, already-built V2 frontend distribution to package",
+    )
+    parser.add_argument(
+        "--evidence-dir",
+        type=Path,
+        help="directory containing current offline, inference, and live-source reports",
+    )
     parser.add_argument("--release-root", type=Path, help="release snapshot directory")
     parser.add_argument("--pid", type=int, help="runtime PID to record")
     parser.add_argument("--pid-file", type=Path, help="file containing runtime PID")
@@ -1036,7 +1580,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Mutation policy:\n"
-            "  prepare, activate, and rollback are dry-runs without --apply.\n"
+            "  prepare, install, activate, and rollback are dry-runs without --apply.\n"
             "  no command restarts the application.\n"
             "  rollback never restores the database automatically."
         ),
@@ -1066,6 +1610,24 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="create the prepared release snapshot",
     )
+
+    install_parser = subparsers.add_parser(
+        "install",
+        help="atomically publish the prepared candidate; dry-run by default",
+    )
+    install_parser.add_argument("--manifest", required=True, type=Path)
+    install_parser.add_argument(
+        "--service-stopped",
+        action="store_true",
+        help="required acknowledgement that the approved service stop completed",
+    )
+    install_parser.add_argument("--env-file", type=Path)
+    install_parser.add_argument(
+        "--allow-config-drift",
+        action="store_true",
+        help="explicitly permit unrelated env-file changes since prepare",
+    )
+    install_parser.add_argument("--apply", action="store_true")
 
     activate_parser = subparsers.add_parser(
         "activate",
@@ -1102,6 +1664,13 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="explicitly permit unrelated env-file changes since prepare",
     )
+    rollback_parser.add_argument(
+        "--backend-revision",
+        help=(
+            "full known-good Git SHA to pin when the backend checkout is also "
+            "being rolled back"
+        ),
+    )
     rollback_parser.add_argument("--apply", action="store_true")
     return parser.parse_args(argv)
 
@@ -1125,11 +1694,21 @@ def main(argv: Iterable[str] | None = None) -> int:
                 database_path=args.database or defaults["database"],
                 env_file=args.env_file or defaults["env_file"],
                 frontend_dist=args.frontend_dist or defaults["frontend_dist"],
+                candidate_frontend=args.candidate_frontend,
+                evidence_dir=args.evidence_dir or defaults["evidence_dir"],
                 release_root=args.release_root or defaults["release_root"],
                 release_id=args.release_id,
                 apply=args.apply,
                 explicit_pid=args.pid,
                 pid_file=args.pid_file,
+            )
+        elif args.command == "install":
+            result = install_release(
+                manifest_path=args.manifest,
+                apply=args.apply,
+                service_stopped=args.service_stopped,
+                env_file=args.env_file,
+                allow_config_drift=args.allow_config_drift,
             )
         elif args.command == "activate":
             result = activate_release(
@@ -1147,6 +1726,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 apply=args.apply,
                 env_file=args.env_file,
                 allow_config_drift=args.allow_config_drift,
+                backend_revision=args.backend_revision,
             )
     except RolloutError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

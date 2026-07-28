@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.agents.model.client import aclose_shared_model_clients
 from backend.app.core.http_pool import aclose_shared_clients
-from backend.app.api.admin import router as admin_router
+from backend.app.api.admin import capture_release_identity, router as admin_router
 from backend.app.api.research import router as research_router
 from backend.app.api.routes import delivery_router, router as api_router
 from backend.app.db.database import init_database
@@ -34,6 +34,7 @@ async def lifespan(_: FastAPI):
         await aclose_shared_clients()
 
 def create_app() -> FastAPI:
+    capture_release_identity()
     app = FastAPI(title="Dispatch", version="0.2.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
