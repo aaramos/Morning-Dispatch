@@ -1118,6 +1118,7 @@ def _live_v2_gate_metrics(
                 f"Gate 6: live-sources V2 build {index} contains a "
                 "structured full-pipeline retry"
             )
+        derived_required_recovery_success = False
         for retry in source_retries:
             structured_source_retry_count += 1
             required_sources = {
@@ -1143,24 +1144,72 @@ def _live_v2_gate_metrics(
                 required_sources=required_sources,
                 failures=failures,
             )
-            if (
-                required_recovery
-                and build.get("required_source_recovery_succeeded") is not True
-            ):
-                failures.append(
-                    f"Gate 6: live-sources V2 build {index} required-source "
-                    "recovery did not succeed"
-                )
             if reuse_proved:
                 structured_reuse_count += 1
             if reuse_applicable:
                 structured_reuse_applicable_count += 1
-            if reuse_proved and required_recovery:
+            hacker_news = [
+                adapter
+                for adapter in (
+                    build.get("adapters")
+                    if isinstance(build.get("adapters"), list)
+                    else []
+                )
+                if isinstance(adapter, dict)
+                and adapter.get("source") == "hacker_news"
+            ]
+            hacker_news_required_and_productive = (
+                len(hacker_news) == 1
+                and hacker_news[0].get("lane_priority") == "required"
+                and hacker_news[0].get("status") in PRODUCTIVE_ADAPTER_STATUSES
+                and isinstance(hacker_news[0].get("candidate_count"), int)
+                and not isinstance(hacker_news[0].get("candidate_count"), bool)
+                and int(hacker_news[0]["candidate_count"]) > 0
+            )
+            measured_gain = retry.get("measured_gain")
+            final_included_gain = retry.get("final_included_gain")
+            retried_sources = retry.get("retried_sources")
+            derived_required_recovery_success = (
+                build.get("scenario_id") == "live_hn_recovery_drill"
+                and required_recovery
+                and _valid_fingerprint(build.get("constraint_profile_sha256"))
+                and hacker_news_required_and_productive
+                and retry.get("retry_scope") == "source_only"
+                and isinstance(retried_sources, list)
+                and "hacker_news" in retried_sources
+                and isinstance(measured_gain, int)
+                and not isinstance(measured_gain, bool)
+                and measured_gain > 0
+                and isinstance(final_included_gain, int)
+                and not isinstance(final_included_gain, bool)
+                and final_included_gain > 0
+                and retry.get("stop_reason") == "retry_completed"
+                and scalar_full_retries == 0
+                and not full_retries
+                and reuse_proved
+            )
+            if derived_required_recovery_success:
                 mandatory_required_reuse_count += 1
-    if mandatory_required_reuse_count < 1:
+        reported_required_recovery_success = build.get(
+            "required_source_recovery_succeeded"
+        )
+        if (
+            build.get("required_source_recovery") is True
+            or build.get("scenario_id") == "live_hn_recovery_drill"
+            or reported_required_recovery_success is True
+        ) and reported_required_recovery_success is not (
+            derived_required_recovery_success
+        ):
+            failures.append(
+                f"Gate 6: live-sources V2 build {index} reported "
+                "required_source_recovery_succeeded disagrees with raw "
+                "recovery evidence"
+            )
+    if mandatory_required_reuse_count != 1:
         failures.append(
-            "Gate 6: at least one completed V2 build must prove a required-source "
-            "recovery with byte-for-byte artifact reuse"
+            "Gate 6: exactly one completed live_hn_recovery_drill V2 build "
+            "must prove required Hacker News recovery with positive gain and "
+            "byte-for-byte artifact reuse"
         )
 
     primary_payloads = finite_values("max_primary_endpoint_bytes")

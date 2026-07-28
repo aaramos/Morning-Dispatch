@@ -248,6 +248,8 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
             "excluded_reused_sources": ["google_news"],
             "disjoint_from_reused_sources": True,
         },
+        "measured_gain": 3,
+        "final_included_gain": 2,
         "stop_reason": "retry_completed",
         "reused_artifacts": builds[1]["query_revisions"][0]["reused_artifacts"],
     }
@@ -290,7 +292,9 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
                     else f"sample-{build_index}"
                 ),
                 "scenario_id": (
-                    f"scenario-{pair_id}"
+                    "live_hn_recovery_drill"
+                    if pair_id == "pair-0"
+                    else f"scenario-{pair_id}"
                     if isinstance(pair_id, str)
                     else f"scenario-{build_index}"
                 ),
@@ -672,7 +676,7 @@ def test_v2_source_only_retry_with_reuse_is_mandatory():
 
     assert passed is False
     assert any(
-        "must prove a required-source recovery" in item
+        "must prove required Hacker News recovery" in item
         for item in failures
     )
 
@@ -908,6 +912,38 @@ def test_retry_requires_structured_disjoint_fingerprint_proof():
     assert any("invalid byte-for-byte proof" in item for item in failures)
 
 
+def test_required_recovery_success_boolean_cannot_hide_no_gain():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    recovery = next(
+        build
+        for build in reports["live-sources"]["builds"]
+        if build.get("required_source_recovery") is True
+    )
+    recovery["source_retry_evidence"].update(
+        {
+            "measured_gain": 0,
+            "final_included_gain": 0,
+            "stop_reason": "no_measured_gain",
+        }
+    )
+    assert recovery["required_source_recovery_succeeded"] is True
+    _refresh_live_summary(reports)
+    assert reports["live-sources"]["summary"]["qualification_eligible"] is True
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any(
+        "required_source_recovery_succeeded disagrees with raw recovery evidence"
+        in item
+        for item in failures
+    )
+    assert any(
+        "must prove required Hacker News recovery" in item
+        for item in failures
+    )
+
+
 def test_retry_not_applicable_is_excluded_but_incidental_retry_cannot_qualify():
     reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
     unpaired = next(
@@ -943,7 +979,10 @@ def test_retry_not_applicable_is_excluded_but_incidental_retry_cannot_qualify():
     passed, failures = check_release_gates(reports)
 
     assert passed is False
-    assert any("must prove a required-source recovery" in item for item in failures)
+    assert any(
+        "must prove required Hacker News recovery" in item
+        for item in failures
+    )
 
 
 def test_live_inference_summary_tampering_is_rejected(monkeypatch, tmp_path):
