@@ -91,7 +91,9 @@ test("uses the canonical V2 interview facade and triggers the normal build UI", 
 });
 
 test("shows a retryable V2 blocker when startup fails before session creation", async ({ page }) => {
+  let streamPayload: Record<string, unknown> | null = null;
   await page.route("**/api/explore/refinement-sessions/stream", async (route) => {
+    streamPayload = route.request().postDataJSON() as Record<string, unknown>;
     await route.fulfill({
       status: 200,
       contentType: "text/event-stream",
@@ -121,6 +123,18 @@ test("shows a retryable V2 blocker when startup fails before session creation", 
     workspace.getByText("The V2 planner could not start.").first(),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Retry V2" })).toBeVisible();
+  expect(streamPayload?.research_version).toBe(2);
+  await expect(page.getByRole("button", { name: /V2 Preview/i })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByRole("button", { name: /V1 Stable/i })).toHaveAttribute(
+    "aria-pressed",
+    "false",
+  );
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("morning_dispatch_research_version")))
+    .toBe("2");
 });
 
 test("starts a clear V2 request without rendering an interview question", async ({ page }) => {
@@ -232,6 +246,20 @@ test("persists an explicit V2 choice while the deployment default remains V1", a
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem("morning_dispatch_research_version")))
     .toBe("2");
+
+  await page.getByRole("button", { name: /V1 Stable/i }).click();
+  await expect(page.getByRole("button", { name: /V1 Stable/i })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.reload();
+  await expect(page.getByRole("button", { name: /V1 Stable/i })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("morning_dispatch_research_version")))
+    .toBe("1");
 });
 
 test("does not render a paraphrased duplicate uncertainty on the next V2 turn", async ({ page }) => {
