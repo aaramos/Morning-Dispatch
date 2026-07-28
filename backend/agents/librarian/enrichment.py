@@ -413,18 +413,19 @@ async def _refine_ranked_articles_batched(
     ]
     translation_candidates: list[int] = []
     model_indexes: list[int] = []
-    eligible_model_indexes = [
+    required_model_indexes = [
         index
         for index, result in enumerate(output)
         if (
-            index < model_max_items
-            and result.enrichment_source not in MODEL_ENRICHED_SOURCES
+            result.enrichment_source not in MODEL_ENRICHED_SOURCES
             and result.tier != "dropped"
             and result.fetched
             and not _needs_metadata_translation(result)
         )
     ]
-    if required_inference and eligible_model_indexes and model_client is None:
+    if required_inference and required_model_indexes and model_max_items <= 0:
+        raise required_budget_exhausted("librarian")
+    if required_inference and required_model_indexes and model_client is None:
         raise required_model_unavailable("librarian")
     for index, result in enumerate(output):
         if _needs_metadata_translation(result):
@@ -463,6 +464,11 @@ async def _refine_ranked_articles_batched(
         max(0, available_calls - planned_batches - 3),
     )
     translation_indexes = translation_candidates[:translation_limit]
+    if (
+        required_inference
+        and len(translation_indexes) < len(translation_candidates)
+    ):
+        raise required_budget_exhausted("librarian")
 
     # Translation is intentionally downstream of early rank in Agentic V2. It
     # remains per-document because each selected article requests a full body.

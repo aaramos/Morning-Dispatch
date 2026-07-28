@@ -392,6 +392,27 @@ async def test_librarian_invalid_response_repairs_once_then_fails_closed() -> No
 
 
 @pytest.mark.anyio
+async def test_required_librarian_cannot_skip_eligible_items_with_zero_budget():
+    class NeverCalledModel:
+        config = type("Config", (), {"model": "unused-model"})()
+
+        async def complete_json(self, **_kwargs):
+            raise AssertionError("zero-budget model must not be called")
+
+    with pytest.raises(RequiredInferenceError) as error:
+        await refine_ranked_articles_with_model(
+            [_article("Eligible story")],
+            model_client=NeverCalledModel(),
+            model_max_items=0,
+            batch_size=2,
+            required_inference=True,
+        )
+
+    assert error.value.stage == "librarian"
+    assert error.value.code == "budget_exhausted"
+
+
+@pytest.mark.anyio
 async def test_required_timeout_is_a_structured_blocker() -> None:
     class TimeoutModel:
         config = type("Config", (), {"model": "timeout-model"})()
