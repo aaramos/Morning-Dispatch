@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from backend.app.db import database
 from backend.app.services import scheduler
+from backend.app.core.config import get_settings
 
 
 def configure_runtime(monkeypatch, tmp_path):
@@ -171,9 +173,19 @@ def test_scheduler_runs_due_topic_profiles(monkeypatch, tmp_path):
     scheduled_exploration_ids: list[str] = []
     delivered: list[str] = []
 
-    async def fake_run_scheduled(topic_id: str, source_selection: dict[str, bool] | None = None):
+    async def fake_run_scheduled(
+        topic_id: str,
+        source_selection: dict[str, bool] | None = None,
+        research_version: int | None = None,
+    ):
         started.append(topic_id)
-        exploration = database.create_exploration(topic_id=topic_id, mode="scheduled", source_selection=source_selection or {})
+        assert research_version == 1
+        exploration = database.create_exploration(
+            topic_id=topic_id,
+            mode="scheduled",
+            source_selection=source_selection or {},
+            research_version=research_version,
+        )
         database.update_exploration_status(exploration["exploration_id"], status="complete", brief_ref="/tmp/fake-brief.html")
         scheduled_exploration_ids.append(str(exploration["exploration_id"]))
         return {"exploration": {"exploration_id": exploration["exploration_id"]}}
@@ -212,8 +224,17 @@ def test_scheduler_sends_topic_digest_to_configured_recipients(monkeypatch, tmp_
 
     sent: list[tuple[str, str | None]] = []
 
-    async def fake_run_scheduled(topic_id: str, source_selection: dict[str, bool] | None = None):
-        exploration = database.create_exploration(topic_id=topic_id, mode="scheduled", source_selection=source_selection or {})
+    async def fake_run_scheduled(
+        topic_id: str,
+        source_selection: dict[str, bool] | None = None,
+        research_version: int | None = None,
+    ):
+        exploration = database.create_exploration(
+            topic_id=topic_id,
+            mode="scheduled",
+            source_selection=source_selection or {},
+            research_version=research_version,
+        )
         database.update_exploration_status(exploration["exploration_id"], status="complete", brief_ref="/tmp/fake-brief.html")
         return {"exploration": {"exploration_id": exploration["exploration_id"]}}
 
@@ -247,9 +268,18 @@ def test_scheduler_pauses_topic_email_after_first_delivery_failure(monkeypatch, 
     started: list[str] = []
     sent: list[str] = []
 
-    async def fake_run_scheduled(topic_id: str, source_selection: dict[str, bool] | None = None):
+    async def fake_run_scheduled(
+        topic_id: str,
+        source_selection: dict[str, bool] | None = None,
+        research_version: int | None = None,
+    ):
         started.append(topic_id)
-        exploration = database.create_exploration(topic_id=topic_id, mode="scheduled", source_selection=source_selection or {})
+        exploration = database.create_exploration(
+            topic_id=topic_id,
+            mode="scheduled",
+            source_selection=source_selection or {},
+            research_version=research_version,
+        )
         database.update_exploration_status(exploration["exploration_id"], status="complete", brief_ref="/tmp/fake-brief.html")
         return {"exploration": {"exploration_id": exploration["exploration_id"]}}
 
@@ -296,3 +326,185 @@ def test_topic_due_checks_hourly_interval(monkeypatch, tmp_path):
 
     assert scheduler.is_topic_due(topic, latest_run, datetime(2026, 5, 22, 10, 30, tzinfo=UTC)) is False
     assert scheduler.is_topic_due(topic, latest_run, datetime(2026, 5, 22, 11, 0, tzinfo=UTC)) is True
+
+
+def test_scheduler_passes_durable_topic_research_version(monkeypatch, tmp_path):
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    topic = database.upsert_topic_profile(
+        {
+            "statement": "Agentic scheduled research",
+            "scope": "Agentic scheduled research",
+            "schedule": "hourly",
+            "scheduled_research_version": 2,
+            "source_selection": {"web_search": False},
+        }
+    )
+    observed: list[int | None] = []
+
+    async def fake_run_scheduled(
+        topic_id: str,
+        source_selection: dict[str, bool] | None = None,
+        research_version: int | None = None,
+    ):
+        observed.append(research_version)
+        exploration = database.create_exploration(
+            topic_id=topic_id,
+            mode="scheduled",
+            source_selection=source_selection or {},
+            research_version=research_version,
+        )
+        completed = database.update_exploration_status(
+            exploration["exploration_id"],
+            status="complete",
+        )
+        return {"exploration": completed}
+
+    monkeypatch.setattr(scheduler.explore, "run_scheduled", fake_run_scheduled)
+
+    count = asyncio.run(
+        scheduler.run_due_digests_once(datetime(2026, 5, 22, 12, 0, tzinfo=UTC))
+    )
+
+    assert count == 1
+    assert observed == [2]
+    latest = database.get_latest_exploration(
+        topic_id=topic["topic_id"],
+        mode="scheduled",
+    )
+    assert latest["research_version"] == 2
+
+
+def test_scheduler_runs_shadow_after_production_delivery_and_isolates_failure(
+    monkeypatch,
+    tmp_path,
+):
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    topic = database.upsert_topic_profile(
+        {
+            "statement": "Shadow ordering",
+            "scope": "Shadow ordering",
+            "schedule": "hourly",
+            "scheduled_research_version": 1,
+            "source_selection": {"web_search": False},
+            "delivery_config": {"email_enabled": True},
+        }
+    )
+    events: list[str] = []
+
+    async def fake_run_scheduled(
+        topic_id: str,
+        source_selection: dict[str, bool] | None = None,
+        research_version: int | None = None,
+    ):
+        events.append("production")
+        exploration = database.create_exploration(
+            topic_id=topic_id,
+            mode="scheduled",
+            source_selection=source_selection or {},
+            research_version=research_version,
+        )
+        completed = database.update_exploration_status(
+            exploration["exploration_id"],
+            status="complete",
+        )
+        return {"exploration": completed}
+
+    def fake_delivery(*_args, **_kwargs):
+        events.append("delivery")
+        return {"status": "sent"}
+
+    async def failing_shadow(*_args, **_kwargs):
+        events.append("shadow")
+        raise RuntimeError("shadow-only failure")
+
+    settings = replace(
+        get_settings(),
+        v2_shadow_enabled=True,
+        v2_shadow_topic_allowlist=(topic["topic_id"],),
+        v2_shadow_max_runs_per_tick=1,
+    )
+    monkeypatch.setattr(scheduler, "get_settings", lambda: settings)
+    monkeypatch.setattr(scheduler.explore, "run_scheduled", fake_run_scheduled)
+    monkeypatch.setattr(
+        scheduler.email_delivery,
+        "send_exploration_brief",
+        fake_delivery,
+    )
+    monkeypatch.setattr(
+        scheduler.shadow_research,
+        "run_v2_shadow",
+        failing_shadow,
+    )
+
+    count = asyncio.run(
+        scheduler.run_due_digests_once(datetime(2026, 5, 22, 12, 0, tzinfo=UTC))
+    )
+
+    assert count == 1
+    assert events == ["production", "delivery", "shadow"]
+    assert scheduler.status()["last_shadow_started_count"] == 1
+    assert database.get_topic_profile(topic["topic_id"])["profile"][
+        "delivery_config"
+    ]["last_delivery_status"] == "sent"
+
+
+def test_scheduler_enforces_shadow_runs_per_tick(monkeypatch, tmp_path):
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    topics = [
+        database.upsert_topic_profile(
+            {
+                "statement": f"Bounded shadow {index}",
+                "scope": f"Bounded shadow {index}",
+                "schedule": "hourly",
+                "scheduled_research_version": 1,
+                "source_selection": {"web_search": False},
+            }
+        )
+        for index in range(2)
+    ]
+    shadowed: list[str] = []
+
+    async def fake_run_scheduled(
+        topic_id: str,
+        source_selection: dict[str, bool] | None = None,
+        research_version: int | None = None,
+    ):
+        exploration = database.create_exploration(
+            topic_id=topic_id,
+            mode="scheduled",
+            source_selection=source_selection or {},
+            research_version=research_version,
+        )
+        completed = database.update_exploration_status(
+            exploration["exploration_id"],
+            status="complete",
+        )
+        return {"exploration": completed}
+
+    async def fake_shadow(topic, **_kwargs):
+        shadowed.append(topic["topic_id"])
+        return {"status": "complete"}
+
+    settings = replace(
+        get_settings(),
+        v2_shadow_enabled=True,
+        v2_shadow_topic_allowlist=tuple(topic["topic_id"] for topic in topics),
+        v2_shadow_max_runs_per_tick=1,
+    )
+    monkeypatch.setattr(scheduler, "get_settings", lambda: settings)
+    monkeypatch.setattr(scheduler.explore, "run_scheduled", fake_run_scheduled)
+    monkeypatch.setattr(
+        scheduler.shadow_research,
+        "run_v2_shadow",
+        fake_shadow,
+    )
+
+    count = asyncio.run(
+        scheduler.run_due_digests_once(datetime(2026, 5, 22, 12, 0, tzinfo=UTC))
+    )
+
+    assert count == 2
+    assert len(shadowed) == 1

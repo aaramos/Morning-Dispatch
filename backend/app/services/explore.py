@@ -140,7 +140,10 @@ def save_topic_profile(payload: dict[str, Any]) -> dict[str, Any]:
     payload["must_have_aliases"] = canonical_aliases
 
     profile = TopicProfile.from_dict(payload)
-    return database.upsert_topic_profile(profile.to_dict())
+    stored = profile.to_dict()
+    if payload.get("scheduled_research_version") in {1, 2}:
+        stored["scheduled_research_version"] = int(payload["scheduled_research_version"])
+    return database.upsert_topic_profile(stored)
 
 
 async def podcast_show_candidates(topic_id: str) -> dict[str, Any] | None:
@@ -426,6 +429,7 @@ async def run_discovery(
     source_selection: dict[str, bool] | None = None,
     candidate_limit: int = 250,
     lookback_hours: int | None = None,
+    research_version: int | None = None,
 ) -> dict[str, Any] | None:
     record = database.get_topic_profile(topic_id)
     if record is None:
@@ -439,6 +443,7 @@ async def run_discovery(
         topic_id=topic_id,
         mode=mode,
         source_selection=merged_selection,
+        research_version=research_version,
     )
     try:
         context = SourceAdapterContext(
@@ -590,6 +595,10 @@ async def run_scheduled(
     source_selection: dict[str, bool] | None = None,
     candidate_limit: int = 250,
     lookback_hours: int | None = None,
+    research_version: int | None = None,
+    execution_kind: str = "production",
+    publish_brief: bool = True,
+    profile_override: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     return await _run_exploration(
         topic_id,
@@ -597,6 +606,10 @@ async def run_scheduled(
         source_selection=source_selection,
         candidate_limit=candidate_limit,
         lookback_hours=lookback_hours,
+        research_version=research_version,
+        execution_kind=execution_kind,
+        publish_brief=publish_brief,
+        profile_override=profile_override,
     )
 
 
@@ -608,13 +621,20 @@ async def _run_exploration(
     candidate_limit: int,
     lookback_hours: int | None,
     existing_exploration: dict[str, Any] | None = None,
+    research_version: int | None = None,
+    execution_kind: str = "production",
+    publish_brief: bool = True,
+    profile_override: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     started_at = monotonic()
     record = database.get_topic_profile(topic_id)
     if record is None:
         return None
 
-    profile = TopicProfile.from_dict(record["profile"])
+    profile_payload = dict(profile_override or record["profile"])
+    profile_payload["topic_id"] = topic_id
+    profile_payload.setdefault("statement", record["statement"])
+    profile = TopicProfile.from_dict(profile_payload)
     merged_selection = _merged_source_selection(profile, source_selection)
     lookback_hours = _resolve_lookback_hours(profile, lookback_hours)
     candidate_limit = _resolve_candidate_limit(profile, candidate_limit)
@@ -625,6 +645,8 @@ async def _run_exploration(
             topic_id=topic_id,
             mode=mode,
             source_selection=merged_selection,
+            research_version=research_version,
+            execution_kind=execution_kind,
         )
 
     exploration_id = str(exploration["exploration_id"])
@@ -903,7 +925,8 @@ async def _run_exploration(
         # Feedback loop (item 6): learn promoted sources from whatever produced
         # included content on every run mode, not just scheduled ones, so the loop
         # is active for all sources and shapes future discovery queries.
-        _promote_explore_sources(topic_id=topic_id, discovery=discovery, article_results=article_results)
+        if execution_kind == "production":
+            _promote_explore_sources(topic_id=topic_id, discovery=discovery, article_results=article_results)
         _set_pipeline_stage(progress, "done", "running")
         progress["queue"] = {
             **dict(progress.get("queue") or {}),
@@ -937,43 +960,51 @@ async def _run_exploration(
 
         digest_stats = build_stats()
         _apply_model_health_to_progress(progress, digest_stats)
-        # Render ONCE (P5): the publishing duration can only be known after the
-        # render, so the stats sidebar is rendered with a sentinel stage value and
-        # the measured duration is patched into the HTML afterwards, instead of
-        # rendering and writing the whole brief a second time.
-        digest_stats["stage_seconds"]["publishing"] = _PUBLISHING_SENTINEL_SECONDS
-        sentinel_text = database._format_stage_duration(_PUBLISHING_SENTINEL_SECONDS)
-        html = database.render_ingested_issue(
-            title,
-            snapshot,
-            payloads,
-            article_results,
-            lookback_hours,
-            generated_at=database.utc_now(),
-            issue_id=exploration_id,
-            digest_stats=digest_stats,
-            newsletter_payloads=newsletter_source_notes,
-            source_selection=merged_selection,
-        )
-        stage_seconds["publishing"] = _elapsed_stage_seconds(stage_started)
-        digest_stats["stage_seconds"]["publishing"] = stage_seconds["publishing"]
-        html = html.replace(
-            sentinel_text,
-            database._format_stage_duration(stage_seconds["publishing"]),
-        )
-        brief_ref = _write_exploration_brief(exploration_id, html)
-        database.record_served_undated_items(
-            current_profile.topic_id,
-            _served_undated_items_from_results(article_results),
-        )
+        brief_ref: str | None = None
+        if publish_brief:
+            # Render ONCE (P5): the publishing duration can only be known after the
+            # render, so the stats sidebar is rendered with a sentinel stage value and
+            # the measured duration is patched into the HTML afterwards.
+            digest_stats["stage_seconds"]["publishing"] = _PUBLISHING_SENTINEL_SECONDS
+            sentinel_text = database._format_stage_duration(_PUBLISHING_SENTINEL_SECONDS)
+            html = database.render_ingested_issue(
+                title,
+                snapshot,
+                payloads,
+                article_results,
+                lookback_hours,
+                generated_at=database.utc_now(),
+                issue_id=exploration_id,
+                digest_stats=digest_stats,
+                newsletter_payloads=newsletter_source_notes,
+                source_selection=merged_selection,
+            )
+            stage_seconds["publishing"] = _elapsed_stage_seconds(stage_started)
+            digest_stats["stage_seconds"]["publishing"] = stage_seconds["publishing"]
+            html = html.replace(
+                sentinel_text,
+                database._format_stage_duration(stage_seconds["publishing"]),
+            )
+            brief_ref = _write_exploration_brief(exploration_id, html)
+            database.record_served_undated_items(
+                current_profile.topic_id,
+                _served_undated_items_from_results(article_results),
+            )
+        else:
+            # Shadow builds perform discovery, fetching, ranking, editorial review,
+            # and evaluation, but deliberately stop before publication.
+            stage_seconds["publishing"] = 0.0
+            digest_stats["stage_seconds"]["publishing"] = 0.0
 
         progress["brief"] = {
             "title": title,
-            "html_path": f"/api/explore/explorations/{exploration_id}/brief/html",
-            "snapshot": snapshot,
             "stats": digest_stats,
             "candidate_count": len(payloads),
+            "published": publish_brief,
         }
+        if publish_brief:
+            progress["brief"]["html_path"] = f"/api/explore/explorations/{exploration_id}/brief/html"
+            progress["brief"]["snapshot"] = snapshot
         if int(exploration.get("research_version") or 1) == 2:
             from backend.agents.research.evaluator import evaluate_completed_brief
 
@@ -1021,9 +1052,14 @@ async def _run_exploration(
             "discovery": discovery.to_dict(),
             "brief": {
                 "title": title,
-                "html_path": f"/api/explore/explorations/{exploration_id}/brief/html",
                 "snapshot": snapshot,
                 "stats": digest_stats,
+                "published": publish_brief,
+                **(
+                    {"html_path": f"/api/explore/explorations/{exploration_id}/brief/html"}
+                    if publish_brief
+                    else {}
+                ),
             },
         }
     except Exception as exc:  # pragma: no cover - important path for production reliability.

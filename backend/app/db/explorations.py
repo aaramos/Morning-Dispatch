@@ -40,11 +40,16 @@ def create_exploration(
     source_selection: dict[str, bool],
     status: str = "running",
     research_version: int | None = None,
+    execution_kind: str = "production",
 ) -> dict[str, Any]:
     if status not in {"queued", "running", "complete", "failed"}:
         raise ValueError("Unsupported exploration status")
     if research_version is None:
         research_version = get_settings().research_version
+    if research_version not in {1, 2}:
+        raise ValueError("research_version must be 1 or 2")
+    if execution_kind not in {"production", "shadow"}:
+        raise ValueError("execution_kind must be production or shadow")
     now = utc_now()
     exploration_id = new_id()
     with connect() as connection:
@@ -52,9 +57,10 @@ def create_exploration(
             """
             INSERT INTO explorations (
               exploration_id, topic_id, mode, source_selection_json, status,
-              progress_json, brief_ref, emailed, research_version, started_at, finished_at
+              progress_json, brief_ref, emailed, research_version, execution_kind,
+              started_at, finished_at
             )
-            VALUES (?, ?, ?, ?, ?, '{}', NULL, 0, ?, ?, NULL)
+            VALUES (?, ?, ?, ?, ?, '{}', NULL, 0, ?, ?, ?, NULL)
             """,
             (
                 exploration_id,
@@ -63,6 +69,7 @@ def create_exploration(
                 json.dumps(source_selection, sort_keys=True),
                 status,
                 research_version,
+                execution_kind,
                 now,
             ),
         )
@@ -76,9 +83,10 @@ def get_latest_exploration(
     topic_id: str,
     mode: str | None = None,
     status: str | None = None,
+    execution_kind: str = "production",
 ) -> dict[str, Any] | None:
-    conditions = ["topic_id = ?", "deleted_at IS NULL"]
-    values: list[Any] = [topic_id]
+    conditions = ["topic_id = ?", "deleted_at IS NULL", "execution_kind = ?"]
+    values: list[Any] = [topic_id, execution_kind]
     if mode is not None:
         conditions.append("mode = ?")
         values.append(mode)
@@ -265,9 +273,12 @@ def list_explorations(
     include_deleted: bool = False,
     only_deleted: bool = False,
     summary_only: bool = False,
+    include_shadow: bool = False,
 ) -> list[dict[str, Any]]:
     conditions: list[str] = []
     values: list[Any] = []
+    if not include_shadow:
+        conditions.append("execution_kind = 'production'")
     if topic_id:
         conditions.append("topic_id = ?")
         values.append(topic_id)

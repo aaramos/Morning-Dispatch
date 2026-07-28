@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from backend.agents.librarian.date_text import parse_iso_datetime
 from backend.app.core.config import get_settings
 from backend.app.db import database
-from backend.app.services import digest_runner, email_delivery, explore
+from backend.app.services import digest_runner, email_delivery, explore, shadow_research
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,7 @@ _running_digest_ids: set[str] = set()
 _last_check_at: str | None = None
 _last_error: str | None = None
 _last_started_count = 0
+_last_shadow_started_count = 0
 
 
 async def start_scheduler() -> None:
@@ -58,16 +59,28 @@ def status() -> dict[str, Any]:
         "timezone": settings.scheduler_timezone,
         "last_check_at": _last_check_at,
         "last_started_count": _last_started_count,
+        "last_shadow_started_count": _last_shadow_started_count,
         "last_error": _last_error,
         "running_digest_ids": sorted(_running_digest_ids),
+        "v2_shadow": {
+            "enabled": settings.v2_shadow_enabled,
+            "topic_allowlist": list(settings.v2_shadow_topic_allowlist),
+            "max_runs_per_tick": settings.v2_shadow_max_runs_per_tick,
+            "candidate_limit": settings.v2_shadow_candidate_limit,
+            "max_sources": settings.v2_shadow_max_sources,
+            "max_model_calls": settings.v2_shadow_max_model_calls,
+            **database.shadow_research_summary(),
+        },
     }
 
 
 async def run_due_digests_once(now: datetime | None = None) -> int:
-    global _last_check_at, _last_error, _last_started_count
+    global _last_check_at, _last_error, _last_started_count, _last_shadow_started_count
     current_time = now or datetime.now(UTC)
+    settings = get_settings()
     _last_check_at = current_time.isoformat(timespec="seconds")
     started_count = 0
+    shadow_started_count = 0
     delivery_error_seen = False
 
     for digest in database.list_digests():
@@ -111,33 +124,48 @@ async def run_due_digests_once(now: datetime | None = None) -> int:
             result = await explore.run_scheduled(
                 topic_id,
                 source_selection=topic.get("profile", {}).get("source_selection", {}),
+                research_version=int(topic.get("scheduled_research_version") or 1),
             )
             if result is None:
                 raise RuntimeError("Scheduled topic profile was not found.")
             delivery_config = topic.get("profile", {}).get("delivery_config") if isinstance(topic.get("profile"), dict) else {}
-            if not _scheduled_email_enabled(delivery_config):
-                continue
-            if _scheduled_delivery_paused(delivery_config):
-                logger.warning("Scheduled email delivery is paused after a failed send for topic %s", topic_id)
-                continue
             exploration_id = str(result["exploration"]["exploration_id"])
-            deliveries = [
-                email_delivery.send_exploration_brief(exploration_id, recipient_email=recipient)
-                for recipient in _scheduled_recipient_emails(delivery_config)
-            ]
-            delivery = next((item for item in deliveries if item.get("status") == "failed"), deliveries[-1] if deliveries else {"status": "skipped", "error": "No delivery email configured."})
-            if delivery.get("status") == "failed" or delivery.get("status") == "skipped":
-                error = str(delivery.get("error") or "Email delivery failed.")
-                database.record_topic_delivery_result(topic_id=topic_id, status="failed", error=error)
-                _last_error = f"Scheduled explore {topic_id}: {error}"
-                delivery_error_seen = True
-                logger.warning("Scheduled email delivery failed for topic %s: %s", topic_id, error)
-            elif deliveries and all(item.get("status") == "sent" for item in deliveries):
-                database.record_topic_delivery_result(
-                    topic_id=topic_id,
-                    status="sent",
-                    delivered_at=str(delivery.get("delivered_at") or datetime.now(UTC).isoformat(timespec="seconds")),
-                )
+            if _scheduled_email_enabled(delivery_config):
+                if _scheduled_delivery_paused(delivery_config):
+                    logger.warning("Scheduled email delivery is paused after a failed send for topic %s", topic_id)
+                else:
+                    deliveries = [
+                        email_delivery.send_exploration_brief(exploration_id, recipient_email=recipient)
+                        for recipient in _scheduled_recipient_emails(delivery_config)
+                    ]
+                    delivery = next((item for item in deliveries if item.get("status") == "failed"), deliveries[-1] if deliveries else {"status": "skipped", "error": "No delivery email configured."})
+                    if delivery.get("status") == "failed" or delivery.get("status") == "skipped":
+                        error = str(delivery.get("error") or "Email delivery failed.")
+                        database.record_topic_delivery_result(topic_id=topic_id, status="failed", error=error)
+                        _last_error = f"Scheduled explore {topic_id}: {error}"
+                        delivery_error_seen = True
+                        logger.warning("Scheduled email delivery failed for topic %s: %s", topic_id, error)
+                    elif deliveries and all(item.get("status") == "sent" for item in deliveries):
+                        database.record_topic_delivery_result(
+                            topic_id=topic_id,
+                            status="sent",
+                            delivered_at=str(delivery.get("delivered_at") or datetime.now(UTC).isoformat(timespec="seconds")),
+                        )
+            if (
+                shadow_started_count < settings.v2_shadow_max_runs_per_tick
+                and shadow_research.topic_is_shadow_eligible(topic, settings)
+            ):
+                shadow_started_count += 1
+                try:
+                    await shadow_research.run_v2_shadow(
+                        topic,
+                        production_exploration_id=exploration_id,
+                        settings=settings,
+                    )
+                except Exception:
+                    # Shadow qualification is strictly lower priority than the
+                    # production brief and must never change delivery outcome.
+                    logger.exception("V2 shadow qualification failed for topic %s", topic_id)
         except Exception as exc:  # pragma: no cover - scheduler must keep running.
             _last_error = f"Scheduled explore {topic_id}: {exc}"
             logger.exception("Scheduled topic profile run failed for %s", topic_id)
@@ -145,6 +173,7 @@ async def run_due_digests_once(now: datetime | None = None) -> int:
             _running_digest_ids.discard(running_key)
 
     _last_started_count = started_count
+    _last_shadow_started_count = shadow_started_count
     if started_count and not delivery_error_seen:
         _last_error = None
     return started_count

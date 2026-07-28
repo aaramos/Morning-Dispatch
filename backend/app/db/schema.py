@@ -23,12 +23,14 @@ CREATE TABLE IF NOT EXISTS digests (
 );
 
 CREATE TABLE IF NOT EXISTS topic_profiles (
-  topic_id        TEXT PRIMARY KEY,
-  statement       TEXT NOT NULL,
-  profile_json    TEXT NOT NULL,
-  schedule        TEXT,
-  created_at      TEXT NOT NULL,
-  updated_at      TEXT NOT NULL
+  topic_id                   TEXT PRIMARY KEY,
+  statement                  TEXT NOT NULL,
+  profile_json               TEXT NOT NULL,
+  schedule                   TEXT,
+  scheduled_research_version INTEGER NOT NULL DEFAULT 1
+                             CHECK(scheduled_research_version IN (1, 2)),
+  created_at                 TEXT NOT NULL,
+  updated_at                 TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS refinement_sessions (
@@ -55,6 +57,8 @@ CREATE TABLE IF NOT EXISTS explorations (
   brief_ref              TEXT,
   emailed                INTEGER NOT NULL DEFAULT 0,
   research_version       INTEGER NOT NULL DEFAULT 1 CHECK(research_version IN (1, 2)),
+  execution_kind         TEXT NOT NULL DEFAULT 'production'
+                         CHECK(execution_kind IN ('production', 'shadow')),
   started_at             TEXT NOT NULL,
   finished_at            TEXT,
   deleted_at             TEXT,
@@ -513,6 +517,29 @@ CREATE TABLE IF NOT EXISTS strategy_experiment_results (
   UNIQUE(challenger_version_id, comparison_key)
 );
 
+CREATE TABLE IF NOT EXISTS shadow_research_runs (
+  shadow_run_id             TEXT PRIMARY KEY,
+  topic_id                  TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+  production_exploration_id TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL,
+  shadow_exploration_id     TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL,
+  research_session_id       TEXT REFERENCES research_sessions(session_id) ON DELETE SET NULL,
+  research_version          INTEGER NOT NULL DEFAULT 2 CHECK(research_version = 2),
+  status                    TEXT NOT NULL
+                            CHECK(status IN ('planning','running','complete','blocked','failed')),
+  candidate_limit           INTEGER NOT NULL,
+  source_limit              INTEGER NOT NULL,
+  model_call_limit          INTEGER NOT NULL,
+  query_lineage_json        TEXT NOT NULL DEFAULT '[]',
+  evaluation_json           TEXT NOT NULL DEFAULT '{}',
+  model_metrics_json        TEXT NOT NULL DEFAULT '{}',
+  source_metrics_json       TEXT NOT NULL DEFAULT '{}',
+  duration_seconds          REAL,
+  error_detail              TEXT,
+  created_at                TEXT NOT NULL,
+  started_at                TEXT NOT NULL,
+  finished_at               TEXT
+) STRICT;
+
 CREATE INDEX IF NOT EXISTS idx_research_sessions_topic ON research_sessions(topic_id);
 CREATE INDEX IF NOT EXISTS idx_research_uncertainties_session ON research_uncertainties(session_id);
 CREATE INDEX IF NOT EXISTS idx_agent_actions_session ON agent_actions(session_id);
@@ -520,4 +547,8 @@ CREATE INDEX IF NOT EXISTS idx_strategy_versions_topic ON strategy_versions(topi
 CREATE INDEX IF NOT EXISTS idx_query_attempts_session ON query_attempts(session_id);
 CREATE INDEX IF NOT EXISTS idx_brief_evaluations_exploration ON brief_evaluations(exploration_id);
 CREATE INDEX IF NOT EXISTS idx_strategy_experiment_challenger ON strategy_experiment_results(challenger_version_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_shadow_research_runs_topic_created
+  ON shadow_research_runs(topic_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_shadow_research_runs_status
+  ON shadow_research_runs(status, created_at DESC);
 """

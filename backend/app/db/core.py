@@ -81,6 +81,8 @@ def init_database() -> None:
         _ensure_inference_metric_status_values(connection)
         _ensure_inference_metric_route_name_column(connection)
         _ensure_research_version_columns(connection)
+        _ensure_scheduled_research_columns(connection)
+        _ensure_shadow_research_runs_table(connection)
         _ensure_agentic_v2_columns(connection)
         _ensure_default_profile(connection)
 
@@ -104,6 +106,78 @@ def _ensure_research_version_columns(connection: sqlite3.Connection) -> None:
                 connection.execute(f"UPDATE {table_name} SET research_version = {default_ver} WHERE research_version IS NULL")
         except sqlite3.OperationalError:
             pass
+
+
+def _ensure_scheduled_research_columns(connection: sqlite3.Connection) -> None:
+    """Migrate existing topic/exploration rows without changing their behavior."""
+    topic_columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(topic_profiles)").fetchall()
+    }
+    if topic_columns and "scheduled_research_version" not in topic_columns:
+        connection.execute(
+            """
+            ALTER TABLE topic_profiles
+            ADD COLUMN scheduled_research_version INTEGER NOT NULL DEFAULT 1
+            CHECK(scheduled_research_version IN (1, 2))
+            """
+        )
+    exploration_columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(explorations)").fetchall()
+    }
+    if exploration_columns and "execution_kind" not in exploration_columns:
+        connection.execute(
+            """
+            ALTER TABLE explorations
+            ADD COLUMN execution_kind TEXT NOT NULL DEFAULT 'production'
+            CHECK(execution_kind IN ('production', 'shadow'))
+            """
+        )
+
+
+def _ensure_shadow_research_runs_table(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS shadow_research_runs (
+          shadow_run_id             TEXT PRIMARY KEY,
+          topic_id                  TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+          production_exploration_id TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL,
+          shadow_exploration_id     TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL,
+          research_session_id       TEXT REFERENCES research_sessions(session_id) ON DELETE SET NULL,
+          research_version          INTEGER NOT NULL DEFAULT 2 CHECK(research_version = 2),
+          status                    TEXT NOT NULL
+                                    CHECK(status IN ('planning','running','complete','blocked','failed')),
+          candidate_limit           INTEGER NOT NULL,
+          source_limit              INTEGER NOT NULL,
+          model_call_limit          INTEGER NOT NULL,
+          query_lineage_json        TEXT NOT NULL DEFAULT '[]',
+          evaluation_json           TEXT NOT NULL DEFAULT '{}',
+          model_metrics_json        TEXT NOT NULL DEFAULT '{}',
+          source_metrics_json       TEXT NOT NULL DEFAULT '{}',
+          duration_seconds          REAL,
+          error_detail              TEXT,
+          created_at                TEXT NOT NULL,
+          started_at                TEXT NOT NULL,
+          finished_at               TEXT
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS idx_shadow_research_runs_topic_created
+          ON shadow_research_runs(topic_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_shadow_research_runs_status
+          ON shadow_research_runs(status, created_at DESC);
+        """
+    )
+    columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(shadow_research_runs)").fetchall()
+    }
+    if "model_call_limit" not in columns:
+        connection.execute(
+            """
+            ALTER TABLE shadow_research_runs
+            ADD COLUMN model_call_limit INTEGER NOT NULL DEFAULT 20
+            """
+        )
 
 
 def _ensure_agentic_v2_columns(connection: sqlite3.Connection) -> None:
@@ -295,12 +369,14 @@ def _ensure_explore_tables(connection: sqlite3.Connection) -> None:
     connection.executescript(
         """
         CREATE TABLE IF NOT EXISTS topic_profiles (
-          topic_id        TEXT PRIMARY KEY,
-          statement       TEXT NOT NULL,
-          profile_json    TEXT NOT NULL,
-          schedule        TEXT,
-          created_at      TEXT NOT NULL,
-          updated_at      TEXT NOT NULL
+          topic_id                   TEXT PRIMARY KEY,
+          statement                  TEXT NOT NULL,
+          profile_json               TEXT NOT NULL,
+          schedule                   TEXT,
+          scheduled_research_version INTEGER NOT NULL DEFAULT 1
+                                     CHECK(scheduled_research_version IN (1, 2)),
+          created_at                 TEXT NOT NULL,
+          updated_at                 TEXT NOT NULL
         ) STRICT;
 
         CREATE TABLE IF NOT EXISTS refinement_sessions (
@@ -327,6 +403,8 @@ def _ensure_explore_tables(connection: sqlite3.Connection) -> None:
           brief_ref              TEXT,
           emailed                INTEGER NOT NULL DEFAULT 0,
           research_version       INTEGER NOT NULL DEFAULT 1 CHECK(research_version IN (1, 2)),
+          execution_kind         TEXT NOT NULL DEFAULT 'production'
+                                 CHECK(execution_kind IN ('production', 'shadow')),
           started_at             TEXT NOT NULL,
           finished_at            TEXT,
           deleted_at             TEXT,

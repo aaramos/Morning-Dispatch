@@ -57,6 +57,7 @@ export type TopicProfile = {
     candidates?: Array<{ sender: string; sender_name?: string; subject?: string; message_count?: number; latest_at?: string | null }>;
   };
   schedule?: string | null;
+  scheduled_research_version?: 1 | 2;
   schedule_config?: Record<string, unknown>;
   delivery_config?: Record<string, unknown>;
   content_limits?: Partial<ContentLimitsDraft>;
@@ -70,6 +71,7 @@ export type TopicProfileResponse = {
   topic_id: string;
   statement: string;
   schedule: string | null;
+  scheduled_research_version?: 1 | 2;
   created_at?: string;
   updated_at?: string;
   profile: TopicProfile;
@@ -271,6 +273,17 @@ export type AdminStatus = {
     daily_run_time: string;
     timezone: string;
     last_error: string | null;
+    last_shadow_started_count?: number;
+    v2_shadow?: {
+      enabled: boolean;
+      topic_allowlist: string[];
+      max_runs_per_tick: number;
+      candidate_limit: number;
+      max_sources: number;
+      max_model_calls: number;
+      counts: Record<string, number>;
+      latest_run?: Record<string, unknown> | null;
+    };
   };
   model?: {
     model: string | null;
@@ -390,6 +403,7 @@ export type EditingDigestDraft = {
   topicId: string;
   preset: SchedulePreset;
   time: string;
+  scheduledResearchVersion: 1 | 2;
   emailEnabled: boolean;
   recipients: string[];
   newRecipient: string;

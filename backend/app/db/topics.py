@@ -20,20 +20,34 @@ def upsert_topic_profile(profile: dict[str, Any]) -> dict[str, Any]:
     now = utc_now()
     with connect() as connection:
         existing = connection.execute(
-            "SELECT created_at FROM topic_profiles WHERE topic_id = ?",
+            """
+            SELECT created_at, scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = ?
+            """,
             (topic_id,),
         ).fetchone()
         created_at = str(existing["created_at"]) if existing else now
+        scheduled_research_version = profile.get("scheduled_research_version")
+        if scheduled_research_version is None and existing is not None:
+            scheduled_research_version = existing["scheduled_research_version"]
+        if scheduled_research_version is None:
+            scheduled_research_version = 1
+        if scheduled_research_version not in {1, 2}:
+            raise ValueError("scheduled_research_version must be 1 or 2")
+        profile["scheduled_research_version"] = int(scheduled_research_version)
         connection.execute(
             """
             INSERT INTO topic_profiles (
-              topic_id, statement, profile_json, schedule, created_at, updated_at
+              topic_id, statement, profile_json, schedule,
+              scheduled_research_version, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(topic_id) DO UPDATE SET
               statement = excluded.statement,
               profile_json = excluded.profile_json,
               schedule = excluded.schedule,
+              scheduled_research_version = excluded.scheduled_research_version,
               updated_at = excluded.updated_at
             """,
             (
@@ -41,6 +55,7 @@ def upsert_topic_profile(profile: dict[str, Any]) -> dict[str, Any]:
                 statement,
                 json.dumps(profile, sort_keys=True),
                 profile.get("schedule"),
+                scheduled_research_version,
                 created_at,
                 now,
             ),
@@ -281,9 +296,12 @@ def _topic_profile_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         profile = json.loads(record.pop("profile_json") or "{}")
     except json.JSONDecodeError:
         profile = {}
+    profile = profile if isinstance(profile, dict) else {}
+    scheduled_version = int(record.get("scheduled_research_version") or 1)
+    profile["scheduled_research_version"] = scheduled_version
     record["profile"] = _hydrate_promoted_sources(
         record.get("topic_id") or "",
-        profile if isinstance(profile, dict) else {},
+        profile,
     )
     return record
 

@@ -263,6 +263,21 @@ async def admin_status(request: Request) -> dict[str, Any]:
     }
 
 
+@router.get("/v2-shadow-runs")
+def v2_shadow_runs(
+    topic_id: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Read-only sanitized qualification history; shadow artifacts are not served."""
+    return {
+        "summary": database.shadow_research_summary(),
+        "runs": database.list_shadow_research_runs(
+            topic_id=topic_id,
+            limit=max(1, min(limit, 200)),
+        ),
+    }
+
+
 def _release_info() -> dict[str, str | None]:
     repo_root = Path(__file__).resolve().parents[3]
     env_timestamp = os.environ.get("MORNING_DISPATCH_RELEASE_TIMESTAMP", "").strip()

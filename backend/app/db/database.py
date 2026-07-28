@@ -200,6 +200,13 @@ from .feedback import (
     _update_source_weight as _update_source_weight,
     _url_match_key as _url_match_key,
 )
+from .shadow_runs import (
+    create_shadow_research_run as create_shadow_research_run,
+    update_shadow_research_run as update_shadow_research_run,
+    get_shadow_research_run as get_shadow_research_run,
+    list_shadow_research_runs as list_shadow_research_runs,
+    shadow_research_summary as shadow_research_summary,
+)
 from backend.app.services.brief_renderer import (
     _clean_newsletter_text as _clean_newsletter_text,
     _domain as _domain,
@@ -399,6 +406,11 @@ __all__ = [
     "record_feedback",
     "_update_source_weight",
     "_url_match_key",
+    "create_shadow_research_run",
+    "update_shadow_research_run",
+    "get_shadow_research_run",
+    "list_shadow_research_runs",
+    "shadow_research_summary",
     "_clean_newsletter_text",
     "_domain",
     "_format_stage_duration",

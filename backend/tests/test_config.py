@@ -29,6 +29,42 @@ def test_production_model_defaults(monkeypatch, tmp_path):
     assert settings.model_timeout_seconds == 90.0
     assert settings.scheduler_daily_run_time == "05:00"
     assert settings.scheduler_timezone == "America/Los_Angeles"
+    assert settings.v2_shadow_enabled is False
+    assert settings.v2_shadow_topic_allowlist == ()
+    assert settings.v2_shadow_max_runs_per_tick == 1
+    assert settings.v2_shadow_candidate_limit == 50
+    assert settings.v2_shadow_max_sources == 2
+    assert settings.v2_shadow_max_model_calls == 20
+
+
+def test_v2_shadow_settings_are_bounded_and_allowlisted(monkeypatch, tmp_path):
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("MORNING_DISPATCH_HOME", str(runtime))
+    monkeypatch.setenv("MORNING_DISPATCH_DATA_DIR", str(runtime / "data"))
+    monkeypatch.setenv("MORNING_DISPATCH_SECRETS_DIR", str(runtime / "secrets"))
+    monkeypatch.setenv(
+        "MORNING_DISPATCH_DB_PATH",
+        str(runtime / "data" / "db" / "morning_dispatch.sqlite3"),
+    )
+    monkeypatch.setenv("MORNING_DISPATCH_SHARED_SEARCH_ENV_PATH", str(runtime / "missing.env"))
+    monkeypatch.setenv("MORNING_DISPATCH_V2_SHADOW_ENABLED", "true")
+    monkeypatch.setenv(
+        "MORNING_DISPATCH_V2_SHADOW_TOPIC_ALLOWLIST",
+        "topic-a, topic-b, topic-a",
+    )
+    monkeypatch.setenv("MORNING_DISPATCH_V2_SHADOW_MAX_RUNS_PER_TICK", "999")
+    monkeypatch.setenv("MORNING_DISPATCH_V2_SHADOW_CANDIDATE_LIMIT", "9999")
+    monkeypatch.setenv("MORNING_DISPATCH_V2_SHADOW_MAX_SOURCES", "0")
+    monkeypatch.setenv("MORNING_DISPATCH_V2_SHADOW_MAX_MODEL_CALLS", "999")
+
+    settings = get_settings()
+
+    assert settings.v2_shadow_enabled is True
+    assert settings.v2_shadow_topic_allowlist == ("topic-a", "topic-b")
+    assert settings.v2_shadow_max_runs_per_tick == 20
+    assert settings.v2_shadow_candidate_limit == 250
+    assert settings.v2_shadow_max_sources == 1
+    assert settings.v2_shadow_max_model_calls == 100
 
 
 def test_web_search_reuses_shared_search_keys(monkeypatch, tmp_path):
@@ -176,4 +212,3 @@ def test_get_settings_rebuilds_after_ttl_expiry(monkeypatch, tmp_path):
 
     assert second is not first
     assert second.environment == "production"
-

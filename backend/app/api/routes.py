@@ -116,6 +116,7 @@ class TopicProfileCreate(BaseModel):
     gmail_rules: dict[str, Any] = Field(default_factory=dict)
     models: dict[str, Any] = Field(default_factory=dict)
     schedule: ScheduleValue | None = None
+    scheduled_research_version: Literal[1, 2] | None = None
     schedule_config: dict[str, Any] = Field(default_factory=dict)
     delivery_config: dict[str, Any] = Field(default_factory=dict)
     content_limits: dict[str, Any] = Field(default_factory=dict)
@@ -218,6 +219,7 @@ class StrategyRefinementConfirm(BaseModel):
 
 class TopicProfileSchedule(BaseModel):
     schedule: ScheduleValue | None = None
+    scheduled_research_version: Literal[1, 2] | None = None
     time_of_day: str | None = Field(default=None, max_length=8)
     timezone: str | None = Field(default=None, max_length=80)
     email_enabled: bool | None = None
@@ -665,6 +667,11 @@ def schedule_topic_profile(topic_id: str, payload: TopicProfileSchedule) -> dict
         "topic_id": topic_id,
         "statement": record["statement"],
         "schedule": schedule,
+        "scheduled_research_version": (
+            payload.scheduled_research_version
+            if payload.scheduled_research_version is not None
+            else int(record.get("scheduled_research_version") or 1)
+        ),
         "schedule_config": schedule_config,
         "delivery_config": delivery_config,
         "status": "active" if schedule else record["profile"].get("status", "active"),
@@ -813,12 +820,19 @@ def delete_topic_profile(topic_id: str) -> dict[str, Any]:
 
 @router.post("/explore/topic-profiles/{topic_id}/discover", status_code=202)
 async def discover_topic(topic_id: str, payload: ExplorationCreate) -> dict[str, Any]:
+    topic = database.get_topic_profile(topic_id)
+    scheduled_version = (
+        int(topic.get("scheduled_research_version") or 1)
+        if topic is not None and payload.mode == "scheduled"
+        else None
+    )
     result = await explore.run_discovery(
         topic_id,
         mode=payload.mode,
         source_selection=payload.source_selection,
         candidate_limit=payload.candidate_limit,
         lookback_hours=payload.lookback_hours,
+        research_version=scheduled_version,
     )
     if result is None:
         raise HTTPException(status_code=404, detail="Topic profile not found")
@@ -827,12 +841,19 @@ async def discover_topic(topic_id: str, payload: ExplorationCreate) -> dict[str,
 
 @router.post("/explore/topic-profiles/{topic_id}/run", status_code=202)
 async def run_topic_exploration(topic_id: str, payload: ExplorationCreate) -> dict[str, Any]:
+    topic = database.get_topic_profile(topic_id)
+    scheduled_version = (
+        int(topic.get("scheduled_research_version") or 1)
+        if topic is not None and payload.mode == "scheduled"
+        else None
+    )
     result = explore.start_show_now(
         topic_id,
         mode=payload.mode,
         source_selection=payload.source_selection,
         candidate_limit=payload.candidate_limit,
         lookback_hours=payload.lookback_hours,
+        research_version=scheduled_version,
     )
     if result is None:
         raise HTTPException(status_code=404, detail="Topic profile not found")

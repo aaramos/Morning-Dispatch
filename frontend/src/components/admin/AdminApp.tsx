@@ -709,7 +709,12 @@ export function AdminApp() {
     try {
       await api(`/api/explore/topic-profiles/${exploration.topic_id}/schedule`, {
         method: "POST",
-        body: JSON.stringify({ schedule: "daily", time_of_day: "08:00", timezone: "America/Los_Angeles" }),
+        body: JSON.stringify({
+          schedule: "daily",
+          scheduled_research_version: topic?.scheduled_research_version ?? 1,
+          time_of_day: "08:00",
+          timezone: "America/Los_Angeles",
+        }),
       });
       await loadAdmin();
       setMessage("Digest scheduled");
@@ -780,6 +785,7 @@ export function AdminApp() {
       topicId: topic.topic_id,
       preset: ((topic.schedule ?? "daily") as SchedulePreset),
       time: typeof config.time_of_day === "string" ? config.time_of_day : "08:00",
+      scheduledResearchVersion: topic.scheduled_research_version ?? 1,
       emailEnabled: digestEmailEnabled(topic),
       recipients,
       newRecipient: "",
@@ -830,6 +836,7 @@ export function AdminApp() {
         method: "POST",
         body: JSON.stringify({
           schedule: editingDigest.preset,
+          scheduled_research_version: editingDigest.scheduledResearchVersion,
           time_of_day: editingDigest.time || "08:00",
           timezone: "America/Los_Angeles",
           email_enabled: editingDigest.emailEnabled,

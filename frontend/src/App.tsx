@@ -1548,6 +1548,7 @@ function DispatchApp() {
         method: "POST",
         body: JSON.stringify({
           schedule: schedulePreset,
+          scheduled_research_version: selectedResearchVersion,
           time_of_day: scheduleTime,
           timezone: "America/Los_Angeles",
           email_enabled: emailOnSchedule,
@@ -2172,7 +2173,6 @@ function DispatchApp() {
 
 
 void ConfirmationPanel;
-
 
 
 

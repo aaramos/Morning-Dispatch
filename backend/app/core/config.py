@@ -73,6 +73,15 @@ class Settings:
     scheduler_interval_seconds: int = 300
     scheduler_daily_run_time: str = DEFAULT_SCHEDULER_DAILY_RUN_TIME
     scheduler_timezone: str = DEFAULT_SCHEDULER_TIMEZONE
+    # V2 scheduled qualification is opt-in and always runs after the primary
+    # scheduled brief.  The independent limits keep a shadow tick from
+    # consuming an unbounded number of source/model operations.
+    v2_shadow_enabled: bool = False
+    v2_shadow_topic_allowlist: tuple[str, ...] = ()
+    v2_shadow_max_runs_per_tick: int = 1
+    v2_shadow_candidate_limit: int = 50
+    v2_shadow_max_sources: int = 2
+    v2_shadow_max_model_calls: int = 20
     reddit_min_post_score: int = 10
     reddit_max_subreddits: int = 8
     reddit_fetch_limit_per_source: int = 25
@@ -180,6 +189,17 @@ def _bool_from_env(name: str, default: bool = False) -> bool:
     if raw_value is None:
         return default
     return raw_value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _csv_from_env(name: str) -> tuple[str, ...]:
+    raw_value = os.environ.get(name, "")
+    return tuple(
+        dict.fromkeys(
+            value.strip()
+            for value in raw_value.split(",")
+            if value.strip()
+        )
+    )
 
 
 def _model_settings_payload(path: Path) -> dict[str, object]:
@@ -391,6 +411,24 @@ def _build_settings() -> Settings:
             DEFAULT_SCHEDULER_DAILY_RUN_TIME,
         ),
         scheduler_timezone=os.environ.get("MORNING_DISPATCH_SCHEDULER_TIMEZONE", DEFAULT_SCHEDULER_TIMEZONE),
+        v2_shadow_enabled=_bool_from_env("MORNING_DISPATCH_V2_SHADOW_ENABLED", False),
+        v2_shadow_topic_allowlist=_csv_from_env("MORNING_DISPATCH_V2_SHADOW_TOPIC_ALLOWLIST"),
+        v2_shadow_max_runs_per_tick=max(
+            0,
+            min(_int_from_env("MORNING_DISPATCH_V2_SHADOW_MAX_RUNS_PER_TICK", 1), 20),
+        ),
+        v2_shadow_candidate_limit=max(
+            1,
+            min(_int_from_env("MORNING_DISPATCH_V2_SHADOW_CANDIDATE_LIMIT", 50), 250),
+        ),
+        v2_shadow_max_sources=max(
+            1,
+            min(_int_from_env("MORNING_DISPATCH_V2_SHADOW_MAX_SOURCES", 2), 10),
+        ),
+        v2_shadow_max_model_calls=max(
+            1,
+            min(_int_from_env("MORNING_DISPATCH_V2_SHADOW_MAX_MODEL_CALLS", 20), 100),
+        ),
         reddit_min_post_score=_int_from_env("MORNING_DISPATCH_REDDIT_MIN_POST_SCORE", 10),
         reddit_max_subreddits=_int_from_env("MORNING_DISPATCH_REDDIT_MAX_SUBREDDITS", 8),
         reddit_fetch_limit_per_source=_int_from_env("MORNING_DISPATCH_REDDIT_FETCH_LIMIT_PER_SOURCE", 25),

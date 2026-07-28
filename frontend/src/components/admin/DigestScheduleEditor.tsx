@@ -29,6 +29,20 @@ export function DigestScheduleEditor(props: {
         value={props.draft.time}
         onChange={(event) => props.onDraftChange({ ...props.draft, time: event.target.value })}
       />
+      <label>
+        Research engine
+        <select
+          aria-label="Scheduled research engine"
+          value={props.draft.scheduledResearchVersion}
+          onChange={(event) => props.onDraftChange({
+            ...props.draft,
+            scheduledResearchVersion: Number(event.target.value) as 1 | 2,
+          })}
+        >
+          <option value={1}>V1 Stable</option>
+          <option value={2}>V2 Preview</option>
+        </select>
+      </label>
       <label className="inline-check">
         <input
           type="checkbox"
