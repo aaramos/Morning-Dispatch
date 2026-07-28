@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -18,7 +19,7 @@ from backend.agents.librarian.enrichment import (
     enrich_articles,
     refine_ranked_articles_with_model,
 )
-from backend.agents.model import ModelClient
+from backend.agents.model import ModelClient, ModelClientError
 from backend.agents.research.evaluator import (
     evaluate_completed_brief,
     evaluation_has_experiment_evidence,
@@ -490,6 +491,179 @@ async def test_v2_defers_foreign_translation_then_requires_selected_translation(
     )
     assert translated[0].title == "Overseas AI article"
     assert translated[0].metadata["translation"]["translated"] is True
+
+
+@pytest.mark.anyio
+async def test_required_foreign_translation_repairs_invalid_schema_once():
+    invalid = {
+        "can_translate": True,
+        "confidence": "high",
+        "detected_language": "ja",
+        "title_en": "Incomplete translation",
+        "body_en": "",
+        "drop_reason": "",
+    }
+    valid = {
+        "can_translate": True,
+        "confidence": "high",
+        "detected_language": "ja",
+        "title_en": "Repaired translation",
+        "body_en": "A complete English translation. " * 20,
+        "drop_reason": "",
+    }
+
+    class RepairingTranslationModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[str] = []
+            self.config = type("Config", (), {"model": "translation-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.calls += 1
+            self.prompts.append(str(kwargs["prompt"]))
+            return invalid if self.calls == 1 else valid
+
+    model = RepairingTranslationModel()
+    translated = await refine_ranked_articles_with_model(
+        [_article("海外記事", source_type="foreign_web")],
+        model_client=model,
+        translation_client=model,
+        model_max_items=1,
+        batch_size=2,
+        required_inference=True,
+    )
+
+    assert model.calls == 2
+    assert "STRUCTURED REPAIR TURN" in model.prompts[1]
+    assert translated[0].title == "Repaired translation"
+
+
+@pytest.mark.anyio
+async def test_required_foreign_translation_blocks_after_one_invalid_repair():
+    class InvalidTranslationModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type("Config", (), {"model": "translation-model"})()
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            return {
+                "can_translate": True,
+                "confidence": "high",
+                "detected_language": "ja",
+                "title_en": "Still incomplete",
+                "body_en": "",
+                "drop_reason": "",
+            }
+
+    model = InvalidTranslationModel()
+    original = _article("海外記事", source_type="foreign_web")
+    with pytest.raises(RequiredInferenceError) as error:
+        await refine_ranked_articles_with_model(
+            [original],
+            model_client=model,
+            translation_client=model,
+            model_max_items=1,
+            batch_size=2,
+            required_inference=True,
+        )
+
+    assert model.calls == 2
+    assert error.value.code == "invalid_response"
+    assert error.value.attempts == 2
+    assert original.tier == "main"
+    assert "could not be translated" not in str(error.value).casefold()
+
+
+@pytest.mark.anyio
+async def test_required_source_audit_repair_cannot_omit_chunk_candidates():
+    articles = [_article(f"Story {index}") for index in range(6)]
+
+    class IncompleteAuditRepair:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompt_indexes: list[list[int]] = []
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.calls += 1
+            prompt = json.loads(kwargs["prompt"])
+            self.prompt_indexes.append(
+                [int(item["index"]) for item in prompt["articles"]]
+            )
+            if self.calls == 1:
+                raise ModelClientError("invalid output", status="parse_error")
+            return {
+                "decisions": [
+                    {
+                        "index": index,
+                        "decision": "include",
+                        "confidence": 0.9,
+                        "constraint_failures": [],
+                        "reason": "Relevant.",
+                    }
+                    for index in range(4)
+                ],
+                "summary": "Only four candidates were audited.",
+            }
+
+    model = IncompleteAuditRepair()
+    with pytest.raises(RequiredInferenceError) as error:
+        await apply_source_audit(
+            {"statement": "AI infrastructure"},
+            articles,
+            lookback_hours=24,
+            model_client=model,
+            required_inference=True,
+        )
+
+    assert model.calls == 2
+    assert model.prompt_indexes == [list(range(6)), list(range(6))]
+    assert error.value.stage == "source_audit"
+    assert error.value.code == "invalid_response"
+
+
+@pytest.mark.anyio
+async def test_required_source_audit_full_chunk_repair_can_complete():
+    articles = [_article(f"Story {index}") for index in range(6)]
+
+    class CompleteAuditRepair:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.calls += 1
+            candidates = json.loads(kwargs["prompt"])["articles"]
+            if self.calls == 1:
+                raise ModelClientError("invalid output", status="parse_error")
+            return {
+                "decisions": [
+                    {
+                        "index": int(item["index"]),
+                        "decision": "include",
+                        "confidence": 0.9,
+                        "constraint_failures": [],
+                        "reason": "Relevant.",
+                    }
+                    for item in candidates
+                ],
+                "summary": "Every candidate was audited.",
+            }
+
+    model = CompleteAuditRepair()
+    updated, _decisions, summary = await apply_source_audit(
+        {"statement": "AI infrastructure"},
+        articles,
+        lookback_hours=24,
+        model_client=model,
+        required_inference=True,
+    )
+
+    assert model.calls == 2
+    assert len(updated) == 6
+    assert summary["candidate_count"] == 6
+    assert summary["included_count"] == 6
 
 
 @pytest.mark.anyio

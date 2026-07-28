@@ -889,62 +889,94 @@ async def _assess_and_translate_foreign(
         ensure_ascii=False,
     )
 
-    try:
-        payload = await model_client.complete_json(
-            system=(
-                "You evaluate whether foreign-language content can be reliably translated to English, "
-                "then translate it in full when possible. Return strict JSON only."
-            ),
-            prompt=prompt,
-            max_tokens=FOREIGN_TRANSLATION_MAX_TOKENS,
-        )
-    except ModelClientError as exc:
-        logger.info("Foreign translation assessment failed for %s: %s", result.original_url, exc)
-        if required_inference:
-            raise required_model_failure("librarian", exc) from exc
-        return _mark_translation_unavailable(
-            result,
-            {
-                "translated": False,
-                "source_language": source_language,
-                "source_language_name": source_language_name,
-                "translator": _model_name(model_client),
-                "mode": "assess_failed",
-                "stage": "assess_and_translate",
-                "original_title": original_title,
-                "original_summary": original_summary,
-                "error": str(exc)[:220],
-            },
-        )
-    except Exception as exc:
-        logger.info(
-            "Foreign translation assessment failed for %s: %s",
-            result.original_url,
-            type(exc).__name__,
-        )
-        if required_inference:
-            raise RequiredInferenceError(
-                stage="librarian",
-                code="model_failure",
-                status=type(exc).__name__,
-            ) from exc
-        return _mark_translation_unavailable(
-            result,
-            {
-                "translated": False,
-                "source_language": source_language,
-                "source_language_name": source_language_name,
-                "translator": _model_name(model_client),
-                "mode": "assess_failed",
-                "stage": "assess_and_translate",
-                "original_title": original_title,
-                "original_summary": original_summary,
-                "error": type(exc).__name__,
-            },
-        )
+    system_prompt = (
+        "You evaluate whether foreign-language content can be reliably translated "
+        "to English, then translate it in full when possible. Return strict JSON only."
+    )
+    attempt_prompt = prompt
+    payload: dict[str, object] = {}
+    max_attempts = 2 if required_inference else 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response_payload = await model_client.complete_json(
+                system=system_prompt,
+                prompt=attempt_prompt,
+                max_tokens=FOREIGN_TRANSLATION_MAX_TOKENS,
+            )
+        except ModelClientError as exc:
+            logger.info(
+                "Foreign translation assessment failed for %s: %s",
+                result.original_url,
+                exc.status,
+            )
+            is_invalid = exc.status in {
+                "parse_error",
+                "schema_error",
+                "invalid_response",
+            }
+            if required_inference and is_invalid and attempt == 1:
+                attempt_prompt = _translation_schema_repair_prompt(prompt, None)
+                continue
+            if required_inference:
+                raise required_model_failure(
+                    "librarian",
+                    exc,
+                    attempts=attempt,
+                ) from exc
+            return _mark_translation_unavailable(
+                result,
+                {
+                    "translated": False,
+                    "source_language": source_language,
+                    "source_language_name": source_language_name,
+                    "translator": _model_name(model_client),
+                    "mode": "assess_failed",
+                    "stage": "assess_and_translate",
+                    "original_title": original_title,
+                    "original_summary": original_summary,
+                    "error": str(exc)[:220],
+                },
+            )
+        except Exception as exc:
+            logger.info(
+                "Foreign translation assessment failed for %s: %s",
+                result.original_url,
+                type(exc).__name__,
+            )
+            if required_inference:
+                raise RequiredInferenceError(
+                    stage="librarian",
+                    code="model_failure",
+                    status=type(exc).__name__,
+                    attempts=attempt,
+                ) from exc
+            return _mark_translation_unavailable(
+                result,
+                {
+                    "translated": False,
+                    "source_language": source_language,
+                    "source_language_name": source_language_name,
+                    "translator": _model_name(model_client),
+                    "mode": "assess_failed",
+                    "stage": "assess_and_translate",
+                    "original_title": original_title,
+                    "original_summary": original_summary,
+                    "error": type(exc).__name__,
+                },
+            )
 
-    if not isinstance(payload, dict):
-        payload = {}
+        payload = response_payload if isinstance(response_payload, dict) else {}
+        if not required_inference or _valid_required_translation_payload(payload):
+            break
+        if attempt == 1:
+            attempt_prompt = _translation_schema_repair_prompt(
+                prompt,
+                payload,
+            )
+            continue
+        raise required_invalid_response("librarian")
+    else:  # pragma: no cover - bounded loop exits or raises.
+        raise required_invalid_response("librarian")
 
     can_translate = bool(payload.get("can_translate"))
     confidence = str(payload.get("confidence") or "").strip().lower()
@@ -1026,6 +1058,56 @@ async def _assess_and_translate_foreign(
             },
         },
         enrichment_source="model",
+    )
+
+
+def _valid_required_translation_payload(payload: object) -> bool:
+    """Validate the complete semantic contract before V2 uses model output."""
+    if not isinstance(payload, dict):
+        return False
+    if not isinstance(payload.get("can_translate"), bool):
+        return False
+    confidence = payload.get("confidence")
+    if not isinstance(confidence, str) or confidence not in {
+        "high",
+        "medium",
+        "low",
+    }:
+        return False
+    for field in ("detected_language", "title_en", "body_en", "drop_reason"):
+        if not isinstance(payload.get(field), str):
+            return False
+    if payload["can_translate"]:
+        return (
+            confidence in {"high", "medium"}
+            and bool(str(payload["title_en"]).strip())
+            and bool(str(payload["body_en"]).strip())
+        )
+    return (
+        confidence == "low"
+        and not str(payload["title_en"]).strip()
+        and not str(payload["body_en"]).strip()
+        and bool(str(payload["drop_reason"]).strip())
+    )
+
+
+def _translation_schema_repair_prompt(
+    original_prompt: str,
+    invalid_payload: dict[str, object] | None,
+) -> str:
+    previous = (
+        json.dumps(invalid_payload, ensure_ascii=False, sort_keys=True)[:4000]
+        if invalid_payload
+        else "The previous response was not parseable JSON."
+    )
+    return (
+        f"{original_prompt}\n\n"
+        "STRUCTURED REPAIR TURN (one attempt only): the previous response failed "
+        "the required schema. Return all six fields with exact JSON types. When "
+        "can_translate is true, provide non-empty title_en and body_en with high "
+        "or medium confidence. When false, use low confidence, empty title_en and "
+        "body_en, and a non-empty drop_reason. Return JSON only.\n"
+        f"Previous response: {previous}"
     )
 
 

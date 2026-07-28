@@ -5,11 +5,10 @@ import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 from urllib.parse import urlparse
 
 from backend.agents.agentic import AgentDecision
-from backend.agents.discovery.types import TopicProfile
 from backend.agents.inference_contract import (
     required_model_failure,
     required_model_unavailable,
@@ -19,6 +18,9 @@ from backend.agents.model import ModelClient, ModelClientError
 from backend.agents.model.metrics import record_model_error_metric, record_model_response_metric
 from backend.app.core.config import get_settings
 from backend.app.core.prompt_loader import load_prompt
+
+if TYPE_CHECKING:
+    from backend.agents.discovery.types import TopicProfile
 
 MAX_AUDIT_CANDIDATES = 150
 RETRY_AUDIT_CANDIDATES = 4
@@ -222,10 +224,11 @@ async def _audit_chunk_with_retry(
     position: int,
     required_inference: bool = False,
 ) -> tuple[dict[str, Any], int]:
-    """Audit one chunk; on a model error retry the chunk's top items compactly.
+    """Audit one chunk and perform one compact, bounded repair on failure.
 
     Raises ModelClientError when both the full and retry attempts fail, so the
-    caller can apply a deterministic fallback for just this chunk.
+    caller can apply its version-specific failure policy. Required V2 repair
+    retains the complete original chunk; V1 keeps its legacy top-item retry.
     """
     try:
         return await _complete_audit(
@@ -242,7 +245,11 @@ async def _audit_chunk_with_retry(
             required_inference=required_inference,
         )
     except ModelClientError:
-        retry_candidates = _retry_candidate_indexes(result_list, chunk)
+        retry_candidates = (
+            list(chunk)
+            if required_inference
+            else _retry_candidate_indexes(result_list, chunk)
+        )
         if not retry_candidates:
             raise
         return await _complete_audit(
@@ -304,9 +311,9 @@ async def _complete_audit(
                 prompt=prompt,
                 max_tokens=max_tokens,
             )
-            if (
-                required_inference
-                and not isinstance(payload.get("decisions"), list)
+            if required_inference and not _valid_required_audit_payload(
+                payload,
+                candidates,
             ):
                 record_model_response_metric(
                     run_id=inference_run_id,
@@ -336,9 +343,9 @@ async def _complete_audit(
             )
             return payload, _elapsed_ms(started_at)
         payload = await client.complete_json(system=system_prompt, prompt=prompt, max_tokens=max_tokens)
-        if (
-            required_inference
-            and not isinstance(payload.get("decisions"), list)
+        if required_inference and not _valid_required_audit_payload(
+            payload,
+            candidates,
         ):
             raise ModelClientError(
                 "Source audit response failed schema validation",
@@ -373,6 +380,33 @@ async def _complete_audit(
             fallback_triggered=not required_inference,
         )
         raise
+
+
+def _valid_required_audit_payload(
+    payload: object,
+    candidates: list[int],
+) -> bool:
+    """Require exactly one valid judgment for every candidate in the chunk."""
+    if not isinstance(payload, dict):
+        return False
+    decisions = payload.get("decisions")
+    if not isinstance(decisions, list) or len(decisions) != len(candidates):
+        return False
+    expected = set(candidates)
+    seen: set[int] = set()
+    allowed = {"include", "exclude", "include_as_context"}
+    for item in decisions:
+        if not isinstance(item, dict):
+            return False
+        try:
+            index = int(item.get("index"))
+        except (TypeError, ValueError):
+            return False
+        decision = str(item.get("decision") or "").strip().casefold()
+        if index not in expected or index in seen or decision not in allowed:
+            return False
+        seen.add(index)
+    return seen == expected
 
 
 def _record_audit_error(
@@ -728,7 +762,7 @@ def _audit_prompt(
 
 
 def _profile_record(profile: TopicProfile | dict[str, Any]) -> dict[str, Any]:
-    if isinstance(profile, TopicProfile):
+    if not isinstance(profile, dict):
         return {
             "statement": profile.statement,
             "scope": profile.scope,
@@ -744,7 +778,7 @@ def _profile_record(profile: TopicProfile | dict[str, Any]) -> dict[str, Any]:
 
 
 def _profile_adjacent_terms(profile: TopicProfile | dict[str, Any]) -> list[str]:
-    if isinstance(profile, TopicProfile):
+    if not isinstance(profile, dict):
         terms = profile.adjacent_terms
     else:
         terms = profile.get("adjacent_terms") or ()
@@ -752,7 +786,7 @@ def _profile_adjacent_terms(profile: TopicProfile | dict[str, Any]) -> list[str]
 
 
 def _coverage_goal(profile: TopicProfile | dict[str, Any]) -> dict[str, Any]:
-    if isinstance(profile, TopicProfile):
+    if not isinstance(profile, dict):
         limits = profile.content_limits
     else:
         limits = profile.get("content_limits")
