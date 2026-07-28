@@ -34,6 +34,7 @@ from backend.app.db.research import (
     update_research_session,
 )
 from backend.app.db.topics import get_topic_profile
+from backend.app.services.strategy_learning import apply_active_strategy_overlay
 
 logger = logging.getLogger(__name__)
 
@@ -333,22 +334,9 @@ async def start_research_session_service(
                 ),
             }
             profile["_explicit_user_fields"] = sorted(explicit_fields)
+        profile = apply_active_strategy_overlay(topic_id, profile)
 
     session = create_research_session(statement, profile, topic_id)
-
-    if topic_id:
-        active_strategy = get_active_strategy_version(topic_id)
-        if not active_strategy:
-            save_strategy_version(
-                SearchStrategyVersion(
-                    version_id=f"{topic_id}_v1",
-                    topic_id=topic_id,
-                    version_number=1,
-                    created_at=session["created_at"],
-                    profile_snapshot=profile,
-                    is_active=True,
-                )
-            )
 
     session, action, actions = await _run_autonomous_cycle(
         session=session,

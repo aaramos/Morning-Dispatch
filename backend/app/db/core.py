@@ -85,6 +85,7 @@ def init_database() -> None:
         _ensure_shadow_research_runs_table(connection)
         _ensure_agentic_v2_columns(connection)
         _ensure_query_attempt_evidence_columns(connection)
+        _ensure_strategy_learning_schema(connection)
         _ensure_default_profile(connection)
 
 def _ensure_research_version_columns(connection: sqlite3.Connection) -> None:
@@ -238,6 +239,103 @@ def _ensure_query_attempt_evidence_columns(connection: sqlite3.Connection) -> No
             connection.execute(
                 f"ALTER TABLE query_attempts ADD COLUMN {column_name} {definition}"
             )
+
+
+def _ensure_strategy_learning_schema(connection: sqlite3.Connection) -> None:
+    """Migrate persisted Agentic 0.2 learning evidence without rewriting history."""
+    evaluation_columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(brief_evaluations)").fetchall()
+    }
+    evaluation_additions = {
+        "uniqueness_score": "REAL NOT NULL DEFAULT 0.0",
+        "novelty_score": "REAL NOT NULL DEFAULT 0.0",
+        "unsupported_claim_rate": "REAL NOT NULL DEFAULT 0.0",
+        "query_efficiency": "REAL NOT NULL DEFAULT 0.0",
+        "source_failure_rate": "REAL NOT NULL DEFAULT 0.0",
+        "reading_target_adherence": "REAL NOT NULL DEFAULT 0.0",
+        "user_feedback_score": "REAL",
+        "model_cost": "REAL NOT NULL DEFAULT 0.0",
+        "time_cost_seconds": "REAL NOT NULL DEFAULT 0.0",
+        "composite_score": "REAL NOT NULL DEFAULT 0.0",
+        "metrics_json": "TEXT NOT NULL DEFAULT '{}'",
+    }
+    for column_name, definition in evaluation_additions.items():
+        if evaluation_columns and column_name not in evaluation_columns:
+            connection.execute(
+                f"ALTER TABLE brief_evaluations ADD COLUMN {column_name} {definition}"
+            )
+
+    evidence_columns = {
+        str(row["name"])
+        for row in connection.execute(
+            "PRAGMA table_info(strategy_memory_evidence)"
+        ).fetchall()
+    }
+    evidence_additions = {
+        "source_exploration_id": "TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL",
+        "metadata_json": "TEXT NOT NULL DEFAULT '{}'",
+    }
+    for column_name, definition in evidence_additions.items():
+        if evidence_columns and column_name not in evidence_columns:
+            connection.execute(
+                f"ALTER TABLE strategy_memory_evidence ADD COLUMN {column_name} {definition}"
+            )
+
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS brief_feedback_evidence (
+          feedback_id     TEXT PRIMARY KEY,
+          exploration_id  TEXT NOT NULL REFERENCES explorations(exploration_id) ON DELETE CASCADE,
+          topic_id        TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+          rating          INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+          reason          TEXT,
+          note            TEXT,
+          created_at      TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS strategy_experiments (
+          experiment_id         TEXT PRIMARY KEY,
+          topic_id              TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+          champion_version_id   TEXT NOT NULL REFERENCES strategy_versions(version_id),
+          challenger_version_id TEXT NOT NULL REFERENCES strategy_versions(version_id),
+          status                TEXT NOT NULL CHECK(status IN ('active','promoted','rejected','cancelled')),
+          min_evaluations       INTEGER NOT NULL DEFAULT 3 CHECK(min_evaluations BETWEEN 2 AND 20),
+          min_improvement       REAL NOT NULL DEFAULT 0.05 CHECK(min_improvement BETWEEN 0.0 AND 0.5),
+          created_at            TEXT NOT NULL,
+          updated_at            TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS strategy_experiment_pairs (
+          pair_id                   TEXT PRIMARY KEY,
+          experiment_id             TEXT NOT NULL REFERENCES strategy_experiments(experiment_id),
+          comparison_key            TEXT NOT NULL,
+          champion_exploration_id   TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL,
+          challenger_exploration_id TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL,
+          status                    TEXT NOT NULL CHECK(status IN ('planned','running','complete','failed')),
+          error_detail              TEXT,
+          created_at                TEXT NOT NULL,
+          completed_at              TEXT,
+          UNIQUE(experiment_id, comparison_key)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS strategy_activation_events (
+          activation_id       TEXT PRIMARY KEY,
+          topic_id            TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+          from_version_id     TEXT REFERENCES strategy_versions(version_id),
+          to_version_id       TEXT NOT NULL REFERENCES strategy_versions(version_id),
+          reason              TEXT NOT NULL,
+          created_at          TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS idx_brief_feedback_topic_created
+          ON brief_feedback_evidence(topic_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_strategy_memory_topic
+          ON strategy_memory_evidence(topic_id, signal_type);
+        CREATE INDEX IF NOT EXISTS idx_strategy_experiment_topic_status
+          ON strategy_experiments(topic_id, status);
+        CREATE INDEX IF NOT EXISTS idx_strategy_experiment_pairs_experiment
+          ON strategy_experiment_pairs(experiment_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_strategy_activation_topic_created
+          ON strategy_activation_events(topic_id, created_at);
+        """
+    )
 
 
 def _ensure_default_profile(connection: sqlite3.Connection) -> None:

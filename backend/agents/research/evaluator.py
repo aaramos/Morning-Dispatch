@@ -1,13 +1,158 @@
-"""Brief evaluation engine for measuring objective coverage and evidence quality."""
+"""Evidence-backed brief evaluation across quality, cost, and user outcomes."""
 
 from __future__ import annotations
 
+import math
 import uuid
-from typing import Any, Dict, List, Optional
+from statistics import mean
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from backend.agents.research.types import BriefEvaluation
 from backend.app.db.research import save_brief_evaluation
 from backend.app.services.story_clustering import cluster_story_candidates
+
+_MAX_FEEDBACK_REASON_CHARS = 160
+_DEFAULT_SOURCE_TARGET = 4
+
+
+def _score(value: Any, fallback: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return float(value)
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(numeric):
+        return fallback
+    return round(max(0.0, min(1.0, numeric)), 4)
+
+
+def _nonnegative(value: Any) -> float:
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return round(max(0.0, numeric), 6) if math.isfinite(numeric) else 0.0
+
+
+def _bounded_reason(reason: Optional[str]) -> Optional[str]:
+    clean = " ".join(str(reason or "").split())
+    return clean[:_MAX_FEEDBACK_REASON_CHARS] or None
+
+
+def _average(values: Iterable[float], fallback: float) -> float:
+    clean = [float(value) for value in values if math.isfinite(float(value))]
+    return round(mean(clean), 4) if clean else fallback
+
+
+def _objective_coverage(
+    items: List[Dict[str, Any]],
+    context: Mapping[str, Any],
+    quality: float,
+) -> float:
+    raw_objectives = context.get("objectives", [])
+    if isinstance(raw_objectives, str):
+        raw_objectives = [raw_objectives]
+    objectives = [
+        str(value).strip().casefold()
+        for value in raw_objectives
+        if str(value).strip()
+    ]
+    if not objectives:
+        return _score((len(items) / 10.0) * quality)
+    corpus = " ".join(
+        " ".join(
+            str(item.get(key) or "")
+            for key in ("title", "summary", "excerpt", "text")
+        ).casefold()
+        for item in items
+    )
+    return _score(sum(objective in corpus for objective in objectives) / len(objectives))
+
+
+def _unsupported_claim_rate(items: List[Dict[str, Any]]) -> float:
+    unsupported = 0.0
+    total = 0.0
+    for item in items:
+        item_total = _nonnegative(item.get("claim_count") or item.get("total_claims"))
+        item_unsupported = _nonnegative(item.get("unsupported_claims"))
+        if item_total:
+            total += item_total
+            unsupported += min(item_total, item_unsupported)
+        elif item.get("supported") is False:
+            total += 1
+            unsupported += 1
+        elif item.get("supported") is True:
+            total += 1
+    return _score(unsupported / total) if total else 0.0
+
+
+def _query_efficiency(items: List[Dict[str, Any]], context: Mapping[str, Any]) -> float:
+    attempts = int(_nonnegative(context.get("query_attempt_count")))
+    useful = int(_nonnegative(context.get("productive_query_count")))
+    if attempts:
+        return _score(useful / attempts)
+    attributed = {
+        str(item.get("adaptive_query_attempt_id") or "").strip()
+        for item in items
+        if str(item.get("adaptive_query_attempt_id") or "").strip()
+    }
+    return 1.0 if items and attributed else 0.5 if items else 0.0
+
+
+def _source_failure_rate(context: Mapping[str, Any]) -> float:
+    selected = int(_nonnegative(context.get("selected_source_count")))
+    failed = int(_nonnegative(context.get("failed_source_count")))
+    return _score(failed / selected) if selected else 0.0
+
+
+def _reading_target_adherence(
+    items: List[Dict[str, Any]],
+    context: Mapping[str, Any],
+) -> float:
+    explicit = [
+        _score(item["reading_target_match"])
+        for item in items
+        if item.get("reading_target_match") is not None
+    ]
+    if explicit:
+        return _average(explicit, 0.0)
+    word_counts = [
+        int(_nonnegative(item.get("word_count")))
+        for item in items
+        if _nonnegative(item.get("word_count")) > 0
+    ]
+    if not word_counts:
+        return 0.5 if items else 0.0
+    target = str(context.get("reading_target") or "informed-generalist")
+    if target == "practitioner":
+        return _average([min(1.0, count / 700.0) for count in word_counts], 0.0)
+    return _average(
+        [1.0 if 200 <= count <= 1_200 else 0.5 if count < 1_800 else 0.0 for count in word_counts],
+        0.0,
+    )
+
+
+def _composite_score(evaluation: BriefEvaluation) -> float:
+    positive = (
+        0.20 * evaluation.objective_coverage
+        + 0.18 * evaluation.evidence_quality
+        + 0.10 * evaluation.source_diversity
+        + 0.10 * evaluation.uniqueness_score
+        + 0.10 * evaluation.novelty_score
+        + 0.08 * evaluation.query_efficiency
+        + 0.08 * evaluation.reading_target_adherence
+        + 0.10 * (
+            evaluation.user_feedback_score
+            if evaluation.user_feedback_score is not None
+            else 0.5
+        )
+    )
+    risk_penalty = (
+        0.04 * evaluation.unsupported_claim_rate
+        + 0.02 * evaluation.source_failure_rate
+    )
+    return _score(positive - risk_penalty)
 
 
 def evaluate_completed_brief(
@@ -15,42 +160,107 @@ def evaluate_completed_brief(
     included_items: List[Dict[str, Any]],
     user_rating: Optional[int] = None,
     feedback_reason: Optional[str] = None,
+    *,
+    context: Optional[Mapping[str, Any]] = None,
 ) -> BriefEvaluation:
-    """Evaluate a completed brief across coverage, quality, diversity, and duplication."""
-    if not included_items:
-        evaluation = BriefEvaluation(
-            evaluation_id=str(uuid.uuid4()),
-            exploration_id=exploration_id,
-            objective_coverage=0.0,
-            evidence_quality=0.0,
-            source_diversity=0.0,
-            duplication_score=0.0,
-            user_rating=user_rating,
-            feedback_reason=feedback_reason,
-        )
-        save_brief_evaluation(evaluation)
-        return evaluation
+    """Evaluate one completed brief using bounded, reproducible measurements.
 
-    sources = {item.get("source_name") or item.get("adapter") for item in included_items if item.get("source_name") or item.get("adapter")}
-    diversity_score = min(1.0, len(sources) / 4.0)
-
-    scores = [float(item.get("score") or 0.5) for item in included_items]
-    quality_score = sum(scores) / len(scores) if scores else 0.5
-
-    # Estimate objective coverage based on article count and quality
-    coverage_score = min(1.0, (len(included_items) / 10.0) * quality_score)
-    # A score of 1.0 means every included item is structurally unique.
-    duplication_score = len(cluster_story_candidates(included_items)) / len(included_items)
-
+    Cost fields are retained as raw non-negative measurements. They are exposed
+    beside quality dimensions rather than silently folded into a subjective
+    score, so experiment policy can set its own operational guardrails.
+    """
+    if user_rating is not None and not 1 <= int(user_rating) <= 5:
+        raise ValueError("user_rating must be between 1 and 5")
+    context = dict(context or {})
+    items = [dict(item) for item in included_items if isinstance(item, dict)]
+    sources = {
+        str(item.get("source_name") or item.get("adapter")).strip()
+        for item in items
+        if str(item.get("source_name") or item.get("adapter") or "").strip()
+    }
+    source_target = max(
+        1,
+        int(_nonnegative(context.get("selected_source_count"))) or _DEFAULT_SOURCE_TARGET,
+    )
+    source_diversity = _score(len(sources) / source_target)
+    quality = _average(
+        [_score(item.get("evidence_score", item.get("score", 0.5)), 0.5) for item in items],
+        0.0,
+    )
+    uniqueness = (
+        round(len(cluster_story_candidates(items)) / len(items), 2)
+        if items
+        else 0.0
+    )
+    novelty = _average(
+        [
+            _score(
+                item.get("novelty_score")
+                if item.get("novelty_score") is not None
+                else 0.0
+                if item.get("previously_seen")
+                else 1.0
+            )
+            for item in items
+        ],
+        0.0,
+    )
+    feedback_score = (
+        _score((int(user_rating) - 1) / 4.0)
+        if user_rating is not None
+        else None
+    )
     evaluation = BriefEvaluation(
         evaluation_id=str(uuid.uuid4()),
         exploration_id=exploration_id,
-        objective_coverage=round(coverage_score, 2),
-        evidence_quality=round(quality_score, 2),
-        source_diversity=round(diversity_score, 2),
-        duplication_score=round(duplication_score, 2),
-        user_rating=user_rating,
-        feedback_reason=feedback_reason,
+        objective_coverage=_objective_coverage(items, context, quality),
+        evidence_quality=quality,
+        source_diversity=source_diversity,
+        duplication_score=uniqueness,
+        uniqueness_score=uniqueness,
+        novelty_score=novelty,
+        unsupported_claim_rate=_unsupported_claim_rate(items),
+        query_efficiency=_query_efficiency(items, context),
+        source_failure_rate=_source_failure_rate(context),
+        reading_target_adherence=_reading_target_adherence(items, context),
+        user_feedback_score=feedback_score,
+        model_cost=_nonnegative(
+            context.get("model_cost")
+            or context.get("model_cost_usd")
+            or context.get("model_call_count")
+        ),
+        time_cost_seconds=_nonnegative(
+            context.get("time_cost_seconds")
+            or context.get("duration_seconds")
+        ),
+        composite_score=0.0,
+        metrics={
+            "included_item_count": len(items),
+            "unique_source_count": len(sources),
+            "selected_source_count": int(
+                _nonnegative(context.get("selected_source_count"))
+            ),
+            "failed_source_count": int(
+                _nonnegative(context.get("failed_source_count"))
+            ),
+            "query_attempt_count": int(
+                _nonnegative(context.get("query_attempt_count"))
+            ),
+            "productive_query_count": int(
+                _nonnegative(context.get("productive_query_count"))
+            ),
+        },
+        user_rating=int(user_rating) if user_rating is not None else None,
+        feedback_reason=_bounded_reason(feedback_reason),
     )
+    evaluation.composite_score = _composite_score(evaluation)
     save_brief_evaluation(evaluation)
     return evaluation
+
+
+def evaluation_score(evaluation: BriefEvaluation) -> float:
+    """Return the comparable quality score used by strategy experiments."""
+    if not evaluation.composite_score and not evaluation.metrics:
+        # Compatibility for evaluations created before the expanded scorecard.
+        return _score(evaluation.evidence_quality)
+    return evaluation.composite_score or _composite_score(evaluation)

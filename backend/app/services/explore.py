@@ -86,6 +86,7 @@ from backend.app.services.pipeline_budget import (
     reset_model_call_budget,
 )
 from backend.app.services.story_clustering import cluster_article_results
+from backend.app.services.strategy_learning import apply_active_strategy_overlay
 from backend.agents.editor import prepare_issue_articles
 from backend.agents.editorial_decisions import apply_editorial_decisions
 from backend.agents.librarian.articles import ArticleFetchResult, fetch_articles_for_payloads
@@ -647,7 +648,14 @@ async def _run_exploration(
     if record is None:
         return None
 
+    resolved_research_version = int(
+        research_version
+        or (existing_exploration or {}).get("research_version")
+        or get_settings().research_version
+    )
     profile_payload = dict(profile_override or record["profile"])
+    if resolved_research_version == 2 and profile_override is None:
+        profile_payload = apply_active_strategy_overlay(topic_id, profile_payload)
     profile_payload["topic_id"] = topic_id
     profile_payload.setdefault("statement", record["statement"])
     profile = TopicProfile.from_dict(profile_payload)
@@ -1117,6 +1125,7 @@ async def _run_exploration(
                 digest_stats=digest_stats,
                 newsletter_payloads=newsletter_source_notes,
                 source_selection=merged_selection,
+                enable_strategy_feedback=is_agentic_v2,
             )
             stage_seconds["publishing"] = _elapsed_stage_seconds(stage_started)
             if pipeline_budget is not None:
@@ -1166,6 +1175,7 @@ async def _run_exploration(
             progress["brief"]["snapshot"] = snapshot
         if int(exploration.get("research_version") or 1) == 2:
             from backend.agents.research.evaluator import evaluate_completed_brief
+            from backend.app.db.research import list_query_attempt_records
 
             evaluation_items = [
                 {
@@ -1181,19 +1191,64 @@ async def _run_exploration(
                         if result.relevance_score is not None
                         else result.link_score
                     ),
+                    "novelty_score": (
+                        result.payload.metadata or {}
+                    ).get("novelty_score"),
+                    "previously_seen": bool(
+                        (result.payload.metadata or {}).get("previously_seen")
+                    ),
+                    "word_count": len((result.text or "").split()),
+                    "adaptive_query_attempt_id": (
+                        result.payload.metadata or {}
+                    ).get("adaptive_query_attempt_id"),
                 }
                 for result in article_results
                 if result.fetched and result.tier != "dropped"
             ]
+            query_attempts = list_query_attempt_records(exploration_id)
+            source_states = progress.get("sources")
+            failed_source_count = sum(
+                1
+                for state in (
+                    source_states.values()
+                    if isinstance(source_states, dict)
+                    else []
+                )
+                if isinstance(state, dict)
+                and str(state.get("status") or "") in {"failed", "error"}
+            )
             evaluation = evaluate_completed_brief(
                 exploration_id,
                 evaluation_items,
+                context={
+                    "objectives": profile_payload.get("subtopics") or [],
+                    "selected_source_count": configured_source_count,
+                    "failed_source_count": failed_source_count,
+                    "query_attempt_count": len(query_attempts),
+                    "productive_query_count": sum(
+                        int(attempt.get("included_count") or 0) > 0
+                        for attempt in query_attempts
+                    ),
+                    "reading_target": profile_payload.get("depth"),
+                    "model_call_count": digest_stats.get("model_call_count"),
+                    "duration_seconds": round(monotonic() - started_at, 3),
+                },
             )
             progress["agentic_evaluation"] = {
                 "objective_coverage": evaluation.objective_coverage,
                 "evidence_quality": evaluation.evidence_quality,
                 "source_diversity": evaluation.source_diversity,
                 "duplication_score": evaluation.duplication_score,
+                "uniqueness_score": evaluation.uniqueness_score,
+                "novelty_score": evaluation.novelty_score,
+                "unsupported_claim_rate": evaluation.unsupported_claim_rate,
+                "query_efficiency": evaluation.query_efficiency,
+                "source_failure_rate": evaluation.source_failure_rate,
+                "reading_target_adherence": evaluation.reading_target_adherence,
+                "user_feedback_score": evaluation.user_feedback_score,
+                "model_cost": evaluation.model_cost,
+                "time_cost_seconds": evaluation.time_cost_seconds,
+                "composite_score": evaluation.composite_score,
             }
         if progress.get("requested_source_issues"):
             progress["built_with_issues"] = True
@@ -3673,6 +3728,9 @@ async def re_enrich_deterministic_articles(exploration_id: str) -> dict[str, Any
             digest_stats=digest_stats,
             newsletter_payloads=newsletter_source_notes,
             source_selection=exploration.get("source_selection") if isinstance(exploration.get("source_selection"), dict) else None,
+            enable_strategy_feedback=(
+                int(exploration.get("research_version") or 1) == 2
+            ),
         )
         _write_exploration_brief(exploration_id, html)
 

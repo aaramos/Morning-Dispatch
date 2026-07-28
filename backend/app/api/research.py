@@ -28,6 +28,7 @@ from backend.app.db.research import (
     list_agent_actions,
     list_strategy_versions,
 )
+from backend.app.services.strategy_learning import record_brief_feedback
 
 router = APIRouter(prefix="/api/research", tags=["research"])
 
@@ -47,6 +48,13 @@ class StrategyActivationPayload(BaseModel):
 class StrategyRollbackPayload(BaseModel):
     expected_active_version_id: str | None = Field(default=None, max_length=240)
     reason: str = Field(default="Operator rollback", min_length=1, max_length=500)
+
+
+class BriefFeedbackPayload(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    reason: str | None = Field(default=None, max_length=64)
+    target: str | None = Field(default=None, max_length=160)
+    note: str | None = Field(default=None, max_length=400)
 
 
 def _text(value: object, limit: int = _MAX_EVENT_SUMMARY) -> str:
@@ -263,6 +271,34 @@ async def get_evaluation(exploration_id: str) -> dict[str, Any]:
     return {
         "exploration_id": exploration_id,
         "evaluation": asdict(evaluation),
+    }
+
+
+@router.post("/explorations/{exploration_id}/feedback", status_code=201)
+async def create_brief_feedback(
+    exploration_id: str,
+    payload: BriefFeedbackPayload,
+) -> dict[str, Any]:
+    exploration = _production_exploration(exploration_id)
+    if int(exploration.get("research_version") or 1) != 2:
+        raise HTTPException(
+            status_code=409,
+            detail="Strategy learning feedback is only available for V2 briefs.",
+        )
+    try:
+        result = record_brief_feedback(
+            exploration_id,
+            rating=payload.rating,
+            reason=payload.reason,
+            target=payload.target,
+            note=payload.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=_text(exc, 240)) from exc
+    evaluation = result.get("evaluation")
+    return {
+        **result,
+        "evaluation": asdict(evaluation) if evaluation is not None else None,
     }
 
 

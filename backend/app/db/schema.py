@@ -496,6 +496,17 @@ CREATE TABLE IF NOT EXISTS brief_evaluations (
   evidence_quality   REAL NOT NULL,
   source_diversity   REAL NOT NULL,
   duplication_score  REAL NOT NULL,
+  uniqueness_score   REAL NOT NULL DEFAULT 0.0,
+  novelty_score      REAL NOT NULL DEFAULT 0.0,
+  unsupported_claim_rate REAL NOT NULL DEFAULT 0.0,
+  query_efficiency   REAL NOT NULL DEFAULT 0.0,
+  source_failure_rate REAL NOT NULL DEFAULT 0.0,
+  reading_target_adherence REAL NOT NULL DEFAULT 0.0,
+  user_feedback_score REAL,
+  model_cost         REAL NOT NULL DEFAULT 0.0,
+  time_cost_seconds  REAL NOT NULL DEFAULT 0.0,
+  composite_score    REAL NOT NULL DEFAULT 0.0,
+  metrics_json       TEXT NOT NULL DEFAULT '{}',
   user_rating        INTEGER,
   feedback_reason    TEXT,
   evaluated_at       TEXT NOT NULL
@@ -507,8 +518,20 @@ CREATE TABLE IF NOT EXISTS strategy_memory_evidence (
   signal_type    TEXT NOT NULL,
   signal_value   TEXT NOT NULL,
   weight         REAL NOT NULL DEFAULT 1.0,
+  source_exploration_id TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL,
+  metadata_json  TEXT NOT NULL DEFAULT '{}',
   created_at     TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS brief_feedback_evidence (
+  feedback_id     TEXT PRIMARY KEY,
+  exploration_id  TEXT NOT NULL REFERENCES explorations(exploration_id) ON DELETE CASCADE,
+  topic_id        TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+  rating          INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+  reason          TEXT,
+  note            TEXT,
+  created_at      TEXT NOT NULL
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS strategy_experiment_results (
   experiment_id         TEXT PRIMARY KEY,
@@ -521,6 +544,40 @@ CREATE TABLE IF NOT EXISTS strategy_experiment_results (
   created_at            TEXT NOT NULL,
   UNIQUE(challenger_version_id, comparison_key)
 );
+
+CREATE TABLE IF NOT EXISTS strategy_experiments (
+  experiment_id         TEXT PRIMARY KEY,
+  topic_id              TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+  champion_version_id   TEXT NOT NULL REFERENCES strategy_versions(version_id),
+  challenger_version_id TEXT NOT NULL REFERENCES strategy_versions(version_id),
+  status                TEXT NOT NULL CHECK(status IN ('active','promoted','rejected','cancelled')),
+  min_evaluations       INTEGER NOT NULL DEFAULT 3 CHECK(min_evaluations BETWEEN 2 AND 20),
+  min_improvement       REAL NOT NULL DEFAULT 0.05 CHECK(min_improvement BETWEEN 0.0 AND 0.5),
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS strategy_experiment_pairs (
+  pair_id                   TEXT PRIMARY KEY,
+  experiment_id             TEXT NOT NULL REFERENCES strategy_experiments(experiment_id),
+  comparison_key            TEXT NOT NULL,
+  champion_exploration_id   TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL,
+  challenger_exploration_id TEXT REFERENCES explorations(exploration_id) ON DELETE SET NULL,
+  status                    TEXT NOT NULL CHECK(status IN ('planned','running','complete','failed')),
+  error_detail              TEXT,
+  created_at                TEXT NOT NULL,
+  completed_at              TEXT,
+  UNIQUE(experiment_id, comparison_key)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS strategy_activation_events (
+  activation_id       TEXT PRIMARY KEY,
+  topic_id            TEXT NOT NULL REFERENCES topic_profiles(topic_id),
+  from_version_id     TEXT REFERENCES strategy_versions(version_id),
+  to_version_id       TEXT NOT NULL REFERENCES strategy_versions(version_id),
+  reason              TEXT NOT NULL,
+  created_at          TEXT NOT NULL
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS shadow_research_runs (
   shadow_run_id             TEXT PRIMARY KEY,
@@ -551,7 +608,12 @@ CREATE INDEX IF NOT EXISTS idx_agent_actions_session ON agent_actions(session_id
 CREATE INDEX IF NOT EXISTS idx_strategy_versions_topic ON strategy_versions(topic_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_query_attempts_session ON query_attempts(session_id);
 CREATE INDEX IF NOT EXISTS idx_brief_evaluations_exploration ON brief_evaluations(exploration_id);
+CREATE INDEX IF NOT EXISTS idx_brief_feedback_topic_created ON brief_feedback_evidence(topic_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_strategy_memory_topic ON strategy_memory_evidence(topic_id, signal_type);
 CREATE INDEX IF NOT EXISTS idx_strategy_experiment_challenger ON strategy_experiment_results(challenger_version_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_strategy_experiment_topic_status ON strategy_experiments(topic_id, status);
+CREATE INDEX IF NOT EXISTS idx_strategy_experiment_pairs_experiment ON strategy_experiment_pairs(experiment_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_strategy_activation_topic_created ON strategy_activation_events(topic_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_shadow_research_runs_topic_created
   ON shadow_research_runs(topic_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_shadow_research_runs_status

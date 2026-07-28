@@ -161,6 +161,7 @@ def render_ingested_issue(
     digest_stats: dict[str, Any] | None = None,
     newsletter_payloads: list[NormalizedPayload] | None = None,
     source_selection: dict[str, bool] | None = None,
+    enable_strategy_feedback: bool = False,
 ) -> str:
     article_results = article_results or []
     body_payloads = (
@@ -887,6 +888,28 @@ def render_ingested_issue(
       font: 700 .68rem var(--mono);
       text-transform: uppercase;
     }}
+    .brief-feedback {{
+      margin: 36px 0 0;
+      padding: 20px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--paper);
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      flex-direction: column;
+    }}
+    .brief-feedback strong {{ font-size: .9rem; }}
+    .brief-feedback-row {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+    .brief-feedback select, .brief-feedback input {{
+      min-height: 38px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--paper);
+      color: var(--ink);
+      padding: 8px 10px;
+      font: 600 .75rem var(--body);
+    }}
     .podcast-modal-link, .youtube-modal-link, .newsletter-modal-link {{ color: inherit; text-decoration: none; }}
     .podcast-modal-link:hover, .youtube-modal-link:hover, .newsletter-modal-link:hover {{ text-decoration: underline; }}
     .podcast-modal {{ position: fixed; inset: 0; z-index: 20; display: none; place-items: center; padding: 24px; background: rgba(0, 0, 0, .4); backdrop-filter: blur(4px); }}
@@ -1088,6 +1111,7 @@ def render_ingested_issue(
       </div>
       {sidebar_html}
     </div>
+    {_render_brief_feedback_controls(issue_id) if enable_strategy_feedback else ""}
 	  </main>
 	  {feedback_script}
 	  {podcast_script}
@@ -2576,6 +2600,37 @@ def _render_feedback_controls(issue_id: str | None, url: str | None) -> str:
     """
 
 
+def _render_brief_feedback_controls(issue_id: str | None) -> str:
+    if not issue_id:
+        return ""
+    return """
+        <section class="feedback-controls brief-feedback" data-brief-feedback>
+          <strong>Help the next brief improve</strong>
+          <div class="brief-feedback-row" aria-label="Rate this brief">
+            <button type="button" data-brief-rating="1">1</button>
+            <button type="button" data-brief-rating="2">2</button>
+            <button type="button" data-brief-rating="3">3</button>
+            <button type="button" data-brief-rating="4">4</button>
+            <button type="button" data-brief-rating="5">5</button>
+          </div>
+          <select data-brief-reason aria-label="Why did you choose this rating?">
+            <option value="">Optional reason</option>
+            <option value="too_repetitive">Too repetitive</option>
+            <option value="off_topic">Off topic</option>
+            <option value="useful_angle">Useful angle</option>
+            <option value="weak_source">Weak source</option>
+            <option value="strong_source">Strong source</option>
+            <option value="too_shallow">Too shallow</option>
+            <option value="too_long">Too long</option>
+            <option value="good_depth">Good depth</option>
+          </select>
+          <input data-brief-target maxlength="160" placeholder="Optional keyword, angle, or source" />
+          <input data-brief-note maxlength="400" placeholder="Optional note" />
+          <span class="feedback-state" aria-live="polite"></span>
+        </section>
+    """
+
+
 def _render_feedback_script(issue_id: str | None) -> str:
     if not issue_id:
         return ""
@@ -2584,6 +2639,32 @@ def _render_feedback_script(issue_id: str | None) -> str:
     (() => {{
       const issueId = {json.dumps(issue_id)};
       document.addEventListener("click", async (event) => {{
+        const ratingButton = event.target.closest("[data-brief-rating]");
+        if (ratingButton) {{
+          const controls = ratingButton.closest("[data-brief-feedback]");
+          const state = controls ? controls.querySelector(".feedback-state") : null;
+          if (!controls) return;
+          const rating = Number(ratingButton.getAttribute("data-brief-rating"));
+          const reason = controls.querySelector("[data-brief-reason]")?.value || null;
+          const target = controls.querySelector("[data-brief-target]")?.value || null;
+          const note = controls.querySelector("[data-brief-note]")?.value || null;
+          controls.querySelectorAll("button").forEach((item) => item.disabled = true);
+          if (state) state.textContent = "Saving";
+          try {{
+            const response = await fetch(`/api/research/explorations/${{issueId}}/feedback`, {{
+              method: "POST",
+              headers: {{ "Content-Type": "application/json" }},
+              body: JSON.stringify({{ rating, reason, target, note }}),
+            }});
+            if (!response.ok) throw new Error("Feedback failed");
+            controls.setAttribute("data-feedback", "sent");
+            if (state) state.textContent = "Saved for the next strategy review";
+          }} catch (_error) {{
+            controls.querySelectorAll("button").forEach((item) => item.disabled = false);
+            if (state) state.textContent = "Try again";
+          }}
+          return;
+        }}
         const button = event.target.closest("[data-feedback-signal]");
         if (!button) return;
         const controls = button.closest(".feedback-controls");

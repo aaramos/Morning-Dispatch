@@ -191,6 +191,17 @@ class BriefEvaluation:
     evidence_quality: float
     source_diversity: float
     duplication_score: float
+    uniqueness_score: float = 0.0
+    novelty_score: float = 0.0
+    unsupported_claim_rate: float = 0.0
+    query_efficiency: float = 0.0
+    source_failure_rate: float = 0.0
+    reading_target_adherence: float = 0.0
+    user_feedback_score: Optional[float] = None
+    model_cost: float = 0.0
+    time_cost_seconds: float = 0.0
+    composite_score: float = 0.0
+    metrics: Dict[str, Any] = field(default_factory=dict)
     user_rating: Optional[int] = None
     feedback_reason: Optional[str] = None
     evaluated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())

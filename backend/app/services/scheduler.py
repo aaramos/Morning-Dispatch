@@ -10,6 +10,7 @@ from backend.agents.librarian.date_text import parse_iso_datetime
 from backend.app.core.config import get_settings
 from backend.app.db import database
 from backend.app.services import digest_runner, email_delivery, explore, shadow_research
+from backend.app.services.strategy_learning import run_scheduled_strategy_pair
 
 logger = logging.getLogger(__name__)
 
@@ -121,11 +122,30 @@ async def run_due_digests_once(now: datetime | None = None) -> int:
         _running_digest_ids.add(running_key)
         started_count += 1
         try:
-            result = await explore.run_scheduled(
-                topic_id,
-                source_selection=topic.get("profile", {}).get("source_selection", {}),
-                research_version=int(topic.get("scheduled_research_version") or 1),
-            )
+            research_version = int(topic.get("scheduled_research_version") or 1)
+            if research_version == 2:
+                result = await run_scheduled_strategy_pair(
+                    topic_id=topic_id,
+                    base_profile=topic.get("profile", {}),
+                    comparison_key=f"scheduled:{_last_check_at}:{topic_id}",
+                    runner=explore.run_scheduled,
+                    runner_options={
+                        "source_selection": topic.get("profile", {}).get(
+                            "source_selection",
+                            {},
+                        ),
+                        "research_version": research_version,
+                    },
+                )
+            else:
+                result = await explore.run_scheduled(
+                    topic_id,
+                    source_selection=topic.get("profile", {}).get(
+                        "source_selection",
+                        {},
+                    ),
+                    research_version=research_version,
+                )
             if result is None:
                 raise RuntimeError("Scheduled topic profile was not found.")
             delivery_config = topic.get("profile", {}).get("delivery_config") if isinstance(topic.get("profile"), dict) else {}
@@ -152,6 +172,8 @@ async def run_due_digests_once(now: datetime | None = None) -> int:
                             delivered_at=str(delivery.get("delivered_at") or datetime.now(UTC).isoformat(timespec="seconds")),
                         )
             if (
+                research_version != 2
+                and
                 shadow_started_count < settings.v2_shadow_max_runs_per_tick
                 and shadow_research.topic_is_shadow_eligible(topic, settings)
             ):
