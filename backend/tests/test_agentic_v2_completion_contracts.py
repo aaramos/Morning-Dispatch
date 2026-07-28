@@ -338,6 +338,23 @@ def _article(
     )
 
 
+def _editorial_payload(indexes: list[int]) -> dict[str, object]:
+    return {
+        "decisions": [
+            {
+                "index": index,
+                "decision": "lead" if position == 0 else "include",
+                "section": (
+                    "AI Infrastructure" if position == 0 else None
+                ),
+                "confidence": 0.9 - (position * 0.1),
+                "reason": f"Candidate {index} has strong topical fit.",
+            }
+            for position, index in enumerate(indexes)
+        ]
+    }
+
+
 @pytest.mark.anyio
 async def test_v2_required_stages_raise_without_model_while_v1_keeps_legacy(
     monkeypatch,
@@ -1184,6 +1201,159 @@ async def test_required_timeout_is_a_structured_blocker() -> None:
         "semantic_fallback_used": False,
     }
     assert "credential" not in str(error.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "invalid_kind",
+    [
+        "missing_candidate",
+        "reordered_candidates",
+        "extra_item_field",
+        "invalid_bounded_fields",
+    ],
+)
+async def test_required_editorial_rejects_adversarial_batch_payloads(
+    invalid_kind: str,
+) -> None:
+    valid = _editorial_payload([0, 1])
+    invalid = json.loads(json.dumps(valid))
+    decisions = invalid["decisions"]
+    if invalid_kind == "missing_candidate":
+        invalid["decisions"] = decisions[:1]
+    elif invalid_kind == "reordered_candidates":
+        invalid["decisions"] = list(reversed(decisions))
+    elif invalid_kind == "extra_item_field":
+        decisions[0]["commentary"] = "must be rejected"
+    else:
+        decisions[0]["section"] = "Unapproved Section"
+        decisions[1]["confidence"] = "high"
+        decisions[1]["reason"] = "x" * 281
+
+    class InvalidEditorialModel:
+        config = type("Config", (), {"model": "invalid-editorial"})()
+
+        def __init__(self):
+            self.calls: list[dict[str, object]] = []
+
+        async def complete_json(self, **kwargs):
+            self.calls.append(kwargs)
+            return invalid
+
+    model = InvalidEditorialModel()
+    with pytest.raises(RequiredInferenceError) as error:
+        await apply_editorial_decisions(
+            {"name": "AI", "interest": "AI infrastructure"},
+            [_article("First story"), _article("Second story")],
+            model_client=model,
+            required_inference=True,
+        )
+
+    assert error.value.stage == "editorial"
+    assert error.value.code == "invalid_response"
+    assert len(model.calls) == 2
+    assert [call["max_tokens"] for call in model.calls] == [1600, 1600]
+    assert model.calls[0]["response_schema"] == (
+        model.calls[1]["response_schema"]
+    )
+
+
+@pytest.mark.anyio
+async def test_required_editorial_schema_repair_records_physical_calls():
+    class InvalidThenValidEditorialModel:
+        config = type(
+            "Config",
+            (),
+            {
+                "model": "editorial-schema-model",
+                "route_name": "editorial",
+                "provider": "local",
+            },
+        )()
+
+        def __init__(self):
+            self.calls: list[dict[str, object]] = []
+
+        async def complete_json_with_metrics(self, **kwargs):
+            self.calls.append(kwargs)
+            payload = (
+                _editorial_payload([0])
+                if len(self.calls) == 1
+                else _editorial_payload([0, 1])
+            )
+            response = ModelResponse(
+                content=json.dumps(payload),
+                queue_wait_ms=1,
+                ttft_ms=2,
+                generation_ms=20,
+                total_ms=30,
+                prompt_tokens=500,
+                completion_tokens=(
+                    1600 if len(self.calls) == 1 else 120
+                ),
+                tokens_per_sec=6.0,
+            )
+            return response, payload
+
+    model = InvalidThenValidEditorialModel()
+    updated, decisions = await apply_editorial_decisions(
+        {"name": "AI", "interest": "AI infrastructure"},
+        [_article("First story"), _article("Second story")],
+        model_client=model,
+        inference_run_id="editorial-physical-calls",
+        required_inference=True,
+    )
+
+    assert len(model.calls) == 2
+    assert len(updated) == 2
+    assert any(decision.action == "batch_article_selection" for decision in decisions)
+    assert [call["max_tokens"] for call in model.calls] == [1600, 1600]
+    assert model.calls[0]["response_schema"] == (
+        model.calls[1]["response_schema"]
+    )
+    strict_schema = model.calls[0]["response_schema"]
+    assert strict_schema["type"] == "object"
+    assert strict_schema["required"] == ["decisions"]
+    assert strict_schema["additionalProperties"] is False
+    decision_array = strict_schema["properties"]["decisions"]
+    assert decision_array["minItems"] == 2
+    assert decision_array["maxItems"] == 2
+    assert decision_array["items"] is False
+    assert [
+        item["properties"]["index"]
+        for item in decision_array["prefixItems"]
+    ] == [
+        {"type": "integer", "const": 0},
+        {"type": "integer", "const": 1},
+    ]
+    for item_schema in decision_array["prefixItems"]:
+        assert item_schema["additionalProperties"] is False
+        assert item_schema["required"] == [
+            "index",
+            "decision",
+            "section",
+            "confidence",
+            "reason",
+        ]
+        assert item_schema["properties"]["reason"] == {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 280,
+        }
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT article_id, status, schema_valid, completion_tokens
+            FROM inference_metrics
+            WHERE run_id = ?
+            ORDER BY rowid
+            """,
+            ("editorial-physical-calls",),
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("editorial_batch", "schema_error", 0, 1600),
+        ("editorial_schema_repair", "success", 1, 120),
+    ]
 
 
 @pytest.mark.anyio

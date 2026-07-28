@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from math import isfinite
 from time import perf_counter
 from typing import Any, Iterable
 from urllib.parse import urlparse
@@ -25,6 +26,10 @@ from backend.app.core.config import get_settings
 from backend.app.core.prompt_loader import load_prompt
 
 MAX_EDITORIAL_CANDIDATES = 500
+MAX_EDITORIAL_REASON_CHARS = 280
+MIN_REQUIRED_EDITORIAL_MAX_TOKENS = 1600
+MAX_REQUIRED_EDITORIAL_MAX_TOKENS = 8000
+REQUIRED_EDITORIAL_TOKENS_PER_CANDIDATE = 96
 ALLOWED_SECTIONS = {
     "Models & Labs",
     "Agents & Developer Tools",
@@ -85,25 +90,45 @@ async def apply_editorial_decisions(
     started_at = perf_counter()
     system_prompt = load_prompt("editorial")
     payload: dict[str, Any] = {}
+    response_schema = (
+        _editorial_json_schema(candidates)
+        if required_inference
+        else None
+    )
+    max_tokens = (
+        _required_editorial_max_tokens(len(candidates))
+        if required_inference
+        else 1600
+    )
     for schema_attempt in range(1, 3 if required_inference else 2):
         attempt_prompt = (
             prompt
             if schema_attempt == 1
             else (
                 f"{prompt}\n\nYour previous response failed the required response "
-                "schema. Return a non-empty decisions array using only the supplied "
-                "article indexes and allowed decisions. Return JSON only."
+                "schema. Return exactly one decision for every supplied article "
+                "index, in the supplied order, with all required fields and no "
+                "additional fields. Return JSON only."
             )
         )
+        request_kwargs: dict[str, Any] = {
+            "system": system_prompt,
+            "prompt": attempt_prompt,
+            "max_tokens": max_tokens,
+            "on_token": reasoning_callback,
+        }
+        if response_schema is not None:
+            request_kwargs["response_schema"] = response_schema
         try:
             if hasattr(client, "complete_json_with_metrics"):
                 response, payload = await client.complete_json_with_metrics(
-                    system=system_prompt,
-                    prompt=attempt_prompt,
-                    max_tokens=1600,
-                    on_token=reasoning_callback,
+                    **request_kwargs
                 )
-                valid = _valid_editorial_payload(payload, candidates)
+                valid = _valid_editorial_payload(
+                    payload,
+                    candidates,
+                    exact_coverage=required_inference,
+                )
                 record_model_response_metric(
                     run_id=inference_run_id,
                     article_id=(
@@ -126,13 +151,12 @@ async def apply_editorial_decisions(
                     ),
                 )
             else:
-                payload = await client.complete_json(
-                    system=system_prompt,
-                    prompt=attempt_prompt,
-                    max_tokens=1600,
-                    on_token=reasoning_callback,
+                payload = await client.complete_json(**request_kwargs)
+                valid = _valid_editorial_payload(
+                    payload,
+                    candidates,
+                    exact_coverage=required_inference,
                 )
-                valid = _valid_editorial_payload(payload, candidates)
         except TimeoutError as exc:
             if required_inference:
                 raise required_timeout("editorial") from exc
@@ -141,7 +165,11 @@ async def apply_editorial_decisions(
             if required_inference:
                 record_model_error_metric(
                     run_id=inference_run_id,
-                    article_id="editorial_batch",
+                    article_id=(
+                        "editorial_batch"
+                        if schema_attempt == 1
+                        else "editorial_schema_repair"
+                    ),
                     mode="editorial",
                     model_client=client,
                     system_prompt=system_prompt,
@@ -179,7 +207,11 @@ async def apply_editorial_decisions(
             break
     else:  # pragma: no cover - loop always exits through break or exception.
         raise required_invalid_response("editorial")
-    if required_inference and not _valid_editorial_payload(payload, candidates):
+    if required_inference and not _valid_editorial_payload(
+        payload,
+        candidates,
+        exact_coverage=True,
+    ):
         raise required_invalid_response("editorial")
 
     updated, decisions = _apply_editorial_payload(result_list, payload, model_name=model_name, core_tokens=core_tokens)
@@ -201,6 +233,8 @@ async def apply_editorial_decisions(
 def _valid_editorial_payload(
     payload: object,
     candidates: list[int],
+    *,
+    exact_coverage: bool = False,
 ) -> bool:
     if not isinstance(payload, dict):
         return False
@@ -208,11 +242,118 @@ def _valid_editorial_payload(
     if not isinstance(decisions, list) or not decisions:
         return False
     allowed = {"lead", "include", "exclude", "demote"}
+    if exact_coverage:
+        if set(payload) != {"decisions"} or len(decisions) != len(candidates):
+            return False
+        required_fields = {
+            "index",
+            "decision",
+            "section",
+            "confidence",
+            "reason",
+        }
+        for candidate, item in zip(candidates, decisions, strict=True):
+            if not isinstance(item, dict) or set(item) != required_fields:
+                return False
+            index = item.get("index")
+            if type(index) is not int or index != candidate:
+                return False
+            decision = item.get("decision")
+            if not isinstance(decision, str) or decision not in allowed:
+                return False
+            section = item.get("section")
+            if section is not None and (
+                not isinstance(section, str)
+                or section not in ALLOWED_SECTIONS
+            ):
+                return False
+            confidence = item.get("confidence")
+            if (
+                isinstance(confidence, bool)
+                or not isinstance(confidence, (int, float))
+                or not isfinite(float(confidence))
+                or not 0 <= float(confidence) <= 1
+            ):
+                return False
+            reason = item.get("reason")
+            if (
+                not isinstance(reason, str)
+                or not reason.strip()
+                or len(reason) > MAX_EDITORIAL_REASON_CHARS
+            ):
+                return False
+        return True
     return any(
         isinstance(item, dict)
         and _safe_int(item.get("index")) in candidates
         and str(item.get("decision") or "").strip().casefold() in allowed
         for item in decisions
+    )
+
+
+def _editorial_json_schema(candidates: list[int]) -> dict[str, object]:
+    allowed_sections = sorted(ALLOWED_SECTIONS)
+    item_schemas = [
+        {
+            "type": "object",
+            "properties": {
+                "index": {"type": "integer", "const": index},
+                "decision": {
+                    "type": "string",
+                    "enum": ["lead", "include", "exclude", "demote"],
+                },
+                "section": {
+                    "type": ["string", "null"],
+                    "enum": [*allowed_sections, None],
+                },
+                "confidence": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                },
+                "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_EDITORIAL_REASON_CHARS,
+                },
+            },
+            "required": [
+                "index",
+                "decision",
+                "section",
+                "confidence",
+                "reason",
+            ],
+            "additionalProperties": False,
+        }
+        for index in candidates
+    ]
+    return {
+        "type": "object",
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "minItems": len(candidates),
+                "maxItems": len(candidates),
+                "prefixItems": item_schemas,
+                "items": False,
+            }
+        },
+        "required": ["decisions"],
+        "additionalProperties": False,
+    }
+
+
+def _required_editorial_max_tokens(candidate_count: int) -> int:
+    return min(
+        MAX_REQUIRED_EDITORIAL_MAX_TOKENS,
+        max(
+            MIN_REQUIRED_EDITORIAL_MAX_TOKENS,
+            320 + (
+                max(0, int(candidate_count))
+                * REQUIRED_EDITORIAL_TOKENS_PER_CANDIDATE
+            ),
+        ),
     )
 
 
@@ -263,7 +404,7 @@ def _editorial_prompt(digest: dict[str, Any], results: list[ArticleFetchResult],
                     {
                         "index": "integer article index",
                         "decision": "lead|include|exclude|demote",
-                        "section": "optional allowed section",
+                        "section": "allowed section or null",
                         "confidence": "0.0-1.0",
                         "reason": "short reason",
                     }
