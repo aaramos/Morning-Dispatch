@@ -37,33 +37,34 @@ class RouteResolution:
 class _BudgetedModelClient:
     """Count every public model request against the active shadow budget."""
 
-    def __init__(self, client: Any) -> None:
+    def __init__(self, client: Any, *, stage: str) -> None:
         self._client = client
+        self._budget_stage = stage
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
 
     async def complete_json_with_metrics(self, *args: Any, **kwargs: Any) -> Any:
-        consume_model_call()
+        consume_model_call(stage=self._budget_stage)
         return await self._client.complete_json_with_metrics(*args, **kwargs)
 
     async def complete_json(self, *args: Any, **kwargs: Any) -> Any:
-        consume_model_call()
+        consume_model_call(stage=self._budget_stage)
         return await self._client.complete_json(*args, **kwargs)
 
     async def complete_response(self, *args: Any, **kwargs: Any) -> Any:
-        consume_model_call()
+        consume_model_call(stage=self._budget_stage)
         return await self._client.complete_response(*args, **kwargs)
 
     async def complete(self, *args: Any, **kwargs: Any) -> Any:
-        consume_model_call()
+        consume_model_call(stage=self._budget_stage)
         return await self._client.complete(*args, **kwargs)
 
 
-def _apply_active_budget(client: Any | None) -> Any | None:
+def _apply_active_budget(client: Any | None, *, stage: str) -> Any | None:
     if client is None or active_model_call_budget() is None:
         return client
-    return _BudgetedModelClient(client)
+    return _BudgetedModelClient(client, stage=stage)
 
 
 def routes_status(settings: Settings | None = None) -> dict[str, Any]:
@@ -167,14 +168,14 @@ def client_for_agent(
                 return json.dumps(self._payload(str(kwargs.get("prompt") or "")))
 
         return RouteResolution(
-            client=_apply_active_budget(_PlaywrightMockClient()),
+            client=_apply_active_budget(_PlaywrightMockClient(), stage=agent),
             route={"provider": "local", "model": "mock"},
             unavailable_reason=None,
         )
 
     local = _local_client(settings, agent=agent, model_override=model_override or _route_model(route))
     return RouteResolution(
-        client=_apply_active_budget(local),
+        client=_apply_active_budget(local, stage=agent),
         route=route,
         unavailable_reason=None if local else "Local model is not configured.",
     )

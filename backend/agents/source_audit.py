@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from backend.agents.agentic import AgentDecision
 from backend.agents.inference_contract import (
+    required_budget_exhausted,
     required_model_failure,
     required_model_unavailable,
 )
@@ -18,6 +19,11 @@ from backend.agents.model import ModelClient, ModelClientError
 from backend.agents.model.metrics import record_model_error_metric, record_model_response_metric
 from backend.app.core.config import get_settings
 from backend.app.core.prompt_loader import load_prompt
+from backend.app.services.pipeline_budget import (
+    ModelCallBudgetExceeded,
+    claim_model_call_repair,
+    configure_model_call_stage,
+)
 
 if TYPE_CHECKING:
     from backend.agents.discovery.types import TopicProfile
@@ -122,6 +128,16 @@ async def apply_source_audit(
     profile_record = _profile_record(profile)
     chunk_size = REQUIRED_AUDIT_CHUNK_SIZE if required_inference else AUDIT_CHUNK_SIZE
     chunks = [candidates[i : i + chunk_size] for i in range(0, len(candidates), chunk_size)]
+    if required_inference:
+        try:
+            configure_model_call_stage(
+                "source_audit",
+                planned_calls=len(chunks),
+                repair_calls=1,
+                downstream_reservations={"editorial": 2, "critic": 2},
+            )
+        except ModelCallBudgetExceeded as error:
+            raise required_budget_exhausted("source_audit") from error
     merged_decisions: list[dict[str, Any]] = []
     summaries: list[str] = []
     total_elapsed_ms = 0
@@ -129,10 +145,11 @@ async def apply_source_audit(
     fallback_indexes: list[int] = []
     first_error: ModelClientError | None = None
     last_error: ModelClientError | None = None
+    repair_available = True
 
     for position, chunk in enumerate(chunks):
         try:
-            payload, elapsed_ms = await _audit_chunk_with_retry(
+            payload, elapsed_ms, repair_used = await _audit_chunk_with_retry(
                 client,
                 profile,
                 result_list,
@@ -142,13 +159,20 @@ async def apply_source_audit(
                 low_yield=low_yield,
                 position=position,
                 required_inference=required_inference,
+                allow_repair=(repair_available or not required_inference),
             )
+            if required_inference and repair_used:
+                repair_available = False
+        except ModelCallBudgetExceeded as error:
+            if required_inference:
+                raise required_budget_exhausted("source_audit") from error
+            raise
         except ModelClientError as error:
             if required_inference:
                 raise required_model_failure(
                     "source_audit",
                     error,
-                    attempts=2,
+                    attempts=int(getattr(error, "audit_attempts", 1)),
                 ) from error
             first_error = first_error or error
             last_error = error
@@ -229,7 +253,8 @@ async def _audit_chunk_with_retry(
     low_yield: bool,
     position: int,
     required_inference: bool = False,
-) -> tuple[dict[str, Any], int]:
+    allow_repair: bool = True,
+) -> tuple[dict[str, Any], int, bool]:
     """Audit one chunk and perform one compact, bounded repair on failure.
 
     Raises ModelClientError when both the full and retry attempts fail, so the
@@ -237,7 +262,7 @@ async def _audit_chunk_with_retry(
     retains the complete original chunk; V1 keeps its legacy top-item retry.
     """
     try:
-        return await _complete_audit(
+        payload, elapsed_ms = await _complete_audit(
             client,
             profile,
             result_list,
@@ -250,7 +275,13 @@ async def _audit_chunk_with_retry(
             low_yield=low_yield,
             required_inference=required_inference,
         )
+        return payload, elapsed_ms, False
     except ModelClientError as first_error:
+        if not allow_repair:
+            first_error.audit_attempts = 1
+            raise
+        if required_inference:
+            claim_model_call_repair("source_audit")
         retry_candidates = (
             list(chunk)
             if required_inference
@@ -258,20 +289,25 @@ async def _audit_chunk_with_retry(
         )
         if not retry_candidates:
             raise
-        return await _complete_audit(
-            client,
-            profile,
-            result_list,
-            retry_candidates,
-            lookback_hours=lookback_hours,
-            inference_run_id=inference_run_id,
-            article_id=f"source_audit_retry_{position}",
-            max_tokens=_audit_max_tokens(len(retry_candidates)),
-            compact=True,
-            low_yield=low_yield,
-            required_inference=required_inference,
-            repair_error=first_error if required_inference else None,
-        )
+        try:
+            payload, elapsed_ms = await _complete_audit(
+                client,
+                profile,
+                result_list,
+                retry_candidates,
+                lookback_hours=lookback_hours,
+                inference_run_id=inference_run_id,
+                article_id=f"source_audit_retry_{position}",
+                max_tokens=_audit_max_tokens(len(retry_candidates)),
+                compact=True,
+                low_yield=low_yield,
+                required_inference=required_inference,
+                repair_error=first_error if required_inference else None,
+            )
+        except ModelClientError as repair_error:
+            repair_error.audit_attempts = 2
+            raise
+        return payload, elapsed_ms, True
 
 
 async def _complete_audit(

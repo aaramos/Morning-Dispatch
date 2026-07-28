@@ -41,6 +41,10 @@ from backend.app.services.explore import (
     _ensure_required_inference_progress,
     _persist_required_inference_blocker,
 )
+from backend.app.services.pipeline_budget import (
+    activate_model_call_budget,
+    reset_model_call_budget,
+)
 from backend.app.services.strategy_learning import (
     create_challenger_from_evidence,
     record_brief_feedback,
@@ -1130,6 +1134,137 @@ async def test_required_source_audit_repair_success_records_two_physical_calls()
     assert len(updated) == 4
     assert summary["included_count"] == 4
     assert inference_token_summary("successful-audit-repair")["model_call_count"] == 2
+
+
+@pytest.mark.anyio
+async def test_required_source_audit_allows_only_one_repair_across_chunks():
+    articles = [_article(f"Story {index}") for index in range(8)]
+
+    class TwoFailingChunksModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[dict[str, Any]] = []
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.calls += 1
+            prompt = json.loads(kwargs["prompt"])
+            self.prompts.append(prompt)
+            if self.calls in {1, 3}:
+                raise ModelClientError("invalid output", status="parse_error")
+            return {
+                "decisions": [
+                    {
+                        "index": item["index"],
+                        "decision": "include",
+                        "reason": "Relevant.",
+                    }
+                    for item in prompt["articles"]
+                ]
+            }
+
+    model = TwoFailingChunksModel()
+    with pytest.raises(RequiredInferenceError) as error:
+        await apply_source_audit(
+            {"statement": "AI infrastructure"},
+            articles,
+            lookback_hours=24,
+            model_client=model,
+            required_inference=True,
+        )
+
+    assert model.calls == 3
+    assert ["repair_turn" in prompt for prompt in model.prompts] == [
+        False,
+        True,
+        False,
+    ]
+    assert error.value.stage == "source_audit"
+    assert error.value.attempts == 1
+
+
+@pytest.mark.anyio
+async def test_required_source_audit_preflight_preserves_review_budget():
+    articles = [_article(f"Story {index}") for index in range(8)]
+
+    class UncalledModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            raise AssertionError("budget preflight must run before inference")
+
+    model = UncalledModel()
+    _tracker, token = activate_model_call_budget(6)
+    try:
+        with pytest.raises(RequiredInferenceError) as error:
+            await apply_source_audit(
+                {"statement": "AI infrastructure"},
+                articles,
+                lookback_hours=24,
+                model_client=model,
+                required_inference=True,
+            )
+    finally:
+        reset_model_call_budget(token)
+
+    assert model.calls == 0
+    assert error.value.stage == "source_audit"
+    assert error.value.code == "budget_exhausted"
+    assert error.value.status == "model_call_budget"
+
+
+@pytest.mark.anyio
+async def test_repeated_required_source_audits_share_global_repair_ceiling():
+    articles = [_article(f"Story {index}") for index in range(4)]
+
+    class RepairModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.calls += 1
+            prompt = json.loads(kwargs["prompt"])
+            if self.calls in {1, 3}:
+                raise ModelClientError("invalid output", status="parse_error")
+            return {
+                "decisions": [
+                    {
+                        "index": item["index"],
+                        "decision": "include",
+                        "reason": "Relevant.",
+                    }
+                    for item in prompt["articles"]
+                ]
+            }
+
+    model = RepairModel()
+    _tracker, token = activate_model_call_budget(12)
+    try:
+        await apply_source_audit(
+            {"statement": "AI infrastructure"},
+            articles,
+            lookback_hours=24,
+            model_client=model,
+            required_inference=True,
+        )
+        with pytest.raises(RequiredInferenceError) as error:
+            await apply_source_audit(
+                {"statement": "AI infrastructure"},
+                articles,
+                lookback_hours=24,
+                model_client=model,
+                required_inference=True,
+            )
+    finally:
+        reset_model_call_budget(token)
+
+    assert model.calls == 3
+    assert error.value.stage == "source_audit"
+    assert error.value.code == "budget_exhausted"
 
 
 @pytest.mark.anyio

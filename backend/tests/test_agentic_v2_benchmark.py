@@ -524,7 +524,7 @@ def test_run_offline_benchmark():
         "critic": 1,
         "editorial": 1,
         "librarian": 1,
-        "source_audit": 1,
+        "source_audit": 2,
         "translation": 0,
     }
     assert (
