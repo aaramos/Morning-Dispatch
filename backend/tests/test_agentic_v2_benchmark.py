@@ -1490,7 +1490,57 @@ def test_librarian_diagnostics_are_bounded_and_do_not_expose_error_text(
             "prompt_tokens": 500,
             "completion_tokens": 1440,
             "total_ms": 100,
-            "structural_issue": None,
+            "structural_issue": "schema_error",
+        }
+    ]
+    assert "must-not-leak" not in json.dumps(diagnostics)
+
+
+def test_required_inference_diagnostics_are_route_scoped_and_sanitized(
+    monkeypatch,
+):
+    from backend.app.db import database
+
+    monkeypatch.setattr(
+        database,
+        "inference_metrics_summary",
+        lambda **_kwargs: {
+            "recent": [
+                {
+                    "run_id": "run-1",
+                    "route_name": "editorial",
+                    "article_id": "editorial_schema_repair",
+                    "status": "schema_error",
+                    "schema_valid": 0,
+                    "prompt_tokens": 5000,
+                    "completion_tokens": 1600,
+                    "total_ms": 100,
+                    "error_detail": "credential=must-not-leak",
+                },
+                {
+                    "run_id": "run-1",
+                    "route_name": "untrusted_route",
+                    "status": "schema_error",
+                    "error_detail": "must-not-leak",
+                },
+            ]
+        },
+    )
+
+    diagnostics = benchmark._sanitized_required_inference_diagnostics(
+        "run-1"
+    )
+
+    assert diagnostics == [
+        {
+            "route_name": "editorial",
+            "article_id": "editorial_schema_repair",
+            "status": "schema_error",
+            "schema_valid": False,
+            "prompt_tokens": 5000,
+            "completion_tokens": 1600,
+            "total_ms": 100,
+            "structural_issue": "schema_error",
         }
     ]
     assert "must-not-leak" not in json.dumps(diagnostics)

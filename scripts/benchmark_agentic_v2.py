@@ -890,6 +890,9 @@ class _DeterministicModelClient:
                         "confidence": 0.99,
                         "constraint_failures": [],
                         "reason": "Deterministic benchmark source passed audit.",
+                        "resolved_published_date": "",
+                        "date_conflict": False,
+                        "date_conflict_reason": "",
                     }
                     for index in indexes
                 ],
@@ -905,6 +908,7 @@ class _DeterministicModelClient:
                         "index": index,
                         "decision": "lead" if position == 0 else "include",
                         "section": "Noteworthy",
+                        "confidence": 0.99,
                         "reason": "Deterministic benchmark editorial selection.",
                     }
                     for position, index in enumerate(indexes)
@@ -2392,7 +2396,15 @@ def _measured_model_calls(progress: Mapping[str, Any]) -> int | None:
     return max(0, used)
 
 
-def _sanitized_librarian_inference_diagnostics(
+_REQUIRED_INFERENCE_DIAGNOSTIC_ROUTES = {
+    "librarian",
+    "source_audit",
+    "editorial",
+    "critic",
+}
+
+
+def _sanitized_required_inference_diagnostics(
     inference_run_id: str,
 ) -> List[Dict[str, Any]]:
     from backend.app.db import database
@@ -2406,9 +2418,15 @@ def _sanitized_librarian_inference_diagnostics(
         if (
             not isinstance(row, dict)
             or row.get("run_id") != inference_run_id
-            or row.get("route_name") != "librarian"
+            or row.get("route_name")
+            not in _REQUIRED_INFERENCE_DIAGNOSTIC_ROUTES
         ):
             continue
+        route_name = str(row["route_name"])
+        status = _safe_identifier(
+            row.get("status"),
+            "unknown",
+        )
         detail = str(row.get("error_detail") or "")
         if detail.startswith("Librarian response schema issue: "):
             candidate_issue = detail.removeprefix(
@@ -2423,18 +2441,24 @@ def _sanitized_librarian_inference_diagnostics(
         structural_issue = (
             candidate_issue
             if candidate_issue in _LIBRARIAN_STRUCTURAL_ISSUES
+            else status
+            if status
+            in {
+                "parse_error",
+                "schema_error",
+                "invalid_response",
+                "output_truncated",
+            }
             else None
         )
         diagnostics.append(
             {
+                "route_name": route_name,
                 "article_id": _safe_identifier(
                     row.get("article_id"),
-                    "librarian-call",
+                    f"{route_name}-call",
                 ),
-                "status": _safe_identifier(
-                    row.get("status"),
-                    "unknown",
-                ),
+                "status": status,
                 "schema_valid": bool(row.get("schema_valid")),
                 "prompt_tokens": (
                     int(row["prompt_tokens"])
@@ -2458,6 +2482,22 @@ def _sanitized_librarian_inference_diagnostics(
             }
         )
     return diagnostics
+
+
+def _sanitized_librarian_inference_diagnostics(
+    inference_run_id: str,
+) -> List[Dict[str, Any]]:
+    return [
+        {
+            key: value
+            for key, value in diagnostic.items()
+            if key != "route_name"
+        }
+        for diagnostic in _sanitized_required_inference_diagnostics(
+            inference_run_id
+        )
+        if diagnostic.get("route_name") == "librarian"
+    ]
 
 
 async def _run_production_build(
@@ -2907,6 +2947,11 @@ async def _run_production_build(
             },
             "librarian_inference_diagnostics": (
                 _sanitized_librarian_inference_diagnostics(
+                    exploration_id
+                )
+            ),
+            "required_inference_diagnostics": (
+                _sanitized_required_inference_diagnostics(
                     exploration_id
                 )
             ),
