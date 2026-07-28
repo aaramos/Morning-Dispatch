@@ -7,9 +7,19 @@ from typing import List
 
 from backend.agents.research.observations import ProductionSourceObservation
 
-_MARKET_TICKER_RE = re.compile(
-    r"^(?:[A-Z]{1,5}|[0-9]{3,6}[A-Z]?)(?:\.[A-Z]{1,4})?$"
-)
+_MARKET_TICKER_RE = re.compile(r"^(?:[A-Z]{1,5}|[0-9]{3,6}[A-Z]?)(?:\.[A-Z]{1,4})?$")
+HACKER_NEWS_MIN_QUERY_TERMS = 2
+HACKER_NEWS_MAX_QUERY_TERMS = 6
+_HACKER_NEWS_QUERY_TERM_RE = re.compile(r"[a-z0-9][a-z0-9+#.-]*", re.IGNORECASE)
+
+
+def hacker_news_query_terms(value: str) -> List[str]:
+    return _HACKER_NEWS_QUERY_TERM_RE.findall(str(value or "").strip())
+
+
+def hacker_news_query_is_valid(value: str) -> bool:
+    term_count = len(hacker_news_query_terms(value))
+    return HACKER_NEWS_MIN_QUERY_TERMS <= term_count <= HACKER_NEWS_MAX_QUERY_TERMS
 
 
 def market_tickers_from_query(
@@ -38,12 +48,16 @@ def market_tickers_from_query(
             or ticker.isdigit()
             or (allowed is not None and ticker not in allowed)
         ):
-            raise ValueError("Markets query revisions must contain approved tickers only.")
+            raise ValueError(
+                "Markets query revisions must contain approved tickers only."
+            )
         if ticker not in seen:
             tickers.append(ticker)
             seen.add(ticker)
     if not tickers:
-        raise ValueError("Markets query revisions must retain at least one approved ticker.")
+        raise ValueError(
+            "Markets query revisions must retain at least one approved ticker."
+        )
     return tickers
 
 
@@ -53,9 +67,7 @@ def canonical_market_ticker_query(
     allowed_tickers: List[str] | None = None,
 ) -> str:
     """Return the canonical persisted form of a validated ticker-only query."""
-    return ", ".join(
-        market_tickers_from_query(value, allowed_tickers=allowed_tickers)
-    )
+    return ", ".join(market_tickers_from_query(value, allowed_tickers=allowed_tickers))
 
 
 def narrow_query(original_query: str, add_terms: List[str]) -> str:
@@ -80,7 +92,9 @@ def diversify_query(original_query: str, angle: str) -> str:
     return f"{original_query} {angle}".strip()
 
 
-def should_continue_probing(round_number: int, result_count: int, relevance: float, max_rounds: int = 3) -> bool:
+def should_continue_probing(
+    round_number: int, result_count: int, relevance: float, max_rounds: int = 3
+) -> bool:
     """Determine if another probe round should be executed."""
     if round_number >= max_rounds:
         return False

@@ -9,6 +9,7 @@ import pytest
 from backend.agents.digestor.base import NormalizedPayload
 from backend.agents.discovery.registry import SourceRegistry
 from backend.agents.discovery.runner import DiscoveryRunner
+from backend.agents.discovery.hacker_news import HackerNewsSourceAdapter
 from backend.agents.discovery.types import (
     Candidate,
     CostProfile,
@@ -21,6 +22,7 @@ from backend.agents.research.observations import (
 )
 from backend.agents.research.search_controller import (
     ProductionQueryExecution,
+    _validated_revision,
     run_production_adaptive_source_search,
 )
 from backend.app.db import database
@@ -327,6 +329,172 @@ def test_production_controller_enforces_model_and_query_budgets(
     assert persisted[-1]["budget"]["query_rounds_limit"] == 5
 
 
+def test_hacker_news_zero_result_revision_must_materially_broaden() -> None:
+    accepted = _validated_revision(
+        {
+            "query": "coding agents",
+            "mutation_type": "broaden",
+        },
+        current_query=("autonomous pull request remediation benchmark failures"),
+        required_terms=[],
+        forbidden_terms=[],
+        source="hacker_news",
+        observed_result_count=0,
+    )
+
+    assert accepted == ("coding agents", "broaden")
+    with pytest.raises(ValueError, match="must be broadened"):
+        _validated_revision(
+            {
+                "query": "coding agents reliability",
+                "mutation_type": "narrow",
+            },
+            current_query="coding agents",
+            required_terms=[],
+            forbidden_terms=[],
+            source="hacker_news",
+            observed_result_count=0,
+        )
+    with pytest.raises(ValueError, match="materially reduce"):
+        _validated_revision(
+            {
+                "query": "coding agents reliability",
+                "mutation_type": "broaden",
+            },
+            current_query="coding agents",
+            required_terms=[],
+            forbidden_terms=[],
+            source="hacker_news",
+            observed_result_count=0,
+        )
+    with pytest.raises(ValueError, match="2-6 salient terms"):
+        _validated_revision(
+            {
+                "query": "one two three four five six seven",
+                "mutation_type": "broaden",
+            },
+            current_query="one two three four five six seven eight",
+            required_terms=[],
+            forbidden_terms=[],
+            source="hacker_news",
+            observed_result_count=0,
+        )
+
+
+def test_hacker_news_recovery_consumes_last_observation_without_repeating_query(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    executed_queries: list[str] = []
+    initial_query = "autonomous pull request remediation benchmark failures"
+
+    async def execute(query: str) -> ProductionQueryExecution[dict]:
+        executed_queries.append(query)
+        if query == initial_query:
+            return ProductionQueryExecution(elapsed_time_ms=4)
+        return ProductionQueryExecution(
+            candidates=[{"query": query, "id": index} for index in range(5)],
+            observation_records=[
+                {
+                    "url": f"https://example.com/{index}",
+                    "cluster_id": f"cluster-{index}",
+                    "score": 0.9,
+                    "title": f"Coding agent result {index}",
+                }
+                for index in range(5)
+            ],
+            elapsed_time_ms=5,
+        )
+
+    first = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="hn-recovery",
+            source="hacker_news",
+            initial_query=initial_query,
+            execute_query=execute,
+            max_rounds=1,
+            max_model_calls=0,
+        )
+    )
+    consumed_observations = []
+
+    async def recover(_source, current_query, observation):
+        assert current_query == initial_query
+        consumed_observations.append(observation)
+        return {
+            "query": "coding agents",
+            "mutation_type": "broaden",
+        }
+
+    second = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="hn-recovery",
+            source="hacker_news",
+            initial_query=initial_query,
+            execute_query=execute,
+            max_rounds=2,
+            max_model_calls=1,
+            query_revision_call=recover,
+        )
+    )
+
+    assert first.stop_reason == "query_budget_exhausted"
+    assert executed_queries == [initial_query, "coding agents"]
+    assert consumed_observations[0].result_count == 0
+    assert second.stop_reason == "sufficient_evidence"
+    persisted = list_query_attempt_records("hn-recovery")
+    assert [record["query"] for record in persisted] == [
+        initial_query,
+        "coding agents",
+    ]
+    assert persisted[1]["parent_attempt_id"] == persisted[0]["attempt_id"]
+
+
+def test_hacker_news_all_provider_failures_surface_source_error(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+
+    async def fail_provider(_query, **_kwargs):
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(
+        "backend.agents.discovery.hacker_news.fetch_hn",
+        fail_provider,
+    )
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "hn-provider-error",
+            "statement": "Vector database updates",
+            "source_queries": {
+                "hacker_news": ["vector databases"],
+            },
+            "source_selection": {"hacker_news": True},
+        }
+    )
+
+    result = asyncio.run(
+        DiscoveryRunner(SourceRegistry([HackerNewsSourceAdapter()])).run(
+            profile,
+            source_selection=profile.source_selection,
+            context=SourceAdapterContext(
+                exploration_id="hn-provider-error",
+                lookback_hours=24 * 365,
+                candidate_limit=8,
+            ),
+            adaptive_search=True,
+        )
+    )
+
+    assert result.candidates == ()
+    assert result.statuses[0].status == "failed"
+    assert result.statuses[0].reason_code == "source_error"
+
+
 def test_discovery_runner_adopts_real_adaptive_query_and_persists_lineage(
     monkeypatch,
     tmp_path,
@@ -521,9 +689,9 @@ def test_every_adaptive_source_family_revises_with_truthful_lineage(
     if source == "markets":
         assert adapter.queries == ["NVDA TSM", "NVDA"]
         assert result.profile.source_queries["markets"] == ("NVDA",)
-        assert {candidate.payload.metadata["ticker"] for candidate in result.candidates} == {
-            "NVDA"
-        }
+        assert {
+            candidate.payload.metadata["ticker"] for candidate in result.candidates
+        } == {"NVDA"}
     if source in {"gmail", "collections"}:
         for observed_profile in adapter.profiles:
             assert observed_profile.gmail_rules == profile.gmail_rules

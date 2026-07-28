@@ -15,6 +15,8 @@ from backend.agents.research.observations import (
 )
 from backend.agents.research.query_policy import (
     canonical_market_ticker_query,
+    hacker_news_query_is_valid,
+    hacker_news_query_terms,
     market_tickers_from_query,
     production_stop_reason,
     should_continue_probing,
@@ -23,6 +25,7 @@ from backend.agents.research.search_tools import probe_source_tool
 from backend.agents.research.types import QueryAttempt, SourceObservation
 from backend.app.db.core import new_id
 from backend.app.db.research import (
+    list_query_attempt_records,
     mark_query_attempt_adopted,
     record_query_attempt,
 )
@@ -67,7 +70,10 @@ _QUERY_REVISION_SYSTEM = """You revise one source-specific research query from m
 Return JSON only:
 {"query":"revised query","mutation_type":"broaden|narrow|diversify","reason":"short evidence-based reason"}
 Do not change explicit entities, exclusions, recency, source permissions, or must-have terms.
-Do not return the same query."""
+Do not return the same query.
+For Hacker News, the source is Algolia keyword search over story titles and text.
+Use 2-6 salient search terms. When zero stories are returned, broaden by removing
+specificity; never append explanatory prose or meta words."""
 
 
 async def _model_query_revision(
@@ -134,6 +140,13 @@ async def _model_production_query_revision(
                     if source == "markets"
                     else None
                 ),
+                "source_query_contract": (
+                    "Hacker News Algolia keyword search: return 2-6 salient terms. "
+                    "For zero results, mutation_type must be broaden and the revised "
+                    "query must contain fewer terms."
+                    if source == "hacker_news"
+                    else None
+                ),
             },
             sort_keys=True,
         ),
@@ -151,6 +164,7 @@ def _validated_revision(
     minimum_year: int | None = None,
     source: str | None = None,
     allowed_market_tickers: List[str] | None = None,
+    observed_result_count: int | None = None,
 ) -> tuple[str, str]:
     query = str(payload.get("query") or "").strip()
     mutation_type = str(payload.get("mutation_type") or "").strip().lower()
@@ -170,7 +184,9 @@ def _validated_revision(
         if revised_set == current_set:
             raise ValueError("Markets query revision did not change the ticker set.")
         if mutation_type == "narrow" and not revised_set < current_set:
-            raise ValueError("Markets narrow revision must remove only approved tickers.")
+            raise ValueError(
+                "Markets narrow revision must remove only approved tickers."
+            )
         if mutation_type == "broaden" and not current_set < revised_set:
             raise ValueError("Markets broaden revision must add only approved tickers.")
         if mutation_type == "diversify" and (
@@ -186,6 +202,19 @@ def _validated_revision(
             ),
             mutation_type,
         )
+    if source == "hacker_news":
+        if not hacker_news_query_is_valid(query):
+            raise ValueError("Hacker News queries must contain 2-6 salient terms.")
+        if observed_result_count == 0:
+            if mutation_type != "broaden":
+                raise ValueError("A zero-result Hacker News query must be broadened.")
+            if len(hacker_news_query_terms(query)) >= len(
+                hacker_news_query_terms(current_query)
+            ):
+                raise ValueError(
+                    "A zero-result Hacker News query must materially reduce "
+                    "specificity."
+                )
     if not query or query.casefold() == current_query.casefold():
         raise ValueError("Query revision did not produce a new query.")
     folded_query = query.casefold()
@@ -256,13 +285,88 @@ async def run_adaptive_source_search(
                 current_query=current_query,
                 required_terms=list(required_terms or []),
                 forbidden_terms=list(forbidden_terms or []),
+                observed_result_count=observation.result_count,
             )
         except Exception:
-            logger.exception("Could not produce a safe adaptive query revision for %s", source)
+            logger.exception(
+                "Could not produce a safe adaptive query revision for %s", source
+            )
             attempt.stop_reason = "query_revision_blocked"
             break
 
     return observations, attempts
+
+
+def _production_observation_from_attempt(
+    source: str,
+    attempt: Dict[str, Any],
+) -> ProductionSourceObservation | None:
+    raw = attempt.get("observation")
+    if not isinstance(raw, dict):
+        return None
+    return ProductionSourceObservation(
+        source=source,
+        result_count=max(0, int(raw.get("result_count") or 0)),
+        in_window_count=max(0, int(raw.get("in_window_count") or 0)),
+        unique_urls=max(0, int(raw.get("unique_urls") or 0)),
+        cluster_count=max(0, int(raw.get("cluster_count") or 0)),
+        topic_relevance=max(0.0, float(raw.get("topic_relevance") or 0.0)),
+        duplicate_rate=max(0.0, float(raw.get("duplicate_rate") or 0.0)),
+        authority_mix=dict(raw.get("authority_mix") or {}),
+        entity_coverage=dict(raw.get("entity_coverage") or {}),
+        facet_coverage=dict(raw.get("facet_coverage") or {}),
+        regional_fit=dict(raw.get("regional_fit") or {}),
+        elapsed_time_ms=max(0, int(raw.get("elapsed_time_ms") or 0)),
+        error=(str(raw["error"]) if raw.get("error") else None),
+        timed_out=bool(raw.get("timed_out")),
+        budget_consumption={
+            str(key): max(0, int(value))
+            for key, value in dict(raw.get("budget_consumption") or {}).items()
+        },
+    )
+
+
+async def _request_production_query_revision(
+    *,
+    source: str,
+    current_query: str,
+    observation: ProductionSourceObservation,
+    required_terms: list[str],
+    forbidden_terms: list[str],
+    minimum_year: int | None,
+    allowed_market_tickers: list[str] | None,
+    query_revision_call: QueryRevisionCall | None,
+    timeout_seconds: float,
+) -> tuple[str, str]:
+    if query_revision_call is None:
+        revision_call = _model_production_query_revision(
+            source,
+            current_query,
+            observation,
+            required_terms=required_terms,
+            forbidden_terms=forbidden_terms,
+            allowed_market_tickers=allowed_market_tickers,
+        )
+    else:
+        revision_call = query_revision_call(
+            source,
+            current_query,
+            observation,  # type: ignore[arg-type]
+        )
+    revision = await asyncio.wait_for(
+        revision_call,
+        timeout=max(0.001, timeout_seconds),
+    )
+    return _validated_revision(
+        revision,
+        current_query=current_query,
+        required_terms=required_terms,
+        forbidden_terms=forbidden_terms,
+        minimum_year=minimum_year,
+        source=source,
+        allowed_market_tickers=allowed_market_tickers,
+        observed_result_count=observation.result_count,
+    )
 
 
 async def run_production_adaptive_source_search(
@@ -310,6 +414,80 @@ async def run_production_adaptive_source_search(
     mutation_type: str | None = None
     model_calls_used = 0
     terminal_reason = "query_budget_exhausted"
+    seen_query_keys = {current_query.casefold()}
+    prior_attempts = [
+        attempt
+        for attempt in list_query_attempt_records(session_id)
+        if attempt.get("source") == source
+        and isinstance(attempt.get("query"), str)
+        and str(attempt.get("query")).strip()
+    ]
+    if prior_attempts:
+        last_attempt = prior_attempts[-1]
+        prior_observation = _production_observation_from_attempt(
+            source,
+            last_attempt,
+        )
+        prior_queries = {
+            str(attempt["query"]).strip().casefold() for attempt in prior_attempts
+        }
+        seen_query_keys.update(prior_queries)
+        parent_attempt_id = str(last_attempt.get("attempt_id") or "") or None
+        current_query = str(last_attempt["query"]).strip()
+        final_query = current_query
+        resume_failure: str | None = None
+        if prior_observation is None:
+            resume_failure = "query_revision_blocked"
+        elif prior_observation.timed_out:
+            resume_failure = "source_timeout"
+        elif prior_observation.error:
+            resume_failure = "source_error"
+        elif max_model_calls < 1:
+            resume_failure = "model_budget_exhausted"
+        else:
+            model_calls_used += 1
+            try:
+                elapsed_ms = round((perf_counter() - started_at) * 1000)
+                current_query, mutation_type = await _request_production_query_revision(
+                    source=source,
+                    current_query=current_query,
+                    observation=prior_observation,
+                    required_terms=required_terms,
+                    forbidden_terms=forbidden_terms,
+                    minimum_year=minimum_year,
+                    allowed_market_tickers=allowed_market_tickers,
+                    query_revision_call=query_revision_call,
+                    timeout_seconds=(max_elapsed_ms - elapsed_ms) / 1000,
+                )
+                if current_query.casefold() in prior_queries:
+                    raise ValueError("Source recovery repeated an earlier query.")
+                seen_query_keys.add(current_query.casefold())
+            except TimeoutError:
+                resume_failure = "time_budget_exhausted"
+            except RuntimeError as exc:
+                resume_failure = (
+                    "model_unavailable"
+                    if "unavailable" in str(exc).casefold()
+                    else "query_revision_blocked"
+                )
+            except Exception:
+                logger.exception(
+                    "Could not produce a new recovery query for %s",
+                    source,
+                )
+                resume_failure = "constraint_preservation_blocked"
+        if resume_failure is not None:
+            return ProductionAdaptiveSearchResult(
+                candidates=[],
+                candidate_attempt_ids=[],
+                observations=[],
+                attempts=[],
+                final_query=final_query,
+                final_attempt_id=None,
+                stop_reason=resume_failure,
+                model_calls_used=model_calls_used,
+                elapsed_time_ms=round((perf_counter() - started_at) * 1000),
+            )
 
     for round_number in range(1, max_rounds + 1):
         elapsed_ms = round((perf_counter() - started_at) * 1000)
@@ -388,38 +566,24 @@ async def run_production_adaptive_source_search(
         if reason is None:
             try:
                 model_calls_used += 1
-                if query_revision_call is None:
-                    revision_call = _model_production_query_revision(
-                        source,
-                        current_query,
-                        observation,
-                        required_terms=required_terms,
-                        forbidden_terms=forbidden_terms,
-                        allowed_market_tickers=allowed_market_tickers,
-                    )
-                else:
-                    revision_call = query_revision_call(
-                        source,
-                        current_query,
-                        observation,  # type: ignore[arg-type]
-                    )
                 remaining_revision_seconds = max(
                     0.001,
                     (max_elapsed_ms - total_elapsed_ms) / 1000,
                 )
-                revision = await asyncio.wait_for(
-                    revision_call,
-                    timeout=remaining_revision_seconds,
-                )
-                revised_query, next_mutation = _validated_revision(
-                    revision,
+                revised_query, next_mutation = await _request_production_query_revision(
+                    source=source,
                     current_query=current_query,
+                    observation=observation,
                     required_terms=required_terms,
                     forbidden_terms=forbidden_terms,
                     minimum_year=minimum_year,
-                    source=source,
                     allowed_market_tickers=allowed_market_tickers,
+                    query_revision_call=query_revision_call,
+                    timeout_seconds=remaining_revision_seconds,
                 )
+                if revised_query.casefold() in seen_query_keys:
+                    raise ValueError("Adaptive search repeated an earlier query.")
+                seen_query_keys.add(revised_query.casefold())
                 reason = "revision_requested"
             except TimeoutError:
                 reason = "time_budget_exhausted"
@@ -472,9 +636,7 @@ async def run_production_adaptive_source_search(
 def _clean_constraints(values: list[str] | None) -> list[str]:
     return list(
         dict.fromkeys(
-            str(value).strip()
-            for value in (values or [])
-            if str(value).strip()
+            str(value).strip() for value in (values or []) if str(value).strip()
         )
     )
 

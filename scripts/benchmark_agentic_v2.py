@@ -204,6 +204,17 @@ def _query_evidence(query: str) -> Dict[str, Any]:
     }
 
 
+def _sha256_json(value: Any) -> str:
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _safe_error(exc: BaseException) -> Dict[str, str]:
     """Return bounded error evidence without messages, paths, tokens, or tracebacks."""
     return {"error_type": type(exc).__name__[:120]}
@@ -1318,6 +1329,49 @@ def _strategy_repair_evidence(progress: Mapping[str, Any]) -> List[Dict[str, Any
     return evidence
 
 
+def _source_retry_evidence(progress: Mapping[str, Any]) -> Dict[str, Any]:
+    executor = progress.get("agentic_executor")
+    if not isinstance(executor, dict):
+        return {
+            "retry_scope": "none",
+            "retried_sources": [],
+            "reused_sources": [],
+            "reused_artifacts": {},
+            "reused_artifact_counts": {},
+            "attempt_two_source_scope": {},
+            "measured_gain": 0,
+            "final_included_gain": 0,
+            "stop_reason": "not_run",
+        }
+    return {
+        "retry_scope": str(executor.get("retry_scope") or "none")[:80],
+        "retried_sources": [
+            str(source)[:80]
+            for source in executor.get("retried_sources", [])
+            if isinstance(source, str)
+        ],
+        "reused_sources": [
+            str(source)[:80]
+            for source in executor.get("reused_sources", [])
+            if isinstance(source, str)
+        ],
+        "reused_artifacts": dict(executor.get("reused_artifacts") or {}),
+        "reused_artifact_counts": {
+            str(key)[:80]: max(0, int(value or 0))
+            for key, value in dict(executor.get("reused_artifact_counts") or {}).items()
+        },
+        "attempt_two_source_scope": dict(
+            executor.get("attempt_two_source_scope") or {}
+        ),
+        "measured_gain": max(0, int(executor.get("measured_gain") or 0)),
+        "final_included_gain": max(
+            0,
+            int(executor.get("final_included_gain") or 0),
+        ),
+        "stop_reason": str(executor.get("stop_reason") or "unknown")[:80],
+    }
+
+
 def _primary_endpoint_payload_sizes(
     *,
     exploration_id: str,
@@ -1359,20 +1413,67 @@ def _primary_endpoint_payload_sizes(
 
 def _adapter_evidence_from_progress(
     progress: Mapping[str, Any],
+    *,
+    lane_priorities: Mapping[str, str],
 ) -> List[Dict[str, Any]]:
     raw_sources = progress.get("sources")
     if not isinstance(raw_sources, dict):
         return []
     return [
-        {
-            "source": str(source)[:80],
-            "status": str(state.get("status") or "unknown")[:80],
-            "candidate_count": max(0, int(state.get("candidate_count") or 0)),
-            "elapsed_ms": max(0, int(state.get("elapsed_ms") or 0)),
-        }
+        _adapter_terminal_evidence(
+            source=str(source),
+            status=str(state.get("status") or "unknown"),
+            candidate_count=max(0, int(state.get("candidate_count") or 0)),
+            elapsed_ms=max(0, int(state.get("elapsed_ms") or 0)),
+            observed_reason_code=state.get("reason_code"),
+            lane_priority=lane_priorities.get(str(source), "optional"),
+        )
         for source, state in sorted(raw_sources.items())
         if isinstance(state, dict)
     ]
+
+
+def _adapter_terminal_evidence(
+    *,
+    source: str,
+    status: str,
+    candidate_count: int,
+    elapsed_ms: int,
+    observed_reason_code: object,
+    lane_priority: str,
+) -> Dict[str, Any]:
+    normalized_status = str(status or "unknown")[:80]
+    observed = str(observed_reason_code or "").strip()[:80] or None
+    if normalized_status == "timed_out":
+        reason_code = "timeout"
+    elif normalized_status in {"failed", "error"} or observed == "source_error":
+        reason_code = "source_error"
+    elif candidate_count > 0:
+        reason_code = "productive"
+    elif observed in {
+        "query_budget_exhausted",
+        "model_budget_exhausted",
+        "time_budget_exhausted",
+        "query_revision_blocked",
+        "constraint_preservation_blocked",
+    }:
+        reason_code = "bounded_exhaustion"
+    else:
+        reason_code = "zero_yield"
+    return {
+        "source": str(source)[:80],
+        "status": normalized_status,
+        "terminal_status": normalized_status,
+        "reason_code": reason_code,
+        "observed_reason_code": observed,
+        "lane_priority": (
+            lane_priority
+            if lane_priority in {"required", "preferred", "optional"}
+            else "optional"
+        ),
+        "candidate_count": max(0, int(candidate_count)),
+        "elapsed_ms": max(0, int(elapsed_ms)),
+    }
 
 
 def _source_coverage(
@@ -1463,16 +1564,20 @@ async def _run_production_build(
     source_state: Mapping[str, Any] | None = None,
     synthetic: bool = False,
     qualification_profile: str = "production",
+    required_source_recovery: bool = False,
     statement: str = "Current open-source AI agent research",
     profile_override: Mapping[str, Any] | None = None,
+    source_queries_override: Mapping[str, Iterable[str]] | None = None,
     target_items: int = 6,
     candidate_limit: int = 20,
+    lookback_hours: int = 24 * 365,
     topic_prefix: str = "live-source",
 ) -> Dict[str, Any]:
     """Run the real production exploration orchestration in the isolated database."""
     from backend.agents.discovery.types import TopicProfile
     from backend.app.db import database
     from backend.app.services import explore
+    from backend.app.services.exploration_executor import classify_source_lanes
 
     measured_source_state = dict(source_state or _source_state())
     build_identity = {
@@ -1487,6 +1592,7 @@ async def _run_production_build(
             qualification_profile,
             "unknown",
         ),
+        "required_source_recovery": bool(required_source_recovery),
         "evidence_kind": ("deterministic-offline" if synthetic else "live-production"),
         "git_revision": str(measured_source_state["git_revision"]),
         "git_dirty": bool(measured_source_state["git_dirty"]),
@@ -1494,6 +1600,13 @@ async def _run_production_build(
     topic_id = f"{topic_prefix}-v{research_version}-{uuid.uuid4()}"
     source_selection = _explicit_source_selection(source_names)
     override = dict(profile_override or {})
+    override_content_limits = dict(override.get("content_limits") or {})
+    minimum_items = dict(override_content_limits.get("min_items") or {})
+    if required_source_recovery:
+        minimum_items["hacker_news"] = max(
+            1,
+            int(minimum_items.get("hacker_news") or 0),
+        )
     profile = TopicProfile.from_dict(
         {
             **override,
@@ -1502,14 +1615,37 @@ async def _run_production_build(
             "scope": str(override.get("scope") or statement),
             "search_queries": list(override.get("search_queries") or [statement]),
             "source_queries": dict(
-                override.get("source_queries")
+                source_queries_override
+                or override.get("source_queries")
                 or {name: [statement] for name in source_names}
             ),
             "source_selection": source_selection,
             "content_limits": {
-                **dict(override.get("content_limits") or {}),
+                **override_content_limits,
                 "target_items": target_items,
+                "min_items": minimum_items,
             },
+        }
+    )
+    lane_priorities = classify_source_lanes(profile, source_selection)
+    constraint_profile = {
+        "source_selection": dict(profile.source_selection),
+        "must_have_terms": list(profile.must_have_terms),
+        "must_have_aliases": {
+            key: list(value) for key, value in profile.must_have_aliases.items()
+        },
+        "exclusions": list(profile.exclusions),
+        "negative_constraints": list(profile.negative_constraints),
+        "requested_sources": [dict(item) for item in profile.requested_sources],
+        "lane_priorities": dict(lane_priorities),
+    }
+    build_identity.update(
+        {
+            "statement_sha256": hashlib.sha256(statement.encode("utf-8")).hexdigest(),
+            "target_items": max(1, int(target_items)),
+            "candidate_limit": max(1, int(candidate_limit)),
+            "lookback_hours": max(1, int(lookback_hours)),
+            "constraint_profile_sha256": _sha256_json(constraint_profile),
         }
     )
     database.upsert_topic_profile(profile.to_dict())
@@ -1527,7 +1663,7 @@ async def _run_production_build(
             mode="show_now",
             source_selection=source_selection,
             candidate_limit=max(1, int(candidate_limit)),
-            lookback_hours=24 * 365,
+            lookback_hours=max(1, int(lookback_hours)),
             existing_exploration=exploration,
         )
         duration_s = round(time.perf_counter() - started, 3)
@@ -1548,12 +1684,17 @@ async def _run_production_build(
         if not isinstance(statuses, list):
             statuses = []
         adapter_evidence = [
-            {
-                "source": str(status.get("name") or "")[:80],
-                "status": str(status.get("status") or "unknown")[:80],
-                "candidate_count": int(status.get("candidate_count") or 0),
-                "elapsed_ms": int(status.get("elapsed_ms") or 0),
-            }
+            _adapter_terminal_evidence(
+                source=str(status.get("name") or ""),
+                status=str(status.get("status") or "unknown"),
+                candidate_count=int(status.get("candidate_count") or 0),
+                elapsed_ms=int(status.get("elapsed_ms") or 0),
+                observed_reason_code=status.get("reason_code"),
+                lane_priority=lane_priorities.get(
+                    str(status.get("name") or ""),
+                    "optional",
+                ),
+            )
             for status in statuses
             if isinstance(status, dict)
         ]
@@ -1586,6 +1727,7 @@ async def _run_production_build(
             if isinstance(item, dict)
         ]
         repairs = _strategy_repair_evidence(progress)
+        source_retry_evidence = _source_retry_evidence(progress)
         executor = (
             progress.get("agentic_executor")
             if isinstance(progress.get("agentic_executor"), dict)
@@ -1631,6 +1773,13 @@ async def _run_production_build(
             for item in repairs
         )
         source_coverage = _source_coverage(source_names, adapter_evidence)
+        required_source_recovery_succeeded = bool(
+            required_source_recovery
+            and source_retry_evidence.get("retry_scope") == "source_only"
+            and "hacker_news" in source_retry_evidence.get("retried_sources", [])
+            and int(source_retry_evidence.get("measured_gain") or 0) > 0
+            and "hacker_news" in source_coverage["completed_sources"]
+        )
         qualification_failure_codes = []
         if included <= 0:
             qualification_failure_codes.append("zero_included_articles")
@@ -1652,6 +1801,7 @@ async def _run_production_build(
             "failure_code": None,
             "qualifying_output": not qualification_failure_codes,
             "qualification_failure_codes": qualification_failure_codes,
+            "required_source_recovery_succeeded": (required_source_recovery_succeeded),
             "canonical_exploration": (
                 str(persisted.get("exploration_id") or "")
                 == exploration_id
@@ -1675,6 +1825,7 @@ async def _run_production_build(
             "model_usage": model_usage,
             "adapters": adapter_evidence,
             "query_revisions": repairs,
+            "source_retry_evidence": source_retry_evidence,
             "query_revision_count": sum(
                 bool(attempt.get("parent_attempt_id")) for attempt in query_attempts
             ),
@@ -1717,12 +1868,16 @@ async def _run_production_build(
         progress = persisted.get("progress")
         progress = progress if isinstance(progress, dict) else {}
         repairs = _strategy_repair_evidence(progress)
+        source_retry_evidence = _source_retry_evidence(progress)
         executor = (
             progress.get("agentic_executor")
             if isinstance(progress.get("agentic_executor"), dict)
             else {}
         )
-        adapter_evidence = _adapter_evidence_from_progress(progress)
+        adapter_evidence = _adapter_evidence_from_progress(
+            progress,
+            lane_priorities=lane_priorities,
+        )
         source_coverage = _source_coverage(source_names, adapter_evidence)
         failure_stage, failure_code = _safe_failure_location(exc, progress)
         source_only_retries = sum(
@@ -1746,6 +1901,7 @@ async def _run_production_build(
             "failure_code": failure_code,
             "qualifying_output": False,
             "qualification_failure_codes": ["production_build_failed"],
+            "required_source_recovery_succeeded": False,
             "full_pipeline_retries": full_pipeline_retries,
             "source_only_retries": source_only_retries,
             "retry_scope": str(executor.get("retry_scope") or "none"),
@@ -1758,6 +1914,7 @@ async def _run_production_build(
             "model_calls_measured": _measured_model_calls(progress) is not None,
             "adapters": adapter_evidence,
             "query_revisions": repairs,
+            "source_retry_evidence": source_retry_evidence,
             "quality_score": None,
             **_safe_error(exc),
         }
@@ -1847,6 +2004,14 @@ def summarize_live_source_evidence(
         build
         for build in status_completed_v2
         if _has_qualifying_production_output(build)
+    ]
+    required_recovery_builds = [
+        build for build in v2_builds if build.get("required_source_recovery") is True
+    ]
+    completed_required_recovery_builds = [
+        build
+        for build in required_recovery_builds
+        if build.get("required_source_recovery_succeeded") is True
     ]
     durations = [float(build["duration_s"]) for build in completed_v2]
     version_scores = {
@@ -1947,6 +2112,8 @@ def summarize_live_source_evidence(
         and len(v2_builds) >= PRODUCTION_V2_BUILD_COUNT
         and len(completed_v2) >= PRODUCTION_V2_BUILD_COUNT
         and len(completed_v2) == len(v2_builds)
+        and len(required_recovery_builds) == 1
+        and len(completed_required_recovery_builds) == 1
         and len(requested_pair_ids) >= PRODUCTION_PAIRED_BUILD_COUNT
         and completed_pair_count >= PRODUCTION_PAIRED_BUILD_COUNT
     )
@@ -1960,6 +2127,10 @@ def summarize_live_source_evidence(
         "v2_builds_status_completed": len(status_completed_v2),
         "v2_builds_completed": len(completed_v2),
         "v2_zero_work_builds": len(status_completed_v2) - len(completed_v2),
+        "required_source_recovery_builds_requested": len(required_recovery_builds),
+        "required_source_recovery_builds_completed": len(
+            completed_required_recovery_builds
+        ),
         "paired_builds_requested": len(requested_pair_ids),
         "paired_builds_completed": completed_pair_count,
         "git_revision": git_revision,
@@ -2075,7 +2246,18 @@ async def _run_live_sources(
                     source_state=source_state,
                     synthetic=False,
                     qualification_profile=qualification_profile,
+                    required_source_recovery=(spec.scenario.required_source_recovery),
                     statement=spec.scenario.statement,
+                    source_queries_override={
+                        source: [
+                            (
+                                spec.scenario.hacker_news_query
+                                if source == "hacker_news"
+                                else spec.scenario.statement
+                            )
+                        ]
+                        for source in source_names
+                    },
                     target_items=spec.scenario.target_items,
                     candidate_limit=spec.scenario.candidate_limit,
                     topic_prefix=f"live-{spec.sample_id}",
@@ -2085,6 +2267,7 @@ async def _run_live_sources(
     report = {
         "benchmark_version": REPORT_VERSION,
         "mode": "live-sources",
+        "configured_sources": list(source_names),
         "qualification": {
             "profile": qualification_profile,
             "qualification_eligible_profile": (qualification_profile == "production"),

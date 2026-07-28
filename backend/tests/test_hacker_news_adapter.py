@@ -3,9 +3,16 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 
+import pytest
+
 from backend.agents.discovery import hacker_news
 from backend.agents.discovery.hacker_news import HackerNewsHit, HackerNewsSourceAdapter
-from backend.agents.discovery.types import Candidate, SourceAdapterContext, TopicProfile
+from backend.agents.discovery.types import (
+    AdapterUnavailable,
+    Candidate,
+    SourceAdapterContext,
+    TopicProfile,
+)
 
 
 class FakeResponse:
@@ -57,14 +64,18 @@ def test_parse_hn_maps_fields_and_text_post_url() -> None:
     assert first.title == "Show HN: A new vector database"
     assert first.url == "https://example.com/vectordb"
     assert first.points == 320 and first.num_comments == 145
-    assert first.published_at == datetime.fromtimestamp(1780000000, tz=UTC).isoformat(timespec="seconds")
+    assert first.published_at == datetime.fromtimestamp(1780000000, tz=UTC).isoformat(
+        timespec="seconds"
+    )
     # Text post with no URL falls back to the HN item page.
     assert second.url == "https://news.ycombinator.com/item?id=222"
     assert second.snippet == "I have a 2TB table and..."
 
 
 def test_fetch_hn_uses_client(monkeypatch) -> None:
-    monkeypatch.setattr(hacker_news, "shared_async_client", lambda **_k: FakeAsyncClient(HN_JSON))
+    monkeypatch.setattr(
+        hacker_news, "shared_async_client", lambda **_k: FakeAsyncClient(HN_JSON)
+    )
     hits = asyncio.run(hacker_news.fetch_hn("vector database", limit=5, since_ts=123))
     assert len(hits) == 2
 
@@ -90,14 +101,38 @@ def test_hacker_news_adapter_query_sorts_and_dedupes(monkeypatch) -> None:
 
     monkeypatch.setattr(hacker_news, "fetch_hn", fake_fetch)
     adapter = HackerNewsSourceAdapter()
-    profile = TopicProfile.from_dict({"statement": "databases", "search_queries": ["vector database"]})
-    candidates = asyncio.run(adapter.query(profile, SourceAdapterContext(exploration_id="x", candidate_limit=10)))
+    profile = TopicProfile.from_dict(
+        {"statement": "databases", "search_queries": ["vector database"]}
+    )
+    candidates = asyncio.run(
+        adapter.query(
+            profile, SourceAdapterContext(exploration_id="x", candidate_limit=10)
+        )
+    )
 
     assert len(candidates) == 2  # dup by URL removed
-    assert candidates[0].payload.metadata["title"] == "High"  # highest points+comments first
+    assert (
+        candidates[0].payload.metadata["title"] == "High"
+    )  # highest points+comments first
     assert all(isinstance(c, Candidate) for c in candidates)
     assert all(c.adapter == "hacker_news" for c in candidates)
     assert all(c.payload.source_type == "hacker_news_story" for c in candidates)
+
+
+def test_hacker_news_query_builder_keeps_only_short_source_queries() -> None:
+    profile = TopicProfile.from_dict(
+        {
+            "statement": (
+                "Current open-source AI agent framework releases and evaluations"
+            ),
+            "search_queries": [
+                "Current open-source AI agent framework releases and evaluations"
+            ],
+            "source_queries": {"hacker_news": ["AI agents"]},
+        }
+    )
+
+    assert hacker_news._build_queries(profile, limit=3) == ["ai agents"]
 
 
 def test_hacker_news_adapter_handles_provider_failure(monkeypatch) -> None:
@@ -106,6 +141,41 @@ def test_hacker_news_adapter_handles_provider_failure(monkeypatch) -> None:
 
     monkeypatch.setattr(hacker_news, "fetch_hn", boom)
     adapter = HackerNewsSourceAdapter()
-    profile = TopicProfile.from_dict({"statement": "x", "search_queries": ["y"]})
-    candidates = asyncio.run(adapter.query(profile, SourceAdapterContext(exploration_id="x", candidate_limit=5)))
+    profile = TopicProfile.from_dict(
+        {"statement": "vector databases", "search_queries": ["vector databases"]}
+    )
+    with pytest.raises(AdapterUnavailable, match="failed for every query"):
+        asyncio.run(
+            adapter.query(
+                profile,
+                SourceAdapterContext(
+                    exploration_id="x",
+                    candidate_limit=5,
+                ),
+            )
+        )
+
+
+def test_hacker_news_adapter_distinguishes_successful_zero_hits(
+    monkeypatch,
+) -> None:
+    async def empty(_query, **_kwargs):
+        return []
+
+    monkeypatch.setattr(hacker_news, "fetch_hn", empty)
+    adapter = HackerNewsSourceAdapter()
+    profile = TopicProfile.from_dict(
+        {"statement": "vector databases", "search_queries": ["vector databases"]}
+    )
+
+    candidates = asyncio.run(
+        adapter.query(
+            profile,
+            SourceAdapterContext(
+                exploration_id="x",
+                candidate_limit=5,
+            ),
+        )
+    )
+
     assert candidates == []

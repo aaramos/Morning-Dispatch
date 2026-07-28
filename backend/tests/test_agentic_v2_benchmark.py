@@ -24,6 +24,8 @@ def _observed_live_build(
     quality_score: float,
     synthetic: bool = False,
     full_pipeline_retries: int = 0,
+    required_source_recovery: bool = False,
+    required_source_recovery_succeeded: bool = False,
 ) -> dict:
     return {
         "research_version": version,
@@ -31,6 +33,8 @@ def _observed_live_build(
         "sample_id": sample_id,
         "pair_id": pair_id,
         "qualification_profile": "production",
+        "required_source_recovery": required_source_recovery,
+        "required_source_recovery_succeeded": (required_source_recovery_succeeded),
         "synthetic": synthetic,
         "evidence_kind": ("deterministic-offline" if synthetic else "live-production"),
         "git_revision": "a" * 40,
@@ -89,8 +93,31 @@ def test_live_source_production_matrix_has_20_v2_builds_and_only_3_v1_pairs():
     assert benchmark.DEFAULT_PUBLIC_LIVE_SOURCES == ("google_news", "hacker_news")
     assert all(scenario.target_items == 3 for scenario in scenarios)
     assert all(scenario.candidate_limit == 8 for scenario in scenarios)
+    assert {
+        scenario.hacker_news_query
+        for scenario in scenarios
+        if not scenario.required_source_recovery
+    } == {
+        "AI agents",
+        "small language models",
+        "RAG evaluation",
+        "coding agents",
+        "LLM inference",
+        "multimodal models",
+        "AI safety",
+        "robotics AI",
+        "AI chips",
+        "cybersecurity agents",
+    }
     assert len([item for item in matrix if item.research_version == 2]) == 20
     assert len([item for item in matrix if item.research_version == 1]) == 3
+    recovery_drills = [
+        item
+        for item in matrix
+        if item.research_version == 2 and item.scenario.required_source_recovery
+    ]
+    assert len(recovery_drills) == 1
+    assert len(recovery_drills[0].scenario.hacker_news_query.split()) == 6
     paired = {item.pair_id for item in matrix if item.pair_id is not None}
     assert len(paired) == 3
     for pair_id in paired:
@@ -146,6 +173,28 @@ def test_run_offline_benchmark():
     )
     assert all(item["scenario_passed"] for item in report["scenarios"])
     assert all(item["passed"] for item in report["cross_matrix"].values())
+    measured_builds = [
+        item for item in report["scenarios"] if item.get("status") == "success"
+    ]
+    for item in measured_builds:
+        assert len(item["statement_sha256"]) == 64
+        assert item["target_items"] >= 1
+        assert item["candidate_limit"] >= 1
+        assert item["lookback_hours"] >= 1
+        assert len(item["constraint_profile_sha256"]) == 64
+        assert all(
+            adapter["terminal_status"]
+            and adapter["reason_code"]
+            in {
+                "productive",
+                "zero_yield",
+                "bounded_exhaustion",
+                "timeout",
+                "source_error",
+            }
+            and adapter["lane_priority"] in {"required", "preferred", "optional"}
+            for adapter in item["adapters"]
+        )
 
     by_id = {item["id"]: item for item in report["scenarios"]}
     assert by_id["scenario_04_paraphrased_interview"]["duplicate_replans"] >= 1
@@ -250,6 +299,8 @@ def test_synthetic_build_cannot_qualify_as_live_source_evidence():
                 model_calls=8,
                 quality_score=0.8,
                 synthetic=index == 19,
+                required_source_recovery=index == 10,
+                required_source_recovery_succeeded=index == 10,
             )
         )
 
@@ -360,6 +411,23 @@ def test_failure_and_source_evidence_are_structured_and_safe():
     assert coverage["uncompleted_count"] == 2
     assert coverage["completion_rate_pct"] == 33.333
     assert "secret" not in json.dumps({"stage": stage, "code": code})
+    assert benchmark._adapter_terminal_evidence(
+        source="hacker_news",
+        status="partial",
+        candidate_count=0,
+        elapsed_ms=12,
+        observed_reason_code="query_budget_exhausted",
+        lane_priority="required",
+    ) == {
+        "source": "hacker_news",
+        "status": "partial",
+        "terminal_status": "partial",
+        "reason_code": "bounded_exhaustion",
+        "observed_reason_code": "query_budget_exhausted",
+        "lane_priority": "required",
+        "candidate_count": 0,
+        "elapsed_ms": 12,
+    }
 
 
 def test_retry_evidence_uses_executor_scope_and_sanitizes_legacy_queries():

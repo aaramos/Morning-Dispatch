@@ -30,8 +30,10 @@ class LiveSourceScenario:
 
     id: str
     statement: str
+    hacker_news_query: str
     target_items: int = 3
     candidate_limit: int = 8
+    required_source_recovery: bool = False
 
 
 def _fixture_items(
@@ -209,42 +211,58 @@ LIVE_SOURCE_SCENARIOS: tuple[LiveSourceScenario, ...] = (
     LiveSourceScenario(
         id="live_ai_agents",
         statement="Current open-source AI agent framework releases and evaluations",
+        hacker_news_query="AI agents",
     ),
     LiveSourceScenario(
         id="live_small_models",
         statement="Current small language model launches and on-device AI updates",
+        hacker_news_query="small language models",
     ),
     LiveSourceScenario(
         id="live_retrieval",
         statement="Current retrieval augmented generation product and research updates",
+        hacker_news_query="RAG evaluation",
     ),
     LiveSourceScenario(
         id="live_coding_agents",
         statement="Current AI coding agent launches and reliability evaluations",
+        hacker_news_query="coding agents",
     ),
     LiveSourceScenario(
         id="live_inference",
         statement="Current language model inference platform and optimization updates",
+        hacker_news_query="LLM inference",
     ),
     LiveSourceScenario(
         id="live_multimodal",
         statement="Current multimodal AI model launches and benchmark results",
+        hacker_news_query="multimodal models",
     ),
     LiveSourceScenario(
         id="live_ai_safety",
         statement="Current AI safety policy, evaluation, and red teaming news",
+        hacker_news_query="AI safety",
     ),
     LiveSourceScenario(
         id="live_robotics",
         statement="Current robotics foundation model and embodied AI announcements",
+        hacker_news_query="robotics AI",
     ),
     LiveSourceScenario(
         id="live_accelerators",
         statement="Current AI accelerator launches and machine learning systems news",
+        hacker_news_query="AI chips",
     ),
     LiveSourceScenario(
         id="live_cybersecurity",
         statement="Current autonomous cybersecurity agent releases and security news",
+        hacker_news_query="cybersecurity agents",
+    ),
+    LiveSourceScenario(
+        id="live_hn_recovery_drill",
+        statement="Current AI coding agent reliability and remediation updates",
+        hacker_news_query=("autonomous pull request remediation benchmark failures"),
+        required_source_recovery=True,
     ),
 )
 
