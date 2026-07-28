@@ -479,8 +479,24 @@ async def test_librarian_parse_error_uses_one_batch_schema_repair() -> None:
         "required_ids": ["0", "1"],
         "instruction": (
             "Return exactly one schema-valid item per required id, "
-            "in order. Return JSON only."
+            "in order, using only id, title, summary, keywords, and "
+            "content_type. Do not copy source, published_at, evidence, "
+            "or any other input metadata. Return JSON only."
         ),
+    }
+    assert repair["response_schema"] == {
+        "items": [
+            {
+                "id": "input id",
+                "title": "concise title, max 180 characters",
+                "summary": "summary, max 45 words and 500 characters",
+                "keywords": ["1 to 5 labels, each max 48 characters"],
+                "content_type": (
+                    "article|opinion|tutorial|podcast|"
+                    "newsletter_fallback|discussion"
+                ),
+            }
+        ]
     }
     assert len(model.user_prompts[1]) < 12_000
     assert "truncated JSON" not in model.user_prompts[1]
@@ -569,10 +585,8 @@ async def test_required_librarian_compacts_long_evidence_without_dropping_items(
                 {
                     "id": "0",
                     "title": "Clean title",
-                    "summary": "Complete summary.",
                     "keywords": ["AI"],
                     "content_type": "article",
-                    "confidence": 0.9,
                 }
             ]
         },
@@ -660,6 +674,83 @@ async def test_librarian_rejects_payloads_outside_exact_batch_contract(
 
 
 @pytest.mark.anyio
+async def test_librarian_ignores_harmless_extra_item_fields_without_repair():
+    class ExtraFieldModel:
+        config = type("Config", (), {"model": "extra-field-model"})()
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            return {
+                "items": [
+                    {
+                        "id": "0",
+                        "title": "Clean title",
+                        "summary": "Complete summary.",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                        "confidence": 0.9,
+                        "source": "must be ignored",
+                    }
+                ]
+            }
+
+    model = ExtraFieldModel()
+    refined = await refine_ranked_articles_with_model(
+        [_article("Story")],
+        model_client=model,
+        model_max_items=1,
+        batch_size=2,
+        required_inference=True,
+    )
+
+    assert model.calls == 1
+    assert refined[0].title == "Clean title"
+    assert refined[0].keywords == ("AI",)
+    assert "confidence" not in refined[0].metadata
+    assert "source" not in refined[0].metadata
+
+
+@pytest.mark.anyio
+async def test_librarian_missing_required_field_repairs_once_then_fails():
+    class MissingFieldModel:
+        config = type("Config", (), {"model": "missing-field-model"})()
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            return {
+                "items": [
+                    {
+                        "id": "0",
+                        "title": "Clean title",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                ]
+            }
+
+    model = MissingFieldModel()
+    with pytest.raises(RequiredInferenceError) as error:
+        await refine_ranked_articles_with_model(
+            [_article("Story")],
+            model_client=model,
+            model_max_items=1,
+            batch_size=2,
+            required_inference=True,
+        )
+
+    assert model.calls == 2
+    assert error.value.stage == "librarian"
+    assert error.value.code == "invalid_response"
+    assert error.value.attempts == 2
+
+
+@pytest.mark.anyio
 async def test_required_librarian_cannot_skip_eligible_items_with_zero_budget():
     class NeverCalledModel:
         config = type("Config", (), {"model": "unused-model"})()
@@ -716,16 +807,18 @@ async def test_librarian_records_each_physical_repair_call_exactly_once():
 
         def __init__(self):
             self.calls = 0
+            self.max_tokens: list[int] = []
 
-        async def complete_json_with_metrics(self, **_kwargs):
+        async def complete_json_with_metrics(self, **kwargs):
             self.calls += 1
+            self.max_tokens.append(int(kwargs["max_tokens"]))
             if self.calls == 1:
                 raise ModelClientError(
                     "invalid JSON",
                     status="parse_error",
                     total_ms=100,
                     prompt_tokens=500,
-                    completion_tokens=900,
+                    completion_tokens=2400,
                 )
             payload = {
                 "items": [
@@ -765,10 +858,11 @@ async def test_librarian_records_each_physical_repair_call_exactly_once():
 
     assert refined[0].title == "Clean title"
     assert model.calls == 2
+    assert model.max_tokens == [2400, 2400]
     assert inference_token_summary("librarian-physical-calls") == {
         "prompt_tokens": 950,
-        "completion_tokens": 990,
-        "total_tokens": 1940,
+        "completion_tokens": 2490,
+        "total_tokens": 3440,
         "model_call_count": 2,
         "model_success_count": 1,
         "model_failure_count": 1,
@@ -823,14 +917,13 @@ async def test_required_librarian_fails_closed_after_two_truncated_outputs():
         await refine_ranked_articles_with_model(
             [
                 replace(
-                    _article(f"Story {index}"),
+                    _article("Singleton story"),
                     text="long evidence " * 4_000,
                     excerpt="long evidence " * 4_000,
                 )
-                for index in range(2)
             ],
             model_client=model,
-            model_max_items=2,
+            model_max_items=1,
             inference_run_id="librarian-truncated",
             metrics_mode="agentic_v2",
             batch_size=2,

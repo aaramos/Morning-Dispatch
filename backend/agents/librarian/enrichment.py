@@ -601,22 +601,7 @@ async def _enrich_librarian_batch(
                 "Enrich every article independently. Return one item for every "
                 "input id without adding facts."
             ),
-            "response_schema": {
-                "items": [
-                    {
-                        "id": "input id",
-                        "title": "concise title, max 180 characters",
-                        "summary": "summary, max 45 words and 500 characters",
-                        "keywords": [
-                            "up to 5 labels, each max 48 characters"
-                        ],
-                        "content_type": (
-                            "article|opinion|tutorial|podcast|"
-                            "newsletter_fallback|discussion"
-                        ),
-                    }
-                ]
-            },
+            "response_schema": _librarian_batch_response_schema(),
             "items": items,
         },
         sort_keys=True,
@@ -815,7 +800,24 @@ async def _enrich_librarian_batch(
 
 
 def _librarian_batch_max_tokens(candidate_count: int) -> int:
-    return min(2400, max(1200, max(1, int(candidate_count)) * 1200))
+    return 2400
+
+
+def _librarian_batch_response_schema() -> dict[str, list[dict[str, object]]]:
+    return {
+        "items": [
+            {
+                "id": "input id",
+                "title": "concise title, max 180 characters",
+                "summary": "summary, max 45 words and 500 characters",
+                "keywords": ["1 to 5 labels, each max 48 characters"],
+                "content_type": (
+                    "article|opinion|tutorial|podcast|"
+                    "newsletter_fallback|discussion"
+                ),
+            }
+        ]
+    }
 
 
 def _librarian_batch_input(
@@ -876,9 +878,12 @@ def _librarian_batch_repair_prompt(
                 ],
                 "instruction": (
                     "Return exactly one schema-valid item per required id, "
-                    "in order. Return JSON only."
+                    "in order, using only id, title, summary, keywords, and "
+                    "content_type. Do not copy source, published_at, evidence, "
+                    "or any other input metadata. Return JSON only."
                 ),
             },
+            "response_schema": _librarian_batch_response_schema(),
             "items": items,
         },
         sort_keys=True,
@@ -919,7 +924,7 @@ def _librarian_batch_payload_issue(
     for item in raw_items:
         if not isinstance(item, dict):
             return "item_not_object"
-        if set(item) != required_item_fields:
+        if not required_item_fields <= set(item):
             return "item_fields"
         if not isinstance(item.get("id"), str):
             return "id_not_string"
