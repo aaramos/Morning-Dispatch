@@ -355,6 +355,37 @@ def _editorial_payload(indexes: list[int]) -> dict[str, object]:
     }
 
 
+def _audit_decision(
+    index: object,
+    *,
+    decision: str = "include",
+    **overrides: object,
+) -> dict[str, object]:
+    item: dict[str, object] = {
+        "index": index,
+        "decision": decision,
+        "reason": "Relevant.",
+        "confidence": 0.9,
+        "constraint_failures": [],
+        "resolved_published_date": "",
+        "date_conflict": False,
+        "date_conflict_reason": "",
+    }
+    item.update(overrides)
+    return item
+
+
+def _audit_payload(
+    indexes: list[object],
+    *,
+    summary: str = "Candidate audit completed.",
+) -> dict[str, object]:
+    return {
+        "decisions": [_audit_decision(index) for index in indexes],
+        "summary": summary,
+    }
+
+
 @pytest.mark.anyio
 async def test_v2_required_stages_raise_without_model_while_v1_keeps_legacy(
     monkeypatch,
@@ -1510,14 +1541,7 @@ async def test_required_source_audit_repair_cannot_omit_chunk_candidates():
                 raise ModelClientError("invalid output", status="parse_error")
             return {
                 "decisions": [
-                    {
-                        "index": index,
-                        "decision": "include",
-                        "confidence": 0.9,
-                        "constraint_failures": [],
-                        "reason": "Relevant.",
-                    }
-                    for index in range(2)
+                    _audit_decision(index) for index in range(2)
                 ],
                 "summary": "Only four candidates were audited.",
             }
@@ -1545,26 +1569,19 @@ async def test_required_source_audit_full_chunk_repair_can_complete():
     class CompleteAuditRepair:
         def __init__(self) -> None:
             self.calls = 0
+            self.response_schemas: list[dict[str, object]] = []
             self.config = type("Config", (), {"model": "audit-model"})()
 
         async def complete_json(self, **kwargs):
             self.calls += 1
+            self.response_schemas.append(kwargs["response_schema"])
             candidates = json.loads(kwargs["prompt"])["articles"]
             if self.calls == 1:
                 raise ModelClientError("invalid output", status="parse_error")
-            return {
-                "decisions": [
-                    {
-                        "index": int(item["index"]),
-                        "decision": "include",
-                        "confidence": 0.9,
-                        "constraint_failures": [],
-                        "reason": "Relevant.",
-                    }
-                    for item in candidates
-                ],
-                "summary": "Every candidate was audited.",
-            }
+            return _audit_payload(
+                [int(item["index"]) for item in candidates],
+                summary="Every candidate was audited.",
+            )
 
     model = CompleteAuditRepair()
     updated, _decisions, summary = await apply_source_audit(
@@ -1576,6 +1593,7 @@ async def test_required_source_audit_full_chunk_repair_can_complete():
     )
 
     assert model.calls == 2
+    assert model.response_schemas[0] == model.response_schemas[1]
     assert len(updated) == 4
     assert summary["candidate_count"] == 4
     assert summary["included_count"] == 4
@@ -1589,25 +1607,18 @@ async def test_required_source_audit_uses_bounded_four_candidate_chunks():
         def __init__(self) -> None:
             self.calls = 0
             self.prompts: list[dict[str, Any]] = []
+            self.response_schemas: list[dict[str, object]] = []
             self.config = type("Config", (), {"model": "audit-model"})()
 
         async def complete_json(self, **kwargs):
             self.calls += 1
             prompt = json.loads(kwargs["prompt"])
             self.prompts.append(prompt)
-            return {
-                "decisions": [
-                    {
-                        "index": int(item["index"]),
-                        "decision": "include",
-                        "confidence": 0.9,
-                        "constraint_failures": [],
-                        "reason": "Relevant.",
-                    }
-                    for item in prompt["articles"]
-                ],
-                "summary": "Every candidate was audited.",
-            }
+            self.response_schemas.append(kwargs["response_schema"])
+            return _audit_payload(
+                [int(item["index"]) for item in prompt["articles"]],
+                summary="Every candidate was audited.",
+            )
 
     model = CompleteAuditModel()
     updated, _decisions, summary = await apply_source_audit(
@@ -1626,10 +1637,71 @@ async def test_required_source_audit_uses_bounded_four_candidate_chunks():
     assert [
         prompt["decision_contract"]["expected_count"] for prompt in model.prompts
     ] == [4, 4, 4, 4]
+    assert all(schema == model.response_schemas[0] for schema in model.response_schemas)
+    strict_schema = model.response_schemas[0]
+    assert strict_schema["required"] == ["decisions", "summary"]
+    assert strict_schema["additionalProperties"] is False
+    decisions_schema = strict_schema["properties"]["decisions"]
+    assert decisions_schema["minItems"] == 4
+    assert decisions_schema["maxItems"] == 4
+    assert decisions_schema["items"] is False
+    assert [
+        item["properties"]["index"]
+        for item in decisions_schema["prefixItems"]
+    ] == [
+        {"type": "integer", "const": index}
+        for index in range(4)
+    ]
+    for item_schema in decisions_schema["prefixItems"]:
+        assert item_schema["additionalProperties"] is False
+        assert item_schema["properties"]["decision"]["enum"] == [
+            "include",
+            "exclude",
+            "include_as_context",
+        ]
+        assert item_schema["properties"]["reason"]["maxLength"] == 120
+        assert (
+            item_schema["properties"]["constraint_failures"]["maxItems"]
+            == 5
+        )
+    assert strict_schema["properties"]["summary"]["maxLength"] == 160
     assert all("repair_turn" not in prompt for prompt in model.prompts)
     assert len(updated) == 16
     assert summary["candidate_count"] == 16
     assert summary["included_count"] == 16
+
+
+@pytest.mark.anyio
+async def test_optional_source_audit_keeps_legacy_json_object_contract():
+    articles = [_article("Legacy story")]
+
+    class LegacyModel:
+        def __init__(self) -> None:
+            self.kwargs: dict[str, object] = {}
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.kwargs = kwargs
+            return {
+                "decisions": [
+                    {
+                        "index": 0,
+                        "decision": "include",
+                        "reason": "Relevant.",
+                    }
+                ]
+            }
+
+    model = LegacyModel()
+    await apply_source_audit(
+        {"statement": "AI infrastructure"},
+        articles,
+        lookback_hours=24,
+        model_client=model,
+        required_inference=False,
+    )
+
+    assert "response_schema" not in model.kwargs
 
 
 @pytest.mark.anyio
@@ -1649,19 +1721,7 @@ async def test_required_source_audit_repair_receives_safe_coverage_diagnostics()
             indexes = [int(item["index"]) for item in prompt["articles"]]
             if self.calls == 1:
                 indexes = indexes[:2]
-            return {
-                "decisions": [
-                    {
-                        "index": index,
-                        "decision": "include",
-                        "confidence": 0.9,
-                        "constraint_failures": [],
-                        "reason": "Relevant.",
-                    }
-                    for index in indexes
-                ],
-                "summary": "Candidate audit.",
-            }
+            return _audit_payload(indexes)
 
     model = CoverageRepairModel()
     updated, _decisions, summary = await apply_source_audit(
@@ -1685,6 +1745,8 @@ async def test_required_source_audit_repair_receives_safe_coverage_diagnostics()
         "duplicate_indexes": [],
         "invalid_entry_count": 0,
         "invalid_decision_count": 0,
+        "invalid_field_count": 0,
+        "index_order_valid": False,
     }
     assert "replacement JSON object" in repair["instruction"]
     assert len(updated) == 4
@@ -1703,16 +1765,7 @@ async def test_required_source_audit_rejects_non_integer_indexes(invalid_index):
 
         async def complete_json(self, **_kwargs):
             self.calls += 1
-            return {
-                "decisions": [
-                    {
-                        "index": index,
-                        "decision": "include",
-                        "reason": "Relevant.",
-                    }
-                    for index in (0, invalid_index, 2, 3)
-                ]
-            }
+            return _audit_payload([0, invalid_index, 2, 3])
 
     model = InvalidIndexModel()
     with pytest.raises(RequiredInferenceError) as error:
@@ -1725,6 +1778,54 @@ async def test_required_source_audit_rejects_non_integer_indexes(invalid_index):
         )
 
     assert model.calls == 2
+    assert error.value.code == "invalid_response"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda payload: payload["decisions"].reverse(),
+        lambda payload: payload["decisions"][0].update(
+            {"reason": "x" * 121}
+        ),
+        lambda payload: payload["decisions"][0].update(
+            {"unexpected": "field"}
+        ),
+        lambda payload: payload["decisions"][0].update(
+            {"constraint_failures": [{"invalid": "entry"}]}
+        ),
+        lambda payload: payload.update({"summary": "x" * 161}),
+    ],
+)
+async def test_required_source_audit_defends_against_malformed_schema_output(
+    mutation,
+):
+    articles = [_article(f"Story {index}") for index in range(4)]
+
+    class MalformedModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            payload = _audit_payload(list(range(4)))
+            mutation(payload)
+            return payload
+
+    model = MalformedModel()
+    with pytest.raises(RequiredInferenceError) as error:
+        await apply_source_audit(
+            {"statement": "AI infrastructure"},
+            articles,
+            lookback_hours=24,
+            model_client=model,
+            required_inference=True,
+        )
+
+    assert model.calls == 2
+    assert error.value.stage == "source_audit"
     assert error.value.code == "invalid_response"
 
 
@@ -1744,16 +1845,9 @@ async def test_required_source_audit_repair_prompt_is_materially_compact():
             self.prompts.append(prompt)
             if self.calls == 1:
                 raise ModelClientError("invalid output", status="parse_error")
-            return {
-                "decisions": [
-                    {
-                        "index": item["index"],
-                        "decision": "include",
-                        "reason": "Relevant.",
-                    }
-                    for item in prompt["articles"]
-                ]
-            }
+            return _audit_payload(
+                [item["index"] for item in prompt["articles"]]
+            )
 
     model = CompactRepairModel()
     await apply_source_audit(
@@ -1808,12 +1902,7 @@ async def test_required_source_audit_records_one_metric_per_invalid_physical_cal
 
         async def complete_json_with_metrics(self, **_kwargs):
             self.calls += 1
-            return _AuditMetricResponse(), {
-                "decisions": [
-                    {"index": 0, "decision": "include", "reason": "Relevant."},
-                    {"index": 1, "decision": "include", "reason": "Relevant."},
-                ]
-            }
+            return _AuditMetricResponse(), _audit_payload([0, 1])
 
     model = InvalidMetricModel()
     with pytest.raises(RequiredInferenceError):
@@ -1878,16 +1967,7 @@ async def test_required_source_audit_repair_success_records_two_physical_calls()
             indexes = [item["index"] for item in prompt["articles"]]
             if self.calls == 1:
                 indexes = indexes[:2]
-            return _AuditMetricResponse(), {
-                "decisions": [
-                    {
-                        "index": index,
-                        "decision": "include",
-                        "reason": "Relevant.",
-                    }
-                    for index in indexes
-                ]
-            }
+            return _AuditMetricResponse(), _audit_payload(indexes)
 
     model = RepairMetricModel()
     updated, _decisions, summary = await apply_source_audit(
@@ -1934,16 +2014,9 @@ async def test_required_source_audit_allows_only_one_repair_across_chunks():
             self.prompts.append(prompt)
             if self.calls in {1, 3}:
                 raise ModelClientError("invalid output", status="parse_error")
-            return {
-                "decisions": [
-                    {
-                        "index": item["index"],
-                        "decision": "include",
-                        "reason": "Relevant.",
-                    }
-                    for item in prompt["articles"]
-                ]
-            }
+            return _audit_payload(
+                [item["index"] for item in prompt["articles"]]
+            )
 
     model = TwoFailingChunksModel()
     with pytest.raises(RequiredInferenceError) as error:
@@ -2012,16 +2085,9 @@ async def test_repeated_required_source_audits_share_global_repair_ceiling():
             prompt = json.loads(kwargs["prompt"])
             if self.calls in {1, 3}:
                 raise ModelClientError("invalid output", status="parse_error")
-            return {
-                "decisions": [
-                    {
-                        "index": item["index"],
-                        "decision": "include",
-                        "reason": "Relevant.",
-                    }
-                    for item in prompt["articles"]
-                ]
-            }
+            return _audit_payload(
+                [item["index"] for item in prompt["articles"]]
+            )
 
     model = RepairModel()
     _tracker, token = activate_model_call_budget(12)

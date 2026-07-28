@@ -40,6 +40,16 @@ AUDIT_CHUNK_SIZE = 20
 # one malformed long response cannot block an otherwise healthy multi-source
 # build.
 REQUIRED_AUDIT_CHUNK_SIZE = 4
+AUDIT_REASON_MAX_CHARS = 120
+AUDIT_SUMMARY_MAX_CHARS = 160
+AUDIT_DATE_MAX_CHARS = 10
+AUDIT_CONSTRAINT_FAILURES = (
+    "recency",
+    "source_quality",
+    "topic_fit",
+    "duplicate",
+    "thin_content",
+)
 URL_DATE_RE = re.compile(r"/(20\d{2})[/-](0?[1-9]|1[0-2])(?:[/-](0?[1-9]|[12]\d|3[01]))?")
 SYNDICATED_AGGREGATOR_DOMAINS = {
     "finance.yahoo.com",
@@ -336,6 +346,7 @@ async def _complete_audit(
         compact=compact,
         repair_issue=_audit_repair_issue(repair_error, response_indexes),
         response_indexes=response_indexes,
+        strict_response=required_inference,
     )
     system_prompt = load_prompt("source_audit")
     if low_yield:
@@ -359,12 +370,19 @@ async def _complete_audit(
             "exactly as in normal mode."
         )
     started_at = perf_counter()
+    completion_kwargs: dict[str, Any] = {
+        "system": system_prompt,
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+    }
+    if required_inference:
+        completion_kwargs["response_schema"] = _required_audit_json_schema(
+            response_indexes
+        )
     try:
         if hasattr(client, "complete_json_with_metrics"):
             response, payload = await client.complete_json_with_metrics(
-                system=system_prompt,
-                prompt=prompt,
-                max_tokens=max_tokens,
+                **completion_kwargs
             )
             validation_issue = (
                 _required_audit_payload_issue(payload, response_indexes)
@@ -399,7 +417,7 @@ async def _complete_audit(
             if required_inference:
                 payload = _map_audit_payload_indexes(payload, candidates)
             return payload, _elapsed_ms(started_at)
-        payload = await client.complete_json(system=system_prompt, prompt=prompt, max_tokens=max_tokens)
+        payload = await client.complete_json(**completion_kwargs)
         validation_issue = (
             _required_audit_payload_issue(payload, response_indexes)
             if required_inference
@@ -463,6 +481,87 @@ class _AuditPayloadError(ModelClientError):
         self.validation_issue = validation_issue
 
 
+def _required_audit_json_schema(
+    candidates: list[int],
+) -> dict[str, object]:
+    """Return the strict, bounded response envelope for one required chunk."""
+    decision_schemas = [
+        {
+            "type": "object",
+            "properties": {
+                "index": {"type": "integer", "const": index},
+                "decision": {
+                    "type": "string",
+                    "enum": [
+                        "include",
+                        "exclude",
+                        "include_as_context",
+                    ],
+                },
+                "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": AUDIT_REASON_MAX_CHARS,
+                },
+                "confidence": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                },
+                "constraint_failures": {
+                    "type": "array",
+                    "maxItems": len(AUDIT_CONSTRAINT_FAILURES),
+                    "uniqueItems": True,
+                    "items": {
+                        "type": "string",
+                        "enum": list(AUDIT_CONSTRAINT_FAILURES),
+                    },
+                },
+                "resolved_published_date": {
+                    "type": "string",
+                    "maxLength": AUDIT_DATE_MAX_CHARS,
+                    "pattern": r"^(?:|\d{4}-\d{2}-\d{2})$",
+                },
+                "date_conflict": {"type": "boolean"},
+                "date_conflict_reason": {
+                    "type": "string",
+                    "maxLength": AUDIT_REASON_MAX_CHARS,
+                },
+            },
+            "required": [
+                "index",
+                "decision",
+                "reason",
+                "confidence",
+                "constraint_failures",
+                "resolved_published_date",
+                "date_conflict",
+                "date_conflict_reason",
+            ],
+            "additionalProperties": False,
+        }
+        for index in candidates
+    ]
+    return {
+        "type": "object",
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "minItems": len(candidates),
+                "maxItems": len(candidates),
+                "prefixItems": decision_schemas,
+                "items": False,
+            },
+            "summary": {
+                "type": "string",
+                "maxLength": AUDIT_SUMMARY_MAX_CHARS,
+            },
+        },
+        "required": ["decisions", "summary"],
+        "additionalProperties": False,
+    }
+
+
 def _required_audit_payload_issue(
     payload: object,
     candidates: list[int],
@@ -471,6 +570,22 @@ def _required_audit_payload_issue(
     if not isinstance(payload, dict):
         return {
             "code": "payload_not_object",
+            "expected_count": len(candidates),
+            "expected_indexes": list(candidates),
+        }
+    if set(payload) != {"decisions", "summary"}:
+        return {
+            "code": "top_level_fields",
+            "expected_count": len(candidates),
+            "expected_indexes": list(candidates),
+        }
+    summary = payload.get("summary")
+    if (
+        not isinstance(summary, str)
+        or len(summary) > AUDIT_SUMMARY_MAX_CHARS
+    ):
+        return {
+            "code": "summary",
             "expected_count": len(candidates),
             "expected_indexes": list(candidates),
         }
@@ -487,15 +602,30 @@ def _required_audit_payload_issue(
     unexpected_indexes: set[int] = set()
     invalid_entry_count = 0
     invalid_decision_count = 0
+    invalid_field_count = 0
     allowed = {"include", "exclude", "include_as_context"}
+    required_fields = {
+        "index",
+        "decision",
+        "reason",
+        "confidence",
+        "constraint_failures",
+        "resolved_published_date",
+        "date_conflict",
+        "date_conflict_reason",
+    }
+    actual_indexes: list[int] = []
     for item in decisions:
         if not isinstance(item, dict):
             invalid_entry_count += 1
             continue
+        if set(item) != required_fields:
+            invalid_field_count += 1
         index = item.get("index")
         if isinstance(index, bool) or not isinstance(index, int):
             invalid_entry_count += 1
             continue
+        actual_indexes.append(index)
         decision = str(item.get("decision") or "").strip().casefold()
         if index not in expected:
             unexpected_indexes.add(index)
@@ -503,6 +633,36 @@ def _required_audit_payload_issue(
             duplicate_indexes.add(index)
         if decision not in allowed:
             invalid_decision_count += 1
+        reason = item.get("reason")
+        confidence = item.get("confidence")
+        failures = item.get("constraint_failures")
+        resolved_date = item.get("resolved_published_date")
+        date_conflict = item.get("date_conflict")
+        conflict_reason = item.get("date_conflict_reason")
+        if (
+            not isinstance(reason, str)
+            or not reason.strip()
+            or len(reason) > AUDIT_REASON_MAX_CHARS
+            or isinstance(confidence, bool)
+            or not isinstance(confidence, (int, float))
+            or not 0.0 <= float(confidence) <= 1.0
+            or not isinstance(failures, list)
+            or len(failures) > len(AUDIT_CONSTRAINT_FAILURES)
+            or not all(
+                isinstance(failure, str)
+                and failure in AUDIT_CONSTRAINT_FAILURES
+                for failure in failures
+            )
+            or len(set(failures)) != len(failures)
+            or not isinstance(resolved_date, str)
+            or len(resolved_date) > AUDIT_DATE_MAX_CHARS
+            or not re.fullmatch(r"(?:|\d{4}-\d{2}-\d{2})", resolved_date)
+            or not isinstance(date_conflict, bool)
+            or not isinstance(conflict_reason, str)
+            or len(conflict_reason) > AUDIT_REASON_MAX_CHARS
+            or (date_conflict and not conflict_reason.strip())
+        ):
+            invalid_field_count += 1
         seen.add(index)
     missing_indexes = sorted(expected - seen)
     if (
@@ -512,6 +672,8 @@ def _required_audit_payload_issue(
         and not unexpected_indexes
         and invalid_entry_count == 0
         and invalid_decision_count == 0
+        and invalid_field_count == 0
+        and actual_indexes == candidates
     ):
         return None
     return {
@@ -524,6 +686,8 @@ def _required_audit_payload_issue(
         "duplicate_indexes": sorted(duplicate_indexes),
         "invalid_entry_count": invalid_entry_count,
         "invalid_decision_count": invalid_decision_count,
+        "invalid_field_count": invalid_field_count,
+        "index_order_valid": actual_indexes == candidates,
     }
 
 
@@ -855,6 +1019,7 @@ def _audit_prompt(
     compact: bool = False,
     repair_issue: dict[str, Any] | None = None,
     response_indexes: list[int] | None = None,
+    strict_response: bool = False,
 ) -> str:
     if lookback_hours is not None:
         cutoff = datetime.now(UTC) - timedelta(hours=max(1, int(lookback_hours)))
@@ -889,7 +1054,13 @@ def _audit_prompt(
             "Judge freshness, topic fit, originality, and source quality from only "
             "the supplied fields. Use explicit date evidence only. Return compact "
             "JSON with one decision per audit index. Keep each reason under 120 "
-            "characters and omit optional fields when empty or false."
+            "characters. "
+            + (
+                "Include every schema field; use empty arrays, empty strings, "
+                "and false when no optional evidence applies."
+                if strict_response
+                else "Omit optional fields when empty or false."
+            )
         )
     else:
         instructions = (
@@ -914,6 +1085,35 @@ def _audit_prompt(
             "but do not reject an item solely because it was translated. "
             "Return JSON only."
         )
+    decision_schema: dict[str, str] = {
+        "index": "integer article index",
+        "decision": "include|exclude|include_as_context",
+        "reason": "required; <=120 characters",
+        "confidence": "optional number 0.0-1.0",
+        "constraint_failures": "optional array using recency|source_quality|topic_fit|duplicate|thin_content",
+        "resolved_published_date": "optional ISO YYYY-MM-DD from explicit evidence",
+        "date_conflict": "optional true only for a credibly older conflicting date",
+        "date_conflict_reason": "optional; <=120 characters when date_conflict is true",
+    }
+    if strict_response:
+        decision_schema.update(
+            {
+                "confidence": "required number 0.0-1.0",
+                "constraint_failures": (
+                    "required array using only recency|source_quality|topic_fit|"
+                    "duplicate|thin_content; use [] when empty"
+                ),
+                "resolved_published_date": (
+                    "required ISO YYYY-MM-DD from explicit evidence; use an "
+                    "empty string when unresolved"
+                ),
+                "date_conflict": "required boolean",
+                "date_conflict_reason": (
+                    "required; <=120 characters; use an empty string when "
+                    "date_conflict is false"
+                ),
+            }
+        )
     request = {
             "task": "Audit candidate sources before ranking a Morning Dispatch brief.",
             "user_request": profile_record["statement"],
@@ -935,19 +1135,12 @@ def _audit_prompt(
             },
             "articles": records,
             "schema": {
-                "decisions": [
-                    {
-                        "index": "integer article index",
-                        "decision": "include|exclude|include_as_context",
-                        "reason": "required; <=120 characters",
-                        "confidence": "optional number 0.0-1.0",
-                        "constraint_failures": "optional array using recency|source_quality|topic_fit|duplicate|thin_content",
-                        "resolved_published_date": "optional ISO YYYY-MM-DD from explicit evidence",
-                        "date_conflict": "optional true only for a credibly older conflicting date",
-                        "date_conflict_reason": "optional; <=120 characters when date_conflict is true",
-                    }
-                ],
-                "summary": "optional; <=160 characters",
+                "decisions": [decision_schema],
+                "summary": (
+                    "required; <=160 characters"
+                    if strict_response
+                    else "optional; <=160 characters"
+                ),
             },
         }
     if repair_issue is not None:
