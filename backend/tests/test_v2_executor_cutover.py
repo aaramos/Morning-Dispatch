@@ -1,0 +1,520 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Any
+
+from backend.agents.digestor.base import NormalizedPayload
+from backend.agents.discovery.runner import DiscoveryRunner
+from backend.agents.discovery.types import (
+    AdapterStatus,
+    Candidate,
+    DiscoveryResult,
+    TopicProfile,
+)
+from backend.agents.librarian.articles import ArticleFetchResult
+from backend.agents.librarian.enrichment import (
+    refine_ranked_articles_with_model,
+)
+from backend.app.core.config import get_settings
+from backend.app.db import database
+from backend.app.services import explore
+from backend.app.services.exploration_executor import execute_v2_source_retry
+from backend.app.services.pipeline_budget import PipelineBudgetTracker
+
+
+def configure_runtime(monkeypatch, tmp_path) -> None:
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("MORNING_DISPATCH_HOME", str(runtime))
+    monkeypatch.setenv("MORNING_DISPATCH_DATA_DIR", str(runtime / "data"))
+    monkeypatch.setenv("MORNING_DISPATCH_SECRETS_DIR", str(runtime / "secrets"))
+    monkeypatch.setenv(
+        "MORNING_DISPATCH_DB_PATH",
+        str(runtime / "data" / "db" / "morning_dispatch.sqlite3"),
+    )
+    monkeypatch.setenv("MORNING_DISPATCH_LIBRARIAN_USE_MODEL", "false")
+    explore.ensure_runtime_dirs(get_settings())
+
+
+def _payload(source: str, index: int) -> NormalizedPayload:
+    return NormalizedPayload(
+        id=f"{source}-{index}",
+        source_type="reddit_post" if source == "reddit" else "foreign_web",
+        source_name=source,
+        original_url=f"https://{source}.example/story-{index}",
+        published_at=datetime.now(UTC).isoformat(),
+        raw_text=f"Acme safety evidence from {source} lane {index}.",
+        metadata={"title": f"Acme safety {source} {index}"},
+    )
+
+
+def _candidate(source: str, index: int) -> Candidate:
+    return Candidate(
+        adapter=source,
+        payload=_payload(source, index),
+        score=0.9,
+        reason="Acme safety evidence.",
+    )
+
+
+def _article(payload: NormalizedPayload, *, title: str | None = None) -> ArticleFetchResult:
+    return ArticleFetchResult(
+        payload=payload,
+        original_url=payload.original_url,
+        final_url=payload.original_url,
+        canonical_url=payload.original_url,
+        title=title or str(payload.metadata.get("title") or "Acme safety"),
+        text=payload.raw_text,
+        excerpt=payload.raw_text,
+        domain=f"{payload.source_name}.example",
+        status="fetched",
+        tier="main",
+        link_score=0.9,
+    )
+
+
+def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    topic = database.upsert_topic_profile(
+        {
+            "statement": "Track Acme safety",
+            "scope": "Acme safety",
+            "source_selection": {
+                "gmail": False,
+                "podcasts": False,
+                "web_search": True,
+                "reddit": True,
+            },
+            "content_limits": {
+                "target_items": 2,
+                "min_items": {"web_search": 1, "reddit": 1},
+            },
+        }
+    )
+    discovery_calls: list[dict[str, bool]] = []
+    fetch_calls: list[list[str]] = []
+    core_calls: list[list[str]] = []
+    web_candidate = _candidate("web_search", 1)
+    reddit_candidate = _candidate("reddit", 1)
+
+    async def fake_discovery(
+        self,
+        profile,
+        *,
+        source_selection,
+        **kwargs,
+    ):
+        del self
+        discovery_calls.append(dict(source_selection))
+        assert kwargs["adaptive_search"] is True
+        if len(discovery_calls) == 1:
+            return DiscoveryResult(
+                profile=profile,
+                candidates=(web_candidate,),
+                statuses=(
+                    AdapterStatus(
+                        name="web_search",
+                        status="completed",
+                        candidate_count=1,
+                    ),
+                    AdapterStatus(
+                        name="reddit",
+                        status="completed",
+                        candidate_count=0,
+                    ),
+                ),
+            )
+        return DiscoveryResult(
+            profile=profile,
+            candidates=(reddit_candidate,),
+            statuses=(
+                AdapterStatus(
+                    name="reddit",
+                    status="completed",
+                    candidate_count=1,
+                ),
+            ),
+        )
+
+    async def fake_fetch(payloads, **_kwargs):
+        payload_list = list(payloads)
+        fetch_calls.append([payload.id for payload in payload_list])
+        return [_article(payload) for payload in payload_list]
+
+    async def fake_dates(_profile, results, **_kwargs):
+        return results, {}
+
+    async def fake_core(*, fetched_articles, progress, **_kwargs):
+        core_calls.append([result.payload.id for result in fetched_articles])
+        progress["_intermediates"] = {
+            "enriched": list(fetched_articles),
+            "ranked": list(fetched_articles),
+            "after_audit": list(fetched_articles),
+            "after_editorial": list(fetched_articles),
+            "after_critic": list(fetched_articles),
+        }
+        return list(fetched_articles)
+
+    async def no_report(**_kwargs):
+        return None
+
+    monkeypatch.setattr(DiscoveryRunner, "run", fake_discovery)
+    monkeypatch.setattr(explore, "fetch_articles_for_payloads", fake_fetch)
+    monkeypatch.setattr(
+        explore,
+        "_adjudicate_dates_before_source_window_filter",
+        fake_dates,
+    )
+    monkeypatch.setattr(explore, "_run_digest_core", fake_core)
+    monkeypatch.setattr(
+        explore,
+        "_build_reporting_log_with_timeout",
+        no_report,
+    )
+    monkeypatch.setattr(
+        database,
+        "render_ingested_issue",
+        lambda *_args, **_kwargs: "<html>v2 source retry</html>",
+    )
+
+    result = asyncio.run(
+        explore.run_scheduled(
+            topic["topic_id"],
+            source_selection={"web_search": True, "reddit": True},
+            research_version=2,
+        )
+    )
+
+    assert result is not None
+    assert discovery_calls == [
+        {
+            "gmail": False,
+            "podcasts": False,
+            "web_search": True,
+            "foreign_media": False,
+            "youtube": False,
+            "collections": False,
+            "markets": False,
+            "reddit": True,
+            "google_news": False,
+            "academic": False,
+            "regulatory": False,
+            "hacker_news": False,
+        },
+        {
+            "gmail": False,
+            "podcasts": False,
+            "web_search": False,
+            "foreign_media": False,
+            "youtube": False,
+            "collections": False,
+            "markets": False,
+            "reddit": True,
+            "google_news": False,
+            "academic": False,
+            "regulatory": False,
+            "hacker_news": False,
+        },
+    ]
+    assert fetch_calls == [["web_search-1"], ["reddit-1"]]
+    assert core_calls == [["web_search-1"], ["reddit-1"]]
+    progress = result["exploration"]["progress"]
+    executor = progress["agentic_executor"]
+    assert executor["retry_scope"] == "source_only"
+    assert executor["retried_sources"] == ["reddit"]
+    assert executor["reused_sources"] == ["web_search"]
+    assert executor["measured_gain"] == 1
+    assert executor["reused_artifact_counts"] == {
+        "fetch": 1,
+        "enrichment": 1,
+        "audit": 1,
+    }
+    assert executor["global_recompute"]["source_balance"] is True
+    assert executor["budget"]["attempt_stage_seconds"][0]["stage"] == "discovery"
+
+
+def test_agentic_digest_clusters_and_early_ranks_before_batched_refinement(
+    monkeypatch,
+) -> None:
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "topic-v2-core",
+            "statement": "Acme safety",
+            "scope": "Acme safety",
+            "source_selection": {"web_search": True},
+            "content_limits": {
+                "target_items": 1,
+                "min_items": {"web_search": 1},
+            },
+            "pipeline_limits": {"model_refinement_items": 4},
+        }
+    )
+    first = _article(_payload("web_search", 1), title="Acme safety update")
+    duplicate = replace(
+        _article(_payload("web_search", 2), title="Acme safety update!"),
+        canonical_url=first.canonical_url,
+    )
+    third = _article(_payload("web_search", 3), title="Acme safety analysis")
+    refinement_calls: list[dict[str, Any]] = []
+    enrichment_translation_clients: list[Any] = []
+
+    class Resolution:
+        def __init__(self, client=None):
+            self.client = client
+
+    translator = object()
+
+    def route(agent, **_kwargs):
+        return Resolution(translator if agent == "translation" else None)
+
+    async def fake_enrich(results, *, translation_client, **_kwargs):
+        enrichment_translation_clients.append(translation_client)
+        return list(results)
+
+    async def fake_refine(results, **kwargs):
+        refinement_calls.append(
+            {
+                "count": len(results),
+                "batch_size": kwargs["batch_size"],
+                "translation_client": kwargs["translation_client"],
+            }
+        )
+        return list(results)
+
+    async def fake_audit(_profile, results, **_kwargs):
+        return list(results), [], {"status": "completed", "issues": []}
+
+    async def fake_editorial(_digest, results, **_kwargs):
+        return list(results), []
+
+    async def fake_critic(_digest, _payloads, results, **_kwargs):
+        return list(results), []
+
+    monkeypatch.setattr(explore.model_routing, "client_for_agent", route)
+    monkeypatch.setattr(explore, "enrich_articles", fake_enrich)
+    monkeypatch.setattr(
+        explore,
+        "refine_ranked_articles_with_model",
+        fake_refine,
+    )
+    monkeypatch.setattr(explore, "apply_source_audit", fake_audit)
+    monkeypatch.setattr(explore, "apply_editorial_decisions", fake_editorial)
+    monkeypatch.setattr(explore, "apply_critic_repairs", fake_critic)
+    monkeypatch.setattr(
+        explore,
+        "apply_brief_quality_checks",
+        lambda results: (list(results), []),
+    )
+    progress: dict[str, Any] = {}
+
+    results = asyncio.run(
+        explore._run_digest_core(
+            profile=profile,
+            payloads=[first.payload, duplicate.payload, third.payload],
+            fetched_articles=[first, duplicate, third],
+            inference_run_id="v2-core",
+            progress=progress,
+            persist=lambda: None,
+            agentic_v2=True,
+        )
+    )
+
+    assert progress["story_clustering"]["input_count"] == 3
+    assert progress["story_clustering"]["output_count"] == 2
+    assert progress["story_clustering"]["stage"] == "pre_editorial"
+    assert enrichment_translation_clients == [None]
+    assert refinement_calls == [
+        {
+            "count": 2,
+            "batch_size": 6,
+            "translation_client": translator,
+        }
+    ]
+    assert sum(result.tier != "dropped" for result in results) == 1
+
+
+def test_librarian_v2_batches_multiple_articles_per_model_request() -> None:
+    class BatchClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_json(self, *, prompt, **_kwargs):
+            import json
+
+            self.calls += 1
+            request = json.loads(prompt)
+            return {
+                "items": [
+                    {
+                        "id": item["id"],
+                        "title": f"Batch title {item['id']}",
+                        "summary": "Batch-generated grounded summary.",
+                        "keywords": ["batch"],
+                        "content_type": "article",
+                    }
+                    for item in request["items"]
+                ]
+            }
+
+    client = BatchClient()
+    articles = []
+    for index in range(7):
+        payload = replace(
+            _payload("web_search", index),
+            source_type="gmail_link",
+        )
+        articles.append(_article(payload))
+
+    enriched = asyncio.run(
+        refine_ranked_articles_with_model(
+            articles,
+            model_client=client,
+            model_max_items=7,
+            batch_size=4,
+        )
+    )
+
+    assert client.calls == 2
+    assert len(enriched) == 7
+    assert all(item.enrichment_source == "model" for item in enriched)
+    assert enriched[0].metadata["librarian_batch"]["batch_size"] == 4
+    assert enriched[-1].metadata["librarian_batch"]["batch_size"] == 3
+
+
+def test_executor_skips_optional_starvation_and_stops_after_no_gain() -> None:
+    optional_profile = TopicProfile.from_dict(
+        {
+            "topic_id": "optional",
+            "statement": "Acme safety",
+            "scope": "Acme safety",
+            "source_selection": {
+                "gmail": False,
+                "podcasts": False,
+                "web_search": True,
+                "reddit": True,
+            },
+            "pipeline_limits": {"optional_sources": ["reddit"]},
+        }
+    )
+    web = _candidate("web_search", 1)
+    initial = DiscoveryResult(
+        profile=optional_profile,
+        candidates=(web,),
+        statuses=(
+            AdapterStatus(
+                name="web_search",
+                status="completed",
+                candidate_count=1,
+            ),
+            AdapterStatus(
+                name="reddit",
+                status="completed",
+                candidate_count=0,
+            ),
+        ),
+    )
+    retry_calls = 0
+
+    async def must_not_retry(_sources):
+        nonlocal retry_calls
+        retry_calls += 1
+        raise AssertionError("optional lane was retried")
+
+    optional_result = asyncio.run(
+        execute_v2_source_retry(
+            profile=optional_profile,
+            source_selection=optional_profile.source_selection,
+            initial=initial,
+            retry_discovery=must_not_retry,
+            budget_tracker=PipelineBudgetTracker(max_probe_rounds=3),
+        )
+    )
+
+    assert retry_calls == 0
+    assert optional_result.evidence["stop_reason"] == "optional_source_starvation"
+    assert optional_result.evidence["skipped_optional_sources"] == ["reddit"]
+
+    preferred_profile = replace(
+        optional_profile,
+        pipeline_limits={},
+    )
+    preferred_initial = replace(initial, profile=preferred_profile)
+
+    async def empty_retry(_sources):
+        return DiscoveryResult(
+            profile=preferred_profile,
+            candidates=(),
+            statuses=(
+                AdapterStatus(
+                    name="reddit",
+                    status="completed",
+                    candidate_count=0,
+                ),
+            ),
+        )
+
+    no_gain = asyncio.run(
+        execute_v2_source_retry(
+            profile=preferred_profile,
+            source_selection=preferred_profile.source_selection,
+            initial=preferred_initial,
+            retry_discovery=empty_retry,
+            budget_tracker=PipelineBudgetTracker(max_probe_rounds=3),
+        )
+    )
+
+    assert no_gain.evidence["stop_reason"] == "no_measured_gain"
+    assert no_gain.evidence["retry_scope"] == "source_only"
+    assert no_gain.discovery.candidates[0] is web
+
+
+def test_executor_does_not_retry_after_aggregate_budget_exhaustion() -> None:
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "budgeted",
+            "statement": "Acme safety",
+            "scope": "Acme safety",
+            "source_selection": {
+                "gmail": False,
+                "podcasts": False,
+                "web_search": True,
+            },
+            "requested_sources": [
+                {"adapter": "web_search", "ref": "Primary source"}
+            ],
+        }
+    )
+    initial = DiscoveryResult(
+        profile=profile,
+        candidates=(),
+        statuses=(
+            AdapterStatus(
+                name="web_search",
+                status="failed",
+                candidate_count=0,
+            ),
+        ),
+    )
+    tracker = PipelineBudgetTracker(max_probe_rounds=1)
+    tracker.record_probe_rounds()
+
+    async def must_not_retry(_sources):
+        raise AssertionError("exhausted budget retried a source")
+
+    result = asyncio.run(
+        execute_v2_source_retry(
+            profile=profile,
+            source_selection=profile.source_selection,
+            initial=initial,
+            retry_discovery=must_not_retry,
+            budget_tracker=tracker,
+        )
+    )
+
+    assert result.evidence["retry_scope"] == "none"
+    assert result.evidence["stop_reason"] == "query_budget_exhausted"

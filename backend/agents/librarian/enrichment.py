@@ -297,6 +297,7 @@ async def refine_ranked_articles_with_model(
     model_max_items: int | None = None,
     inference_run_id: str | None = None,
     metrics_mode: str = "single",
+    batch_size: int = 1,
 ) -> list[ArticleFetchResult]:
     result_list = list(results)
     settings = get_settings()
@@ -306,6 +307,16 @@ async def refine_ranked_articles_with_model(
     # librarian/default client when no dedicated translation client is supplied.
     translator = translation_client if translation_client is not None else client
     max_items = settings.librarian_model_max_items if model_max_items is None else max(0, model_max_items)
+    if batch_size > 1:
+        return await _refine_ranked_articles_batched(
+            result_list,
+            model_client=client,
+            translation_client=translator,
+            model_max_items=max_items,
+            inference_run_id=inference_run_id,
+            metrics_mode=metrics_mode,
+            batch_size=max(2, min(int(batch_size), 12)),
+        )
     translations_used = 0
     tasks = []
     for index, result in enumerate(result_list):
@@ -341,6 +352,242 @@ async def refine_ranked_articles_with_model(
                 )
             )
     return list(await asyncio.gather(*tasks))
+
+
+async def _refine_ranked_articles_batched(
+    results: list[ArticleFetchResult],
+    *,
+    model_client: ModelClient | None,
+    translation_client: ModelClient | None,
+    model_max_items: int,
+    inference_run_id: str | None,
+    metrics_mode: str,
+    batch_size: int,
+) -> list[ArticleFetchResult]:
+    """Use one Librarian request per bounded item batch, preserving list order."""
+    from backend.app.services.pipeline_budget import active_model_call_budget
+
+    output = [
+        result
+        if result.enrichment_source in MODEL_ENRICHED_SOURCES
+        else enrich_article(result)
+        for result in results
+    ]
+    translation_candidates: list[int] = []
+    model_indexes: list[int] = []
+    for index, result in enumerate(output):
+        if _needs_metadata_translation(result):
+            if translation_client is not None:
+                translation_candidates.append(index)
+            continue
+        if (
+            model_client is not None
+            and len(model_indexes) < model_max_items
+            and result.enrichment_source not in MODEL_ENRICHED_SOURCES
+            and result.tier != "dropped"
+            and result.fetched
+        ):
+            model_indexes.append(index)
+
+    planned_batches = (
+        (len(model_indexes) + batch_size - 1) // batch_size
+        if model_client is not None
+        else 0
+    )
+    active_budget = active_model_call_budget()
+    available_calls = (
+        max(
+            0,
+            active_budget.max_model_calls
+            - active_budget.current_model_calls,
+        )
+        if active_budget is not None
+        else MAX_FOREIGN_TRANSLATIONS_PER_RUN + planned_batches
+    )
+    translation_limit = min(
+        MAX_FOREIGN_TRANSLATIONS_PER_RUN,
+        # Preserve capacity for source audit, editorial, and critic after the
+        # Librarian stage instead of allowing translation to consume the whole
+        # aggregate build budget.
+        max(0, available_calls - planned_batches - 3),
+    )
+    translation_indexes = translation_candidates[:translation_limit]
+
+    # Translation is intentionally downstream of early rank in Agentic V2. It
+    # remains per-document because each selected article requests a full body.
+    if translation_indexes:
+        translated = await asyncio.gather(
+            *[
+                _assess_and_translate_foreign(
+                    output[index],
+                    model_client=translation_client,
+                )
+                for index in translation_indexes
+            ]
+        )
+        for index, result in zip(
+            translation_indexes,
+            translated,
+            strict=True,
+        ):
+            output[index] = result
+
+    batches = [
+        model_indexes[offset : offset + batch_size]
+        for offset in range(0, len(model_indexes), batch_size)
+    ]
+    for batch_number, indexes in enumerate(batches, start=1):
+        active_budget = active_model_call_budget()
+        if active_budget is not None:
+            remaining_calls = (
+                active_budget.max_model_calls
+                - active_budget.current_model_calls
+            )
+            if remaining_calls <= 3 or not active_budget.can_make_model_call():
+                break
+        batch_results = await _enrich_librarian_batch(
+            [output[index] for index in indexes],
+            model_client=model_client,
+            inference_run_id=inference_run_id,
+            metrics_mode=metrics_mode,
+            batch_number=batch_number,
+        )
+        for index, result in zip(indexes, batch_results, strict=True):
+            output[index] = result
+    return output
+
+
+async def _enrich_librarian_batch(
+    results: list[ArticleFetchResult],
+    *,
+    model_client: ModelClient | None,
+    inference_run_id: str | None,
+    metrics_mode: str,
+    batch_number: int,
+) -> list[ArticleFetchResult]:
+    if model_client is None or not results:
+        return results
+    items = [
+        {
+            "id": str(index),
+            "article": _librarian_prompt(result),
+        }
+        for index, result in enumerate(results)
+    ]
+    prompt = json.dumps(
+        {
+            "instruction": (
+                "Enrich every article independently. Return one item for every "
+                "input id without adding facts."
+            ),
+            "response_schema": {
+                "items": [
+                    {
+                        "id": "input id",
+                        "title": "concise title",
+                        "summary": "summary under 70 words",
+                        "keywords": ["short labels"],
+                        "content_type": "article|opinion|tutorial|podcast|discussion",
+                    }
+                ]
+            },
+            "items": items,
+        },
+        sort_keys=True,
+    )
+    started_at = perf_counter()
+    response = None
+    try:
+        if hasattr(model_client, "complete_json_with_metrics"):
+            response, payload = await model_client.complete_json_with_metrics(
+                system=load_prompt("librarian"),
+                prompt=prompt,
+                max_tokens=min(2400, max(320, len(results) * 260)),
+            )
+        else:
+            payload = await model_client.complete_json(
+                system=load_prompt("librarian"),
+                prompt=prompt,
+                max_tokens=min(2400, max(320, len(results) * 260)),
+            )
+    except ModelClientError as exc:
+        logger.info(
+            "Librarian batch %s failed for %d articles: %s",
+            batch_number,
+            len(results),
+            exc,
+        )
+        return results
+
+    raw_items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(raw_items, list):
+        logger.warning(
+            "Librarian batch %s returned no item array; keeping deterministic artifacts.",
+            batch_number,
+        )
+        return results
+    by_id = {
+        str(item.get("id")): item
+        for item in raw_items
+        if isinstance(item, dict)
+    }
+    enriched: list[ArticleFetchResult] = []
+    for index, result in enumerate(results):
+        item = by_id.get(str(index))
+        if item is None:
+            enriched.append(result)
+            continue
+        applied = _apply_model_payload(result, item)
+        enriched.append(
+            replace(
+                applied,
+                metadata={
+                    **dict(applied.metadata or {}),
+                    "librarian_batch": {
+                        "batch_number": batch_number,
+                        "batch_size": len(results),
+                    },
+                },
+            )
+        )
+    metric_result = next(
+        (
+            item
+            for item in enriched
+            if item.enrichment_source == "model"
+        ),
+        results[0],
+    )
+    _record_model_metric(
+        result=metric_result,
+        metrics_context=(
+            {
+                "run_id": inference_run_id,
+                "article_id": f"librarian-batch-{batch_number}",
+                "mode": f"{metrics_mode}_batch",
+            }
+            if inference_run_id
+            else None
+        ),
+        model_client=model_client,
+        prompt=prompt,
+        status="success",
+        schema_valid=True,
+        fallback_triggered=False,
+        total_ms=getattr(response, "total_ms", None) or _elapsed_ms(started_at),
+        queue_wait_ms=getattr(response, "queue_wait_ms", None),
+        ttft_ms=getattr(response, "ttft_ms", None),
+        generation_ms=getattr(response, "generation_ms", None),
+        prompt_tokens=getattr(response, "prompt_tokens", None),
+        completion_tokens=getattr(response, "completion_tokens", None),
+        tokens_per_sec=getattr(response, "tokens_per_sec", None),
+        classification_label="batch",
+        summary_word_count=sum(
+            _word_count(item.editor_summary or item.excerpt)
+            for item in enriched
+        ),
+    )
+    return enriched
 
 
 async def _assess_and_translate_foreign(

@@ -74,6 +74,18 @@ from backend.app.services.build_queue import (  # noqa: F401 — re-exported for
 )
 from backend.app.services.brief_strategy import selected_source_labels, summarize_search_strategy
 from backend.app.services.brief_title import tight_brief_title
+from backend.app.services.exploration_executor import (
+    enforce_global_target_with_floors,
+    execute_v2_source_retry,
+    select_early_rank_candidates,
+)
+from backend.app.services.pipeline_budget import (
+    PipelineBudgetTracker,
+    activate_model_call_budget,
+    active_model_call_budget,
+    reset_model_call_budget,
+)
+from backend.app.services.story_clustering import cluster_article_results
 from backend.agents.editor import prepare_issue_articles
 from backend.agents.editorial_decisions import apply_editorial_decisions
 from backend.agents.librarian.articles import ArticleFetchResult, fetch_articles_for_payloads
@@ -654,6 +666,24 @@ async def _run_exploration(
         )
 
     exploration_id = str(exploration["exploration_id"])
+    is_agentic_v2 = int(exploration.get("research_version") or 1) == 2
+    pipeline_budget: PipelineBudgetTracker | None = None
+    pipeline_budget_token = None
+    if is_agentic_v2:
+        pipeline_budget = active_model_call_budget()
+        if pipeline_budget is None:
+            pipeline_budget, pipeline_budget_token = activate_model_call_budget(
+                _v2_budget_limit(profile, "max_model_calls", 20),
+                max_probe_rounds=_v2_budget_limit(
+                    profile,
+                    "max_query_rounds",
+                    24,
+                ),
+                max_build_minutes=(
+                    _v2_budget_limit(profile, "max_build_seconds", 240)
+                    / 60.0
+                ),
+            )
     database.update_exploration_status(exploration_id, status="running")
     progress = _initial_progress(merged_selection)
     prior_progress = existing_exploration.get("progress") if existing_exploration else {}
@@ -674,7 +704,7 @@ async def _run_exploration(
         current_profile = profile
         low_yield_mode = False
         threshold = 0.45
-        max_attempts = 2
+        max_attempts = 1 if is_agentic_v2 else 2
 
         for attempt in range(1, max_attempts + 1):
             _raise_if_cancelled(exploration_id)
@@ -691,8 +721,9 @@ async def _run_exploration(
             _set_pipeline_stage(progress, "discovery", "running")
             await _persist_progress_async(exploration_id, progress, flush=True)
             runner = DiscoveryRunner(registry)
+            discovery_started = monotonic()
             runner_kwargs: dict[str, Any] = {}
-            if int(exploration.get("research_version") or 1) == 2:
+            if is_agentic_v2:
                 runner_kwargs["adaptive_search"] = True
             discovery = await runner.run(
                 current_profile,
@@ -702,6 +733,24 @@ async def _run_exploration(
                 low_yield=low_yield_mode,
                 **runner_kwargs,
             )
+            initial_discovery_seconds = monotonic() - discovery_started
+            if pipeline_budget is not None:
+                pipeline_budget.record_stage(
+                    "discovery",
+                    initial_discovery_seconds,
+                    attempt=1,
+                    scope="full",
+                )
+                _synchronize_query_budget(
+                    pipeline_budget,
+                    exploration_id,
+                )
+                progress["agentic_executor"] = {
+                    "retry_scope": "none",
+                    "retried_sources": [],
+                    "reused_sources": [],
+                    "budget": pipeline_budget.to_dict(),
+                }
             # DiscoveryRunner returns the source-specific queries actually adopted
             # after measured V2 probes. All downstream fetch/rank/audit stages use
             # that strategy for this build.
@@ -737,7 +786,21 @@ async def _run_exploration(
                 )["article_fetches"],
                 cutoff=(datetime.now(UTC) - timedelta(hours=int(lookback_hours))) if lookback_hours else None,
             )
-            stage_seconds = {"discovery": round(monotonic() - started_at, 3)}
+            if pipeline_budget is not None:
+                stage_seconds = {
+                    "discovery": round(
+                        pipeline_budget.stage_seconds.get("discovery", 0.0)
+                        + pipeline_budget.stage_seconds.get(
+                            "discovery_retry",
+                            0.0,
+                        ),
+                        3,
+                    )
+                }
+            else:
+                stage_seconds = {
+                    "discovery": round(monotonic() - started_at, 3)
+                }
             _set_pipeline_stage(progress, "fetch", "running")
             await _persist_progress_async(exploration_id, progress, flush=True)
 
@@ -751,6 +814,13 @@ async def _run_exploration(
             )
             _raise_if_cancelled(exploration_id)
             stage_seconds["fetching"] = round(monotonic() - stage_started, 3)
+            if pipeline_budget is not None:
+                pipeline_budget.record_stage(
+                    "fetching",
+                    stage_seconds["fetching"],
+                    attempt=1,
+                    scope="full",
+                )
             if source_fetch_budgets:
                 progress["source_fetch_budgets"] = source_fetch_budgets
                 await _persist_progress_async(exploration_id, progress)
@@ -817,9 +887,22 @@ async def _run_exploration(
                 threshold=threshold,
                 low_yield=low_yield_mode,
                 recency_reserve=recency_reserve,
+                agentic_v2=is_agentic_v2,
+                budget_tracker=pipeline_budget,
             )
             _raise_if_cancelled(exploration_id)
             stage_seconds["editorial"] = _elapsed_stage_seconds(stage_started)
+            if pipeline_budget is not None:
+                pipeline_budget.record_stage(
+                    "editorial",
+                    stage_seconds["editorial"],
+                    attempt=1,
+                    scope="full",
+                )
+                progress["agentic_executor"] = {
+                    **dict(progress.get("agentic_executor") or {}),
+                    "budget": pipeline_budget.to_dict(),
+                }
             await _persist_progress_async(exploration_id, progress, flush=True)
 
             # Check yield to see if it is low content yield
@@ -846,6 +929,49 @@ async def _run_exploration(
                 included_count=included_count,
                 starved_sources=starved_sources,
             )
+
+            if (
+                is_agentic_v2
+                and pipeline_budget is not None
+                and starved_sources
+            ):
+                (
+                    discovery,
+                    current_profile,
+                    payloads,
+                    fetched_articles,
+                    article_results,
+                    source_window_issues,
+                    recency_reserve,
+                ) = await _run_v2_source_only_retry_pipeline(
+                    exploration_id=exploration_id,
+                    profile=current_profile,
+                    discovery=discovery,
+                    source_selection=merged_selection,
+                    starved_sources=starved_sources,
+                    context=context,
+                    registry=registry,
+                    on_adapter_status=on_adapter_status,
+                    fetched_articles=fetched_articles,
+                    article_results=article_results,
+                    source_window_issues=source_window_issues,
+                    recency_reserve=recency_reserve,
+                    progress=progress,
+                    stage_seconds=stage_seconds,
+                    pipeline_budget=pipeline_budget,
+                    lookback_hours=lookback_hours,
+                    threshold=threshold,
+                )
+                included_count = sum(
+                    1
+                    for result in article_results
+                    if result.tier != "dropped"
+                )
+                starved_sources = _selected_source_starvation(
+                    discovery=discovery,
+                    source_selection=merged_selection,
+                    article_results=article_results,
+                )
 
             if (included_count < target_yield or starved_sources) and attempt < max_attempts:
                 if starved_sources:
@@ -993,6 +1119,13 @@ async def _run_exploration(
                 source_selection=merged_selection,
             )
             stage_seconds["publishing"] = _elapsed_stage_seconds(stage_started)
+            if pipeline_budget is not None:
+                pipeline_budget.record_stage(
+                    "publishing",
+                    stage_seconds["publishing"],
+                    attempt=1,
+                    scope="full",
+                )
             digest_stats["stage_seconds"]["publishing"] = stage_seconds["publishing"]
             html = html.replace(
                 sentinel_text,
@@ -1008,6 +1141,19 @@ async def _run_exploration(
             # and evaluation, but deliberately stop before publication.
             stage_seconds["publishing"] = 0.0
             digest_stats["stage_seconds"]["publishing"] = 0.0
+
+        if pipeline_budget is not None:
+            progress["agentic_executor"] = {
+                **dict(progress.get("agentic_executor") or {}),
+                "budget": pipeline_budget.to_dict(),
+                "retry_scope": str(
+                    (
+                        progress.get("agentic_executor")
+                        or {}
+                    ).get("retry_scope")
+                    or "none"
+                ),
+            }
 
         progress["brief"] = {
             "title": title,
@@ -1090,6 +1236,8 @@ async def _run_exploration(
         )
         raise
     finally:
+        if pipeline_budget_token is not None:
+            reset_model_call_budget(pipeline_budget_token)
         _discard_progress_persist_state(exploration_id)
 
 
@@ -1654,6 +1802,287 @@ def _attribute_adaptive_query_attempts(
     attribute_query_attempt_inclusions(attributions)
 
 
+async def _run_v2_source_only_retry_pipeline(
+    *,
+    exploration_id: str,
+    profile: TopicProfile,
+    discovery: DiscoveryResult,
+    source_selection: dict[str, bool],
+    starved_sources: list[str],
+    context: SourceAdapterContext,
+    registry: Any,
+    on_adapter_status: Callable[[Any], None],
+    fetched_articles: list[ArticleFetchResult],
+    article_results: list[ArticleFetchResult],
+    source_window_issues: list[dict[str, Any]],
+    recency_reserve: list[ArticleFetchResult],
+    progress: dict[str, Any],
+    stage_seconds: dict[str, float],
+    pipeline_budget: PipelineBudgetTracker,
+    lookback_hours: int | None,
+    threshold: float,
+) -> tuple[
+    DiscoveryResult,
+    TopicProfile,
+    list[NormalizedPayload],
+    list[ArticleFetchResult],
+    list[ArticleFetchResult],
+    list[dict[str, Any]],
+    list[ArticleFetchResult],
+]:
+    """Retry starved V2 lanes and carry successful pipeline artifacts forward."""
+    initial_intermediates = {
+        key: list(value)
+        for key, value in dict(progress.get("_intermediates") or {}).items()
+        if isinstance(value, list)
+    }
+
+    async def retry_discovery(
+        retry_sources: tuple[str, ...],
+    ) -> DiscoveryResult:
+        retry_selection = {
+            source: bool(enabled) and source in retry_sources
+            for source, enabled in source_selection.items()
+        }
+        return await DiscoveryRunner(registry).run(
+            profile,
+            source_selection=retry_selection,
+            context=context,
+            on_adapter_status=on_adapter_status,
+            low_yield=False,
+            adaptive_search=True,
+        )
+
+    execution = await execute_v2_source_retry(
+        profile=profile,
+        source_selection=source_selection,
+        initial=discovery,
+        retry_discovery=retry_discovery,
+        budget_tracker=pipeline_budget,
+        starved_sources=tuple(starved_sources),
+    )
+    discovery = execution.discovery
+    _synchronize_query_budget(pipeline_budget, exploration_id)
+    evidence = dict(execution.evidence)
+    retried_sources = set(evidence.get("retried_sources") or [])
+    if not retried_sources or int(evidence.get("measured_gain") or 0) <= 0:
+        progress["agentic_executor"] = {
+            **evidence,
+            "budget": pipeline_budget.to_dict(),
+        }
+        return (
+            discovery,
+            discovery.profile,
+            discovery.payloads(),
+            fetched_articles,
+            article_results,
+            source_window_issues,
+            recency_reserve,
+        )
+
+    retry_candidates = [
+        candidate
+        for candidate in discovery.candidates
+        if candidate.adapter in retried_sources
+    ]
+    pipeline_limits = brief_settings.pipeline_limits_for_profile(
+        get_settings(),
+        discovery.profile,
+    )
+    retry_payloads, retry_fetch_budgets = _select_fetch_payloads_for_budget(
+        retry_candidates,
+        profile=discovery.profile,
+        max_articles=pipeline_limits["article_fetches"],
+        cutoff=(
+            datetime.now(UTC) - timedelta(hours=int(lookback_hours))
+            if lookback_hours
+            else None
+        ),
+    )
+    fetch_started = monotonic()
+    retry_fetched = await fetch_articles_for_payloads(
+        retry_payloads,
+        max_articles=pipeline_limits["article_fetches"],
+        concurrency=pipeline_limits["article_fetch_concurrency"],
+    )
+    retry_fetch_seconds = monotonic() - fetch_started
+    pipeline_budget.record_stage(
+        "fetching",
+        retry_fetch_seconds,
+        attempt=2,
+        scope="source_only",
+    )
+    stage_seconds["fetching"] = round(
+        stage_seconds.get("fetching", 0.0) + retry_fetch_seconds,
+        3,
+    )
+    if retry_fetch_budgets:
+        progress["source_retry_fetch_budgets"] = retry_fetch_budgets
+    retry_fetched, retry_date_summary = (
+        await _adjudicate_dates_before_source_window_filter(
+            discovery.profile,
+            retry_fetched,
+            lookback_hours=lookback_hours,
+            inference_run_id=exploration_id,
+            max_candidates=pipeline_limits["date_adjudication_candidates"],
+            low_yield=False,
+        )
+    )
+    retry_fetched, retry_window_issues, retry_reserve = (
+        _apply_source_window_filter(
+            discovery.profile,
+            retry_fetched,
+            lookback_hours=lookback_hours,
+        )
+    )
+    retry_fetched, retry_must_have = _apply_must_have_article_gate(
+        discovery.profile,
+        retry_fetched,
+        stage="source_retry_post_fetch",
+    )
+    _record_must_have_summary(
+        progress,
+        "source_retry_post_fetch",
+        retry_must_have,
+    )
+    retry_fetched, retry_topic_summary = _apply_post_fetch_topic_relevance(
+        discovery.profile,
+        retry_fetched,
+        low_yield=False,
+    )
+    _record_topic_relevance_summary(
+        progress,
+        retry_topic_summary,
+    )
+
+    retry_core_started = monotonic()
+    retry_results = await _run_digest_core(
+        profile=discovery.profile,
+        payloads=retry_payloads,
+        fetched_articles=retry_fetched,
+        lookback_hours=lookback_hours,
+        inference_run_id=exploration_id,
+        progress=progress,
+        persist=lambda: _persist_progress(exploration_id, progress),
+        persist_flush=lambda: _persist_progress_async(
+            exploration_id,
+            progress,
+            flush=True,
+        ),
+        threshold=threshold,
+        low_yield=False,
+        recency_reserve=retry_reserve,
+        agentic_v2=True,
+        budget_tracker=pipeline_budget,
+    )
+    retry_core_seconds = monotonic() - retry_core_started
+    pipeline_budget.record_stage(
+        "editorial",
+        retry_core_seconds,
+        attempt=2,
+        scope="source_only",
+    )
+    stage_seconds["editorial"] = round(
+        stage_seconds.get("editorial", 0.0) + retry_core_seconds,
+        3,
+    )
+
+    successful_results = [
+        result
+        for result in article_results
+        if _result_adapter(result) not in retried_sources
+    ]
+    successful_fetched = [
+        result
+        for result in fetched_articles
+        if _result_adapter(result) not in retried_sources
+    ]
+    merged_results, final_clustering = cluster_article_results(
+        [*successful_results, *retry_results]
+    )
+    merged_results = _enforce_inclusion_limits(
+        discovery.profile,
+        merged_results,
+        recency_reserve=[
+            *(
+                result
+                for result in recency_reserve
+                if _result_adapter(result) not in retried_sources
+            ),
+            *retry_reserve,
+        ],
+        progress=progress,
+    )
+    merged_results = enforce_global_target_with_floors(
+        merged_results,
+        profile=discovery.profile,
+        adapter_for_result=_result_adapter,
+    )
+    final_gain = sum(
+        1
+        for result in merged_results
+        if result.tier != "dropped"
+        and _result_adapter(result) in retried_sources
+    )
+    retry_intermediates = {
+        key: list(value)
+        for key, value in dict(progress.get("_intermediates") or {}).items()
+        if isinstance(value, list)
+    }
+    progress["_intermediates"] = {
+        key: [
+            *(
+                result
+                for result in initial_intermediates.get(key, [])
+                if _result_adapter(result) not in retried_sources
+            ),
+            *retry_intermediates.get(key, []),
+        ]
+        for key in set(initial_intermediates) | set(retry_intermediates)
+    }
+    evidence.update(
+        {
+            "final_included_gain": final_gain,
+            "stop_reason": (
+                "retry_completed"
+                if final_gain > 0
+                else "no_measured_gain"
+            ),
+            "reused_artifact_counts": {
+                "fetch": len(successful_fetched),
+                "enrichment": len(initial_intermediates.get("enriched", [])),
+                "audit": len(initial_intermediates.get("after_audit", [])),
+            },
+            "global_recompute": {
+                "story_clustering": final_clustering.to_dict(),
+                "source_balance": True,
+                "final_selection": True,
+            },
+            "date_review": retry_date_summary,
+        }
+    )
+    progress["agentic_executor"] = {
+        **evidence,
+        "budget": pipeline_budget.to_dict(),
+    }
+    return (
+        discovery,
+        discovery.profile,
+        discovery.payloads(),
+        [*successful_fetched, *retry_fetched],
+        merged_results,
+        [*source_window_issues, *retry_window_issues],
+        [
+            *(
+                result
+                for result in recency_reserve
+                if _result_adapter(result) not in retried_sources
+            ),
+            *retry_reserve,
+        ],
+    )
+
+
 def _all_configured_podcast_sources() -> list[dict[str, Any]]:
     sources: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -1856,6 +2285,8 @@ async def _run_digest_core(
     threshold: float = 0.45,
     low_yield: bool = False,
     recency_reserve: list[ArticleFetchResult] | None = None,
+    agentic_v2: bool = False,
+    budget_tracker: PipelineBudgetTracker | None = None,
 ) -> list[ArticleFetchResult]:
     async def flush_progress() -> None:
         # Stage-boundary persistence: route the DB write off the event loop when
@@ -1883,6 +2314,14 @@ async def _run_digest_core(
 
     settings = get_settings()
     brief_model = profile.models.get("brief")
+    if agentic_v2:
+        fetched_articles, clustering_evidence = cluster_article_results(
+            fetched_articles
+        )
+        progress["story_clustering"] = {
+            **clustering_evidence.to_dict(),
+            "stage": "pre_editorial",
+        }
     translation_client = model_routing.client_for_agent(
         "translation",
         settings=settings,
@@ -1892,10 +2331,23 @@ async def _run_digest_core(
     enriched_articles = await enrich_articles(
         fetched_articles,
         model_max_items=0,
-        translation_client=translation_client,
+        # V2 translates only the early-ranked survivors below. V1 retains its
+        # existing pre-rank translation behavior.
+        translation_client=None if agentic_v2 else translation_client,
     )
     enriched_articles = database.apply_feedback_to_candidates(profile.topic_id, enriched_articles)
     ranked_articles = prepare_issue_articles(digest, enriched_articles)
+    if agentic_v2:
+        ranked_articles, early_rank_evidence = select_early_rank_candidates(
+            ranked_articles,
+            profile=profile,
+            max_candidates=brief_settings.pipeline_limits_for_profile(
+                get_settings(),
+                profile,
+            )["model_refinement_items"],
+            adapter_for_result=_result_adapter,
+        )
+        progress["early_rank"] = early_rank_evidence
 
     _set_pipeline_stage(progress, "summarize", "done")
     _set_pipeline_stage(progress, "rank", "running")
@@ -1919,6 +2371,15 @@ async def _run_digest_core(
             limit=settings.librarian_model_max_items,
         )
 
+    refine_timeout = _RANK_REFINE_BUDGET_SECONDS
+    if budget_tracker is not None:
+        refine_timeout = max(
+            0.001,
+            min(refine_timeout, budget_tracker.remaining_seconds()),
+        )
+    refinement_kwargs: dict[str, Any] = {}
+    if agentic_v2:
+        refinement_kwargs["batch_size"] = 6
     try:
         article_results = await asyncio.wait_for(
             refine_ranked_articles_with_model(
@@ -1931,9 +2392,10 @@ async def _run_digest_core(
                     _EXPLORE_MODEL_REFINEMENT_LIMIT,
                 ),
                 inference_run_id=inference_run_id,
-                metrics_mode="single",
+                metrics_mode="agentic_v2" if agentic_v2 else "single",
+                **refinement_kwargs,
             ),
-            timeout=_RANK_REFINE_BUDGET_SECONDS,
+            timeout=refine_timeout,
         )
     except (TimeoutError, asyncio.TimeoutError):
         logger.warning(
@@ -2029,6 +2491,12 @@ async def _run_digest_core(
     final_results = _enforce_inclusion_limits(
         profile, article_results, recency_reserve=recency_reserve or [], progress=progress
     )
+    if agentic_v2:
+        final_results = enforce_global_target_with_floors(
+            final_results,
+            profile=profile,
+            adapter_for_result=_result_adapter,
+        )
 
     progress["_intermediates"] = {
         "enriched": enriched_articles,
@@ -2678,6 +3146,37 @@ def _resolve_candidate_limit(profile: TopicProfile, candidate_limit: int | None)
     if candidate_limit is not None:
         return max(1, min(int(candidate_limit), brief_settings.MAX_CANDIDATE_BUDGET))
     return brief_settings.MAX_CANDIDATE_BUDGET
+
+
+def _v2_budget_limit(
+    profile: TopicProfile,
+    key: str,
+    default: int,
+) -> int:
+    limits = (
+        profile.pipeline_limits
+        if isinstance(profile.pipeline_limits, dict)
+        else {}
+    )
+    try:
+        value = int(limits.get(key, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(1, value)
+
+
+def _synchronize_query_budget(
+    tracker: PipelineBudgetTracker,
+    exploration_id: str,
+) -> None:
+    """Fold production adaptive query attempts into the aggregate V2 budget."""
+    from backend.app.db.research import list_query_attempt_records
+
+    measured = len(list_query_attempt_records(exploration_id))
+    tracker.current_probe_rounds = max(
+        tracker.current_probe_rounds,
+        measured,
+    )
 
 
 async def broaden_queries_with_agent(
