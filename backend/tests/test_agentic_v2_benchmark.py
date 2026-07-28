@@ -6,9 +6,59 @@ import json
 
 import pytest
 
-from backend.tests.fixtures.agentic_v2.scenarios import load_benchmark_scenarios
+from backend.tests.fixtures.agentic_v2.scenarios import (
+    load_benchmark_scenarios,
+    load_live_source_scenarios,
+)
 from scripts import benchmark_agentic_v2 as benchmark
 from scripts.benchmark_agentic_v2 import run_benchmark_suite
+
+
+def _observed_live_build(
+    *,
+    version: int,
+    sample_id: str,
+    pair_id: str | None,
+    duration_s: float,
+    model_calls: int,
+    quality_score: float,
+    synthetic: bool = False,
+    full_pipeline_retries: int = 0,
+) -> dict:
+    return {
+        "research_version": version,
+        "scenario_id": "live_ai_agents",
+        "sample_id": sample_id,
+        "pair_id": pair_id,
+        "qualification_profile": "production",
+        "synthetic": synthetic,
+        "evidence_kind": ("deterministic-offline" if synthetic else "live-production"),
+        "git_revision": "a" * 40,
+        "git_dirty": False,
+        "status": "success",
+        "production_orchestration": True,
+        "orchestration": "backend.app.services.explore._run_exploration",
+        "duration_s": duration_s,
+        "qualifying_output": True,
+        "qualification_failure_codes": [],
+        "full_pipeline_retries": full_pipeline_retries,
+        "source_only_retries": 0,
+        "source_artifact_reuse_observed": False,
+        "successful_artifact_reuse": False,
+        "build_model_call_count": model_calls,
+        "included_articles": 3,
+        "quality_score": quality_score,
+        "max_primary_endpoint_bytes": 10_000,
+        "source_coverage": {
+            "requested_count": 2,
+            "completed_count": 2,
+            "uncompleted_count": 0,
+        },
+        "adapters": [
+            {"source": "hacker_news", "status": "completed"},
+            {"source": "academic", "status": "completed"},
+        ],
+    }
 
 
 def test_load_benchmark_scenarios():
@@ -20,10 +70,61 @@ def test_load_benchmark_scenarios():
     assert "scenario_10_model_outage" in ids
 
 
+def test_live_source_production_matrix_has_20_v2_builds_and_only_3_v1_pairs():
+    scenarios = load_live_source_scenarios()
+    v2_count, pair_count = benchmark._resolve_live_source_counts(
+        qualification_profile="production",
+        v2_build_count=None,
+        paired_build_count=None,
+    )
+
+    matrix = benchmark._live_source_build_matrix(
+        scenarios,
+        v2_build_count=v2_count,
+        paired_build_count=pair_count,
+    )
+
+    assert v2_count == 20
+    assert pair_count == 3
+    assert benchmark.DEFAULT_PUBLIC_LIVE_SOURCES == ("google_news", "hacker_news")
+    assert all(scenario.target_items == 3 for scenario in scenarios)
+    assert all(scenario.candidate_limit == 8 for scenario in scenarios)
+    assert len([item for item in matrix if item.research_version == 2]) == 20
+    assert len([item for item in matrix if item.research_version == 1]) == 3
+    paired = {item.pair_id for item in matrix if item.pair_id is not None}
+    assert len(paired) == 3
+    for pair_id in paired:
+        pair = [item for item in matrix if item.pair_id == pair_id]
+        assert {item.research_version for item in pair} == {1, 2}
+        assert len({item.scenario.id for item in pair}) == 1
+        assert len({item.sample_id for item in pair}) == 1
+
+
+def test_live_source_smoke_profile_is_bounded():
+    assert benchmark._resolve_live_source_counts(
+        qualification_profile="smoke",
+        v2_build_count=None,
+        paired_build_count=None,
+    ) == (2, 1)
+
+    with pytest.raises(ValueError, match="smoke runs require"):
+        benchmark._resolve_live_source_counts(
+            qualification_profile="smoke",
+            v2_build_count=4,
+            paired_build_count=1,
+        )
+    with pytest.raises(ValueError, match="at least 20 V2"):
+        benchmark._resolve_live_source_counts(
+            qualification_profile="production",
+            v2_build_count=19,
+            paired_build_count=3,
+        )
+
+
 def test_run_offline_benchmark():
     report = run_benchmark_suite("offline")
 
-    assert report["benchmark_version"] == "0.5.0"
+    assert report["benchmark_version"] == "0.6.0"
     assert report["mode"] == "offline"
     assert report["summary"]["total_scenarios"] == 10
     assert report["summary"]["failed_scenarios"] == 0
@@ -33,7 +134,10 @@ def test_run_offline_benchmark():
     assert report["summary"]["source_only_retry_count"] >= 1
     assert report["summary"]["source_artifact_reuse_rate_pct"] == 100.0
     assert report["summary"]["max_primary_endpoint_bytes"] < 150 * 1024
-    assert report["summary"]["cross_matrix_passed"] == report["summary"]["cross_matrix_total"]
+    assert (
+        report["summary"]["cross_matrix_passed"]
+        == report["summary"]["cross_matrix_total"]
+    )
     assert len(report["scenarios"]) == 10
     assert report["provenance"]["synthetic"] is True
     assert (
@@ -55,49 +159,36 @@ def test_run_offline_benchmark():
         "translation": 0,
     }
     assert (
-        by_id["scenario_08_foreign_media"]["per_agent_model_calls"]["translation"]
-        >= 1
+        by_id["scenario_08_foreign_media"]["per_agent_model_calls"]["translation"] >= 1
     )
     assert by_id["scenario_10_model_outage"]["status"] == "blocked"
     assert by_id["scenario_10_model_outage"]["production_orchestration"] is False
     for scenario in load_benchmark_scenarios():
         if scenario.mock_model_behavior == "outage":
             continue
-        observed_sources = {
-            item["source"]
-            for item in by_id[scenario.id]["adapters"]
-        }
+        observed_sources = {item["source"] for item in by_id[scenario.id]["adapters"]}
         assert set(scenario.source_names).issubset(observed_sources)
 
 
 def test_live_source_summary_is_derived_from_observed_builds():
     builds = [
-        {
-            "research_version": 1,
-            "status": "success",
-            "production_orchestration": True,
-            "duration_s": 40.0,
-            "full_pipeline_retries": 1,
-            "build_model_call_count": 4,
-            "quality_score": 0.72,
-            "adapters": [
-                {"source": "hacker_news", "status": "completed"},
-                {"source": "academic", "status": "failed"},
-            ],
-        },
-        {
-            "research_version": 2,
-            "status": "success",
-            "production_orchestration": True,
-            "duration_s": 80.0,
-            "full_pipeline_retries": 0,
-            "build_model_call_count": 7,
-            "quality_score": 0.81,
-            "adapters": [
-                {"source": "hacker_news", "status": "completed"},
-                {"source": "academic", "status": "completed"},
-            ],
-        },
+        _observed_live_build(
+            version=1,
+            sample_id="live-ai-sample-01",
+            pair_id="live-pair-001",
+            duration_s=40.0,
+            model_calls=4,
+            quality_score=0.72,
+            full_pipeline_retries=1,
+        ),
+        _observed_live_build(
+            version=2,
+            sample_id="live-ai-sample-01",
+            pair_id="live-pair-001",
+            duration_s=80.0,
+            model_calls=7,
+            quality_score=0.81,
+        ),
     ]
 
     summary = benchmark.summarize_live_source_evidence(
@@ -110,26 +201,91 @@ def test_live_source_summary_is_derived_from_observed_builds():
         adapters_requested=2,
     )
 
-    assert summary == {
-        "builds_requested": 2,
-        "builds_completed": 2,
-        "adapters_requested": 2,
-        "adapters_succeeded": 2,
-        "full_pipeline_retry_rate_pct": 50.0,
-        "v2_full_pipeline_retry_count": 0,
-        "source_only_retry_count": 0,
-        "source_artifact_reuse_rate_pct": None,
-        "model_call_gate_population": "completed_v2_production_builds",
-        "model_call_gate_sample_size": 1,
-        "production_build_versions_observed": 2,
-        "median_total_model_calls_per_completed_brief": 7.0,
-        "median_build_duration_s": 60.0,
-        "p95_build_duration_s": 80.0,
-        "max_admin_payload_bytes": 12_345,
-        "max_primary_endpoint_bytes": None,
-        "v1_quality_score": 0.72,
-        "v2_quality_score": 0.81,
-    }
+    assert summary["qualification_profile"] == "production"
+    assert summary["qualification_eligible"] is False
+    assert summary["live_production_evidence"] is True
+    assert summary["v2_builds_requested"] == 1
+    assert summary["v2_builds_completed"] == 1
+    assert summary["paired_builds_requested"] == 1
+    assert summary["paired_builds_completed"] == 1
+    assert summary["builds_requested"] == 2
+    assert summary["builds_completed"] == 2
+    assert summary["adapters_requested"] == 2
+    assert summary["adapters_succeeded"] == 2
+    assert summary["source_completion_rate_pct"] == 100.0
+    assert summary["full_pipeline_retry_rate_pct"] == 0.0
+    assert summary["v2_full_pipeline_retry_count"] == 0
+    assert summary["model_call_gate_sample_size"] == 1
+    assert summary["median_total_model_calls_per_completed_brief"] == 7.0
+    assert summary["median_build_duration_s"] == 80.0
+    assert summary["p95_build_duration_s"] == 80.0
+    assert summary["max_admin_payload_bytes"] == 12_345
+    assert summary["max_primary_endpoint_bytes"] == 10_000
+    assert summary["v1_quality_score"] == 0.72
+    assert summary["v2_quality_score"] == 0.81
+
+
+def test_synthetic_build_cannot_qualify_as_live_source_evidence():
+    builds = []
+    for index in range(20):
+        pair_id = f"live-pair-{index + 1:03d}" if index < 3 else None
+        sample_id = f"live-sample-{index + 1:03d}"
+        if pair_id:
+            builds.append(
+                _observed_live_build(
+                    version=1,
+                    sample_id=sample_id,
+                    pair_id=pair_id,
+                    duration_s=90.0,
+                    model_calls=10,
+                    quality_score=0.75,
+                )
+            )
+        builds.append(
+            _observed_live_build(
+                version=2,
+                sample_id=sample_id,
+                pair_id=pair_id,
+                duration_s=80.0,
+                model_calls=8,
+                quality_score=0.8,
+                synthetic=index == 19,
+            )
+        )
+
+    summary = benchmark.summarize_live_source_evidence(
+        builds,
+        {"status": "success", "bytes": 12_345},
+        adapters_requested=2,
+    )
+
+    assert summary["v2_builds_completed"] == 20
+    assert summary["paired_builds_completed"] == 3
+    assert summary["live_production_evidence"] is False
+    assert summary["qualification_eligible"] is False
+
+    builds[-1]["synthetic"] = False
+    builds[-1]["evidence_kind"] = "live-production"
+    qualified = benchmark.summarize_live_source_evidence(
+        builds,
+        {"status": "success", "bytes": 12_345},
+        adapters_requested=2,
+    )
+    assert qualified["live_production_evidence"] is True
+    assert qualified["qualification_eligible"] is True
+
+    builds[-1]["qualifying_output"] = False
+    builds[-1]["qualification_failure_codes"] = ["zero_included_articles"]
+    builds[-1]["included_articles"] = 0
+    zero_work = benchmark.summarize_live_source_evidence(
+        builds,
+        {"status": "success", "bytes": 12_345},
+        adapters_requested=2,
+    )
+    assert zero_work["v2_builds_status_completed"] == 20
+    assert zero_work["v2_builds_completed"] == 19
+    assert zero_work["v2_zero_work_builds"] == 1
+    assert zero_work["qualification_eligible"] is False
 
 
 def test_live_source_summary_fails_closed_when_builds_are_incomplete():
@@ -179,6 +335,33 @@ def test_query_and_error_evidence_do_not_retain_sensitive_text():
     assert error_evidence == {"error_type": "RuntimeError"}
 
 
+def test_failure_and_source_evidence_are_structured_and_safe():
+    stage, code = benchmark._safe_failure_location(
+        RuntimeError("sk-proj-super-secret"),
+        {
+            "agentic_blocker": {
+                "stage": "source_audit",
+                "code": "model_timeout",
+            }
+        },
+    )
+    coverage = benchmark._source_coverage(
+        ["hacker_news", "academic", "google_news"],
+        [
+            {"source": "hacker_news", "status": "completed"},
+            {"source": "academic", "status": "partial"},
+        ],
+    )
+
+    assert (stage, code) == ("source_audit", "model_timeout")
+    assert coverage["completed_sources"] == ["hacker_news"]
+    assert coverage["partial_sources"] == ["academic"]
+    assert coverage["missing_sources"] == ["google_news"]
+    assert coverage["uncompleted_count"] == 2
+    assert coverage["completion_rate_pct"] == 33.333
+    assert "secret" not in json.dumps({"stage": stage, "code": code})
+
+
 def test_retry_evidence_uses_executor_scope_and_sanitizes_legacy_queries():
     evidence = benchmark._strategy_repair_evidence(
         {
@@ -204,7 +387,7 @@ def test_retry_evidence_uses_executor_scope_and_sanitizes_legacy_queries():
                     "before_search_queries": ["sensitive before query"],
                     "after_search_queries": ["sensitive after query"],
                 }
-            ]
+            ],
         }
     )
 

@@ -24,6 +24,16 @@ class BenchmarkScenario:
     expected_duplicate_count: int = 0
 
 
+@dataclass(frozen=True)
+class LiveSourceScenario:
+    """A safe, public-source prompt used by the production qualification matrix."""
+
+    id: str
+    statement: str
+    target_items: int = 3
+    candidate_limit: int = 8
+
+
 def _fixture_items(
     label: str,
     *,
@@ -195,5 +205,53 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
 ]
 
 
+LIVE_SOURCE_SCENARIOS: tuple[LiveSourceScenario, ...] = (
+    LiveSourceScenario(
+        id="live_ai_agents",
+        statement="Current open-source AI agent framework releases and evaluations",
+    ),
+    LiveSourceScenario(
+        id="live_small_models",
+        statement="Current small language model launches and on-device AI updates",
+    ),
+    LiveSourceScenario(
+        id="live_retrieval",
+        statement="Current retrieval augmented generation product and research updates",
+    ),
+    LiveSourceScenario(
+        id="live_coding_agents",
+        statement="Current AI coding agent launches and reliability evaluations",
+    ),
+    LiveSourceScenario(
+        id="live_inference",
+        statement="Current language model inference platform and optimization updates",
+    ),
+    LiveSourceScenario(
+        id="live_multimodal",
+        statement="Current multimodal AI model launches and benchmark results",
+    ),
+    LiveSourceScenario(
+        id="live_ai_safety",
+        statement="Current AI safety policy, evaluation, and red teaming news",
+    ),
+    LiveSourceScenario(
+        id="live_robotics",
+        statement="Current robotics foundation model and embodied AI announcements",
+    ),
+    LiveSourceScenario(
+        id="live_accelerators",
+        statement="Current AI accelerator launches and machine learning systems news",
+    ),
+    LiveSourceScenario(
+        id="live_cybersecurity",
+        statement="Current autonomous cybersecurity agent releases and security news",
+    ),
+)
+
+
 def load_benchmark_scenarios() -> List[BenchmarkScenario]:
     return BENCHMARK_SCENARIOS
+
+
+def load_live_source_scenarios() -> List[LiveSourceScenario]:
+    return list(LIVE_SOURCE_SCENARIOS)

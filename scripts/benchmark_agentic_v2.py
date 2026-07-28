@@ -21,6 +21,7 @@ import time
 import uuid
 import re
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,13 +53,21 @@ from backend.app.services.research_session import (  # noqa: E402
 )
 from backend.tests.fixtures.agentic_v2.scenarios import (  # noqa: E402
     BenchmarkScenario,
+    LiveSourceScenario,
     load_benchmark_scenarios,
+    load_live_source_scenarios,
 )
 
-REPORT_VERSION = "0.5.0"
+REPORT_VERSION = "0.6.0"
 PRIVATE_SOURCE_NAMES = {"gmail", "collections", "podcasts"}
-DEFAULT_PUBLIC_LIVE_SOURCES = ("hacker_news", "academic")
+DEFAULT_PUBLIC_LIVE_SOURCES = ("google_news", "hacker_news")
 DEFAULT_EVIDENCE_DIR = repo_root / "runtime" / "release_evidence"
+PRODUCTION_V2_BUILD_COUNT = 20
+PRODUCTION_PAIRED_BUILD_COUNT = 3
+SMOKE_V2_BUILD_COUNT = 2
+SMOKE_PAIRED_BUILD_COUNT = 1
+MAX_SMOKE_V2_BUILD_COUNT = 3
+MAX_SMOKE_PAIRED_BUILD_COUNT = 1
 _FORBIDDEN_V2_INTERVIEW_SYMBOLS = (
     "_QUESTION_VARIANTS",
     "_deterministic_question",
@@ -66,6 +75,16 @@ _FORBIDDEN_V2_INTERVIEW_SYMBOLS = (
     "_astream_fallback",
 )
 _COMPLETED_ADAPTER_STATUSES = {"completed"}
+_PARTIAL_ADAPTER_STATUSES = {"partial"}
+_FAILED_ADAPTER_STATUSES = {"failed", "timed_out", "error", "skipped"}
+
+
+@dataclass(frozen=True)
+class LiveSourceBuildSpec:
+    research_version: int
+    scenario: LiveSourceScenario
+    sample_id: str
+    pair_id: str | None
 
 
 def _git_value(*args: str) -> str:
@@ -188,6 +207,101 @@ def _query_evidence(query: str) -> Dict[str, Any]:
 def _safe_error(exc: BaseException) -> Dict[str, str]:
     """Return bounded error evidence without messages, paths, tokens, or tracebacks."""
     return {"error_type": type(exc).__name__[:120]}
+
+
+def _safe_identifier(value: object, fallback: str) -> str:
+    normalized = re.sub(
+        r"[^a-z0-9_.-]+",
+        "_",
+        str(value or "").strip().casefold(),
+    ).strip("_")
+    return normalized[:80] or fallback
+
+
+def _resolve_live_source_counts(
+    *,
+    qualification_profile: str,
+    v2_build_count: int | None,
+    paired_build_count: int | None,
+) -> tuple[int, int]:
+    if qualification_profile not in {"production", "smoke"}:
+        raise ValueError("live-source profile must be 'production' or 'smoke'")
+    if qualification_profile == "production":
+        v2_count = (
+            PRODUCTION_V2_BUILD_COUNT if v2_build_count is None else int(v2_build_count)
+        )
+        pair_count = (
+            PRODUCTION_PAIRED_BUILD_COUNT
+            if paired_build_count is None
+            else int(paired_build_count)
+        )
+        if v2_count < PRODUCTION_V2_BUILD_COUNT:
+            raise ValueError(
+                f"production qualification requires at least "
+                f"{PRODUCTION_V2_BUILD_COUNT} V2 builds"
+            )
+        if pair_count < PRODUCTION_PAIRED_BUILD_COUNT:
+            raise ValueError(
+                f"production qualification requires at least "
+                f"{PRODUCTION_PAIRED_BUILD_COUNT} paired V1/V2 builds"
+            )
+    else:
+        v2_count = (
+            SMOKE_V2_BUILD_COUNT if v2_build_count is None else int(v2_build_count)
+        )
+        pair_count = (
+            SMOKE_PAIRED_BUILD_COUNT
+            if paired_build_count is None
+            else int(paired_build_count)
+        )
+        if not 1 <= v2_count <= MAX_SMOKE_V2_BUILD_COUNT:
+            raise ValueError(
+                f"smoke runs require 1-{MAX_SMOKE_V2_BUILD_COUNT} V2 builds"
+            )
+        if not 0 <= pair_count <= MAX_SMOKE_PAIRED_BUILD_COUNT:
+            raise ValueError(
+                f"smoke runs allow at most {MAX_SMOKE_PAIRED_BUILD_COUNT} "
+                "paired V1/V2 build"
+            )
+    if pair_count > v2_count:
+        raise ValueError("paired build count cannot exceed V2 build count")
+    return v2_count, pair_count
+
+
+def _live_source_build_matrix(
+    scenarios: List[LiveSourceScenario],
+    *,
+    v2_build_count: int,
+    paired_build_count: int,
+) -> List[LiveSourceBuildSpec]:
+    if not scenarios:
+        raise ValueError("live-source qualification requires scenarios")
+    builds: List[LiveSourceBuildSpec] = []
+    seen_by_scenario: Dict[str, int] = {}
+    for index in range(v2_build_count):
+        scenario = scenarios[index % len(scenarios)]
+        sample_number = seen_by_scenario.get(scenario.id, 0) + 1
+        seen_by_scenario[scenario.id] = sample_number
+        sample_id = f"{scenario.id}-sample-{sample_number:02d}"
+        pair_id = f"live-pair-{index + 1:03d}" if index < paired_build_count else None
+        if pair_id:
+            builds.append(
+                LiveSourceBuildSpec(
+                    research_version=1,
+                    scenario=scenario,
+                    sample_id=sample_id,
+                    pair_id=pair_id,
+                )
+            )
+        builds.append(
+            LiveSourceBuildSpec(
+                research_version=2,
+                scenario=scenario,
+                sample_id=sample_id,
+                pair_id=pair_id,
+            )
+        )
+    return builds
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -424,10 +538,7 @@ class _DeterministicModelClient:
             }
         if self.agent == "source_audit":
             indexes = sorted(
-                {
-                    int(value)
-                    for value in re.findall(r'"index"\s*:\s*(\d+)', prompt)
-                }
+                {int(value) for value in re.findall(r'"index"\s*:\s*(\d+)', prompt)}
             )
             return {
                 "decisions": [
@@ -444,10 +555,7 @@ class _DeterministicModelClient:
             }
         if self.agent == "editorial":
             indexes = sorted(
-                {
-                    int(value)
-                    for value in re.findall(r'"index"\s*:\s*(\d+)', prompt)
-                }
+                {int(value) for value in re.findall(r'"index"\s*:\s*(\d+)', prompt)}
             )
             return {
                 "decisions": [
@@ -478,11 +586,7 @@ def _fixture_results_for_call(
     query: str,
 ) -> List[Dict[str, Any]]:
     if isinstance(behavior, list):
-        return [
-            dict(item)
-            for item in behavior
-            if isinstance(item, dict)
-        ]
+        return [dict(item) for item in behavior if isinstance(item, dict)]
     if not isinstance(behavior, dict):
         return []
     empty_until = int(behavior.get("empty_until_call") or 0)
@@ -497,11 +601,7 @@ def _fixture_results_for_call(
         values = behavior.get(key)
     else:
         values = behavior.get("results")
-    return [
-        dict(item)
-        for item in (values or [])
-        if isinstance(item, dict)
-    ]
+    return [dict(item) for item in (values or []) if isinstance(item, dict)]
 
 
 async def _deterministic_fetch_articles(
@@ -546,10 +646,7 @@ def _explicit_source_selection(source_names: Iterable[str]) -> Dict[str, bool]:
     from backend.agents.discovery.types import DEFAULT_EXPLORE_SOURCE_SELECTION
 
     enabled = set(source_names)
-    return {
-        source: source in enabled
-        for source in DEFAULT_EXPLORE_SOURCE_SELECTION
-    }
+    return {source: source in enabled for source in DEFAULT_EXPLORE_SOURCE_SELECTION}
 
 
 async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
@@ -572,10 +669,7 @@ async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
             },
             "content_limits": {
                 "target_items": max(1, scenario.expected_min_articles),
-                "min_items": {
-                    source: 1
-                    for source in scenario.source_names
-                },
+                "min_items": {source: 1 for source in scenario.source_names},
             },
             "_explicit_user_fields": [
                 "must_have_terms",
@@ -598,10 +692,7 @@ async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
         session = response["session"]
 
     uncertainties = list_uncertainties(session["session_id"])
-    identities = {
-        uncertainty.kind.value
-        for uncertainty in uncertainties
-    }
+    identities = {uncertainty.kind.value for uncertainty in uncertainties}
     event = format_sse_message(
         "question_asked",
         session["session_id"],
@@ -719,16 +810,17 @@ async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
         build = await _run_production_build(
             research_version=2,
             source_names=scenario.source_names,
+            scenario_id=scenario.id,
+            sample_id=f"offline-{scenario.id}",
+            synthetic=True,
+            qualification_profile="offline",
             statement=scenario.request,
             profile_override=dict(session.get("profile") or {}),
             target_items=max(1, scenario.expected_min_articles),
             topic_prefix=f"offline-{scenario.id}",
         )
 
-    adapter_calls = {
-        adapter.name: adapter.calls
-        for adapter in adapters
-    }
+    adapter_calls = {adapter.name: adapter.calls for adapter in adapters}
     query_revisions = int(build.get("query_revision_count") or 0)
     retry_scope = str(build.get("retry_scope") or "none")
     duplicate_count = int(
@@ -749,8 +841,7 @@ async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
             build.get("status") == "success",
             build.get("production_orchestration") is True,
             set(scenario.source_names).issubset(claimed_sources),
-            int(build.get("included_articles") or 0)
-            >= scenario.expected_min_articles,
+            int(build.get("included_articles") or 0) >= scenario.expected_min_articles,
             query_revisions >= scenario.expected_query_revisions,
             retry_scope == scenario.expected_retry_scope,
             duplicate_count >= scenario.expected_duplicate_count,
@@ -766,8 +857,7 @@ async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
         ),
         "per_agent_route_requests": route_requests,
         "per_agent_model_calls": {
-            agent: client.calls
-            for agent, client in sorted(route_clients.items())
+            agent: client.calls for agent, client in sorted(route_clients.items())
         },
         "per_model_calls": {
             str(client.config.model): client.calls
@@ -809,7 +899,8 @@ def _constraint_preservation_measurement() -> float:
     )
     preserved = (
         "benchmark-required" in changed.profile_snapshot.get("keywords", [])
-        and changed.profile_snapshot.get("source_selection", {}).get("web_search") is True
+        and changed.profile_snapshot.get("source_selection", {}).get("web_search")
+        is True
         and "web_search" not in changed.query_configs.get("source_weights", {})
     )
     return 100.0 if preserved else 0.0
@@ -868,18 +959,13 @@ def _strategy_rollback_next_run_measurement() -> bool:
 def _offline_cross_matrix(
     results: List[Mapping[str, Any]],
 ) -> Dict[str, Dict[str, Any]]:
-    by_id = {
-        str(result.get("id")): result
-        for result in results
-    }
+    by_id = {str(result.get("id")): result for result in results}
     clear = by_id.get("scenario_01_clear_current_events", {})
     paraphrase = by_id.get("scenario_04_paraphrased_interview", {})
     blocker = by_id.get("scenario_10_model_outage", {})
     source_retry = by_id.get("scenario_06_sparse_results", {})
     successful_builds = [
-        result
-        for result in results
-        if result.get("production_orchestration") is True
+        result for result in results if result.get("production_orchestration") is True
     ]
     max_payload = max(
         (
@@ -902,8 +988,7 @@ def _offline_cross_matrix(
         },
         "model_outage_blocker": {
             "passed": (
-                blocker.get("terminal_action")
-                == PlannerActionKind.REPORT_BLOCKER.value
+                blocker.get("terminal_action") == PlannerActionKind.REPORT_BLOCKER.value
                 and blocker.get("production_orchestration") is False
             ),
             "scenario_id": "scenario_10_model_outage",
@@ -957,7 +1042,9 @@ def _canned_interview_reference_count() -> int:
         files = path.rglob("*.py") if path.is_dir() else (path,)
         for file_path in files:
             text = file_path.read_text(encoding="utf-8")
-            count += sum(text.count(symbol) for symbol in _FORBIDDEN_V2_INTERVIEW_SYMBOLS)
+            count += sum(
+                text.count(symbol) for symbol in _FORBIDDEN_V2_INTERVIEW_SYMBOLS
+            )
     return count
 
 
@@ -974,9 +1061,7 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
     ]
     durations = [float(result["duration_s"]) for result in results]
     source_only = [
-        result
-        for result in results
-        if int(result.get("source_only_retries") or 0) > 0
+        result for result in results if int(result.get("source_only_retries") or 0) > 0
     ]
     report = {
         "benchmark_version": REPORT_VERSION,
@@ -984,8 +1069,7 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
         "summary": {
             "total_scenarios": len(results),
             "failed_scenarios": sum(
-                result.get("scenario_passed") is not True
-                for result in results
+                result.get("scenario_passed") is not True for result in results
             ),
             "zero_question_clear_request_rate_pct": _percent(
                 sum(result["questions_asked"] == 0 for result in clear_results),
@@ -1001,16 +1085,17 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
             "repeated_purposes": sum(result["repeated_purposes"] for result in results),
             "hard_constraint_preservation_pct": _constraint_preservation_measurement(),
             "full_pipeline_retry_rate_pct": _percent(
-                sum(int(result.get("full_pipeline_retries", 0)) > 0 for result in results),
+                sum(
+                    int(result.get("full_pipeline_retries", 0)) > 0
+                    for result in results
+                ),
                 len(results),
             ),
             "v2_full_pipeline_retry_count": sum(
-                int(result.get("full_pipeline_retries") or 0)
-                for result in results
+                int(result.get("full_pipeline_retries") or 0) for result in results
             ),
             "source_only_retry_count": sum(
-                int(result.get("source_only_retries") or 0)
-                for result in results
+                int(result.get("source_only_retries") or 0) for result in results
             ),
             "source_artifact_reuse_rate_pct": _percent(
                 sum(
@@ -1024,14 +1109,14 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
             ),
             "median_build_duration_s": statistics.median(durations),
             "p95_build_duration_s": _percentile(durations, 0.95),
-            "max_sse_event_bytes": max(result["max_sse_event_bytes"] for result in results),
+            "max_sse_event_bytes": max(
+                result["max_sse_event_bytes"] for result in results
+            ),
             "max_primary_endpoint_bytes": max(
-                int(result.get("max_primary_endpoint_bytes") or 0)
-                for result in results
+                int(result.get("max_primary_endpoint_bytes") or 0) for result in results
             ),
             "cross_matrix_passed": sum(
-                item.get("passed") is True
-                for item in cross_matrix.values()
+                item.get("passed") is True for item in cross_matrix.values()
             ),
             "cross_matrix_total": len(cross_matrix),
         },
@@ -1078,9 +1163,13 @@ async def _run_live_inference(
                     "valid": action.action_kind != PlannerActionKind.REPORT_BLOCKER,
                     "model_calls": int(action.metrics.get("model_calls", 0)),
                     "repairs": int(action.metrics.get("repairs", 0)),
-                    "duplicate_replans": int(action.metrics.get("duplicate_replans", 0)),
+                    "duplicate_replans": int(
+                        action.metrics.get("duplicate_replans", 0)
+                    ),
                     "prompt_tokens": int(action.metrics.get("prompt_tokens", 0)),
-                    "completion_tokens": int(action.metrics.get("completion_tokens", 0)),
+                    "completion_tokens": int(
+                        action.metrics.get("completion_tokens", 0)
+                    ),
                     "model_total_ms": int(action.metrics.get("total_ms", 0)),
                     "wall_clock_s": round(elapsed_s, 3),
                 }
@@ -1100,16 +1189,22 @@ async def _run_live_inference(
             "repeated_purposes": sum(result["duplicate_replans"] for result in results),
             "median_model_calls": statistics.median(
                 [result["model_calls"] for result in results]
-            ) if results else 0,
+            )
+            if results
+            else 0,
             "median_inference_duration_s": statistics.median(
                 [result["wall_clock_s"] for result in results]
-            ) if results else 0,
+            )
+            if results
+            else 0,
             "p95_inference_duration_s": _percentile(
                 [result["wall_clock_s"] for result in results],
                 0.95,
             ),
             "total_prompt_tokens": sum(result["prompt_tokens"] for result in results),
-            "total_completion_tokens": sum(result["completion_tokens"] for result in results),
+            "total_completion_tokens": sum(
+                result["completion_tokens"] for result in results
+            ),
             "total_model_ms": sum(result["model_total_ms"] for result in results),
             "repair_rate_pct": _percent(
                 sum(result["repairs"] > 0 for result in results),
@@ -1179,15 +1274,9 @@ def _strategy_repair_evidence(progress: Mapping[str, Any]) -> List[Dict[str, Any
                     str(key)[:80]: max(0, int(value or 0))
                     for key, value in reuse_counts.items()
                 },
-                "stop_reason": str(
-                    executor.get("stop_reason") or "unknown"
-                )[:80],
-                "measured_gain": int(
-                    executor.get("measured_gain") or 0
-                ),
-                "final_included_gain": int(
-                    executor.get("final_included_gain") or 0
-                ),
+                "stop_reason": str(executor.get("stop_reason") or "unknown")[:80],
+                "measured_gain": int(executor.get("measured_gain") or 0),
+                "final_included_gain": int(executor.get("final_included_gain") or 0),
             }
         )
     repairs = progress.get("strategy_repairs")
@@ -1202,9 +1291,9 @@ def _strategy_repair_evidence(progress: Mapping[str, Any]) -> List[Dict[str, Any
             {
                 "attempt": int(raw_repair.get("attempt") or 0),
                 "retry_attempt": int(raw_repair.get("retry_attempt") or 0),
-                "retry_scope": str(
-                    raw_repair.get("retry_scope") or "full_pipeline"
-                )[:80],
+                "retry_scope": str(raw_repair.get("retry_scope") or "full_pipeline")[
+                    :80
+                ],
                 "source_artifact_reuse_observed": bool(
                     raw_repair.get("source_artifact_reuse_observed")
                 ),
@@ -1214,12 +1303,16 @@ def _strategy_repair_evidence(progress: Mapping[str, Any]) -> List[Dict[str, Any
                     _query_evidence(str(query))
                     for query in before
                     if isinstance(query, str)
-                ] if isinstance(before, list) else [],
+                ]
+                if isinstance(before, list)
+                else [],
                 "after": [
                     _query_evidence(str(query))
                     for query in after
                     if isinstance(query, str)
-                ] if isinstance(after, list) else [],
+                ]
+                if isinstance(after, list)
+                else [],
             }
         )
     return evidence
@@ -1264,13 +1357,116 @@ def _primary_endpoint_payload_sizes(
     return evidence
 
 
+def _adapter_evidence_from_progress(
+    progress: Mapping[str, Any],
+) -> List[Dict[str, Any]]:
+    raw_sources = progress.get("sources")
+    if not isinstance(raw_sources, dict):
+        return []
+    return [
+        {
+            "source": str(source)[:80],
+            "status": str(state.get("status") or "unknown")[:80],
+            "candidate_count": max(0, int(state.get("candidate_count") or 0)),
+            "elapsed_ms": max(0, int(state.get("elapsed_ms") or 0)),
+        }
+        for source, state in sorted(raw_sources.items())
+        if isinstance(state, dict)
+    ]
+
+
+def _source_coverage(
+    source_names: List[str],
+    adapter_evidence: List[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    requested = list(dict.fromkeys(source_names))
+    by_source = {
+        str(item.get("source") or ""): str(item.get("status") or "unknown")
+        for item in adapter_evidence
+        if str(item.get("source") or "") in requested
+    }
+    completed = [
+        source
+        for source in requested
+        if by_source.get(source) in _COMPLETED_ADAPTER_STATUSES
+    ]
+    partial = [
+        source
+        for source in requested
+        if by_source.get(source) in _PARTIAL_ADAPTER_STATUSES
+    ]
+    failed = [
+        source
+        for source in requested
+        if by_source.get(source) in _FAILED_ADAPTER_STATUSES
+    ]
+    missing = [source for source in requested if source not in by_source]
+    uncompleted = [source for source in requested if source not in completed]
+    return {
+        "requested_sources": requested,
+        "completed_sources": completed,
+        "partial_sources": partial,
+        "failed_sources": failed,
+        "missing_sources": missing,
+        "uncompleted_sources": uncompleted,
+        "requested_count": len(requested),
+        "completed_count": len(completed),
+        "partial_count": len(partial),
+        "failed_count": len(failed),
+        "missing_count": len(missing),
+        "uncompleted_count": len(uncompleted),
+        "completion_rate_pct": _percent(len(completed), len(requested)),
+    }
+
+
+def _safe_failure_location(
+    exc: BaseException,
+    progress: Mapping[str, Any],
+) -> tuple[str, str]:
+    blocker = progress.get("agentic_blocker")
+    if isinstance(blocker, dict):
+        return (
+            _safe_identifier(blocker.get("stage"), "production_build"),
+            _safe_identifier(blocker.get("code"), "build_failure"),
+        )
+    pipeline = progress.get("pipeline")
+    if isinstance(pipeline, dict):
+        for stage, status in pipeline.items():
+            if str(status).casefold() == "failed" and str(stage) != "done":
+                return (
+                    _safe_identifier(stage, "production_build"),
+                    _safe_identifier(type(exc).__name__, "build_failure"),
+                )
+    return (
+        "production_build",
+        _safe_identifier(type(exc).__name__, "build_failure"),
+    )
+
+
+def _measured_model_calls(progress: Mapping[str, Any]) -> int | None:
+    executor = progress.get("agentic_executor")
+    budget = executor.get("budget") if isinstance(executor, dict) else None
+    model_calls = budget.get("model_calls") if isinstance(budget, dict) else None
+    used = model_calls.get("used") if isinstance(model_calls, dict) else None
+    if isinstance(used, bool) or not isinstance(used, int):
+        return None
+    return max(0, used)
+
+
 async def _run_production_build(
     *,
     research_version: int,
     source_names: List[str],
+    scenario_id: str = "unspecified",
+    sample_id: str = "unspecified",
+    pair_id: str | None = None,
+    source_state: Mapping[str, Any] | None = None,
+    synthetic: bool = False,
+    qualification_profile: str = "production",
     statement: str = "Current open-source AI agent research",
     profile_override: Mapping[str, Any] | None = None,
     target_items: int = 6,
+    candidate_limit: int = 20,
     topic_prefix: str = "live-source",
 ) -> Dict[str, Any]:
     """Run the real production exploration orchestration in the isolated database."""
@@ -1278,6 +1474,23 @@ async def _run_production_build(
     from backend.app.db import database
     from backend.app.services import explore
 
+    measured_source_state = dict(source_state or _source_state())
+    build_identity = {
+        "research_version": research_version,
+        "scenario_id": _safe_identifier(scenario_id, "unspecified"),
+        "sample_id": _safe_identifier(sample_id, "unspecified"),
+        "pair_id": (
+            _safe_identifier(pair_id, "unpaired") if pair_id is not None else None
+        ),
+        "synthetic": bool(synthetic),
+        "qualification_profile": _safe_identifier(
+            qualification_profile,
+            "unknown",
+        ),
+        "evidence_kind": ("deterministic-offline" if synthetic else "live-production"),
+        "git_revision": str(measured_source_state["git_revision"]),
+        "git_dirty": bool(measured_source_state["git_dirty"]),
+    }
     topic_id = f"{topic_prefix}-v{research_version}-{uuid.uuid4()}"
     source_selection = _explicit_source_selection(source_names)
     override = dict(profile_override or {})
@@ -1287,16 +1500,10 @@ async def _run_production_build(
             "topic_id": topic_id,
             "statement": statement,
             "scope": str(override.get("scope") or statement),
-            "search_queries": list(
-                override.get("search_queries")
-                or [statement]
-            ),
+            "search_queries": list(override.get("search_queries") or [statement]),
             "source_queries": dict(
                 override.get("source_queries")
-                or {
-                    name: [statement]
-                    for name in source_names
-                }
+                or {name: [statement] for name in source_names}
             ),
             "source_selection": source_selection,
             "content_limits": {
@@ -1319,7 +1526,7 @@ async def _run_production_build(
             topic_id,
             mode="show_now",
             source_selection=source_selection,
-            candidate_limit=20,
+            candidate_limit=max(1, int(candidate_limit)),
             lookback_hours=24 * 365,
             existing_exploration=exploration,
         )
@@ -1333,7 +1540,9 @@ async def _run_production_build(
         brief = result.get("brief")
         stats = brief.get("stats") if isinstance(brief, dict) else None
         if not isinstance(stats, dict):
-            raise RuntimeError("production exploration did not produce build statistics")
+            raise RuntimeError(
+                "production exploration did not produce build statistics"
+            )
         discovery = result.get("discovery")
         statuses = discovery.get("statuses") if isinstance(discovery, dict) else None
         if not isinstance(statuses, list):
@@ -1364,6 +1573,7 @@ async def _run_production_build(
             target_items=target_items,
         )
         raw_model_usage = stats.get("model_usage")
+        build_model_call_count = int(stats.get("model_call_count") or 0)
         model_usage = [
             {
                 "model": str(item.get("model") or "unknown")[:160],
@@ -1372,11 +1582,7 @@ async def _run_production_build(
                 "success_count": max(0, int(item.get("success_count") or 0)),
                 "failure_count": max(0, int(item.get("failure_count") or 0)),
             }
-            for item in (
-                raw_model_usage
-                if isinstance(raw_model_usage, list)
-                else []
-            )
+            for item in (raw_model_usage if isinstance(raw_model_usage, list) else [])
             if isinstance(item, dict)
         ]
         repairs = _strategy_repair_evidence(progress)
@@ -1386,9 +1592,7 @@ async def _run_production_build(
             else {}
         )
         pipeline_budget = (
-            executor.get("budget")
-            if isinstance(executor.get("budget"), dict)
-            else {}
+            executor.get("budget") if isinstance(executor.get("budget"), dict) else {}
         )
         from backend.app.db.research import list_query_attempt_records
 
@@ -1405,9 +1609,7 @@ async def _run_production_build(
                 "query": _query_evidence(str(attempt.get("query") or "")),
                 "measured_count": int(attempt.get("measured_count") or 0),
                 "included_count": int(attempt.get("included_count") or 0),
-                "stop_reason": str(
-                    attempt.get("stop_reason") or ""
-                )[:80],
+                "stop_reason": str(attempt.get("stop_reason") or "")[:80],
                 "adopted": bool(attempt.get("adopted")),
             }
             for attempt in query_attempts
@@ -1418,18 +1620,22 @@ async def _run_production_build(
             result=result,
         )
         full_pipeline_retries = sum(
-            item.get("retry_scope") == "full_pipeline"
-            for item in repairs
+            item.get("retry_scope") == "full_pipeline" for item in repairs
         )
         source_only_retries = sum(
-            item.get("retry_scope") == "source_only"
-            for item in repairs
+            item.get("retry_scope") == "source_only" for item in repairs
         )
         source_artifact_reuse = any(
             item.get("retry_scope") == "source_only"
             and item.get("source_artifact_reuse_observed") is True
             for item in repairs
         )
+        source_coverage = _source_coverage(source_names, adapter_evidence)
+        qualification_failure_codes = []
+        if included <= 0:
+            qualification_failure_codes.append("zero_included_articles")
+        if build_model_call_count <= 0:
+            qualification_failure_codes.append("zero_production_model_calls")
         discovery_profile = (
             discovery.get("topic_profile")
             if isinstance(discovery, dict)
@@ -1437,11 +1643,15 @@ async def _run_production_build(
             else {}
         )
         return {
-            "research_version": research_version,
+            **build_identity,
             "status": "success",
             "production_orchestration": True,
             "orchestration": "backend.app.services.explore._run_exploration",
             "duration_s": duration_s,
+            "failure_stage": None,
+            "failure_code": None,
+            "qualifying_output": not qualification_failure_codes,
+            "qualification_failure_codes": qualification_failure_codes,
             "canonical_exploration": (
                 str(persisted.get("exploration_id") or "")
                 == exploration_id
@@ -1451,18 +1661,22 @@ async def _run_production_build(
             "source_only_retries": source_only_retries,
             "retry_scope": str(executor.get("retry_scope") or "none"),
             "source_artifact_reuse_observed": source_artifact_reuse,
+            "successful_artifact_reuse": source_artifact_reuse,
+            "source_completion_count": source_coverage["completed_count"],
+            "source_failure_count": source_coverage["uncompleted_count"],
+            "source_coverage": source_coverage,
             "included_articles": included,
             "unresolved_articles": unresolved,
             "dropped_articles": dropped,
             "quality_score": quality_score,
             "quality_components": quality_components,
-            "build_model_call_count": int(stats.get("model_call_count") or 0),
+            "build_model_call_count": build_model_call_count,
+            "model_calls_measured": True,
             "model_usage": model_usage,
             "adapters": adapter_evidence,
             "query_revisions": repairs,
             "query_revision_count": sum(
-                bool(attempt.get("parent_attempt_id"))
-                for attempt in query_attempts
+                bool(attempt.get("parent_attempt_id")) for attempt in query_attempts
             ),
             "query_lineage": query_lineage,
             "stage_seconds": dict(stats.get("stage_seconds") or {}),
@@ -1470,20 +1684,15 @@ async def _run_production_build(
                 pipeline_budget.get("attempt_stage_seconds") or []
             ),
             "pipeline_budget": pipeline_budget,
-            "story_clustering": dict(
-                progress.get("story_clustering") or {}
-            ),
+            "story_clustering": dict(progress.get("story_clustering") or {}),
             "early_rank": dict(progress.get("early_rank") or {}),
             "constraint_preservation": {
-                "must_have_terms": list(
-                    discovery_profile.get("must_have_terms") or []
-                ),
+                "must_have_terms": list(discovery_profile.get("must_have_terms") or []),
                 "source_selection": dict(
                     discovery_profile.get("source_selection") or {}
                 ),
                 "preserved": (
-                    "benchmark-required"
-                    in discovery_profile.get("must_have_terms", [])
+                    "benchmark-required" in discovery_profile.get("must_have_terms", [])
                     and all(
                         discovery_profile.get("source_selection", {}).get(source)
                         is True
@@ -1504,16 +1713,52 @@ async def _run_production_build(
             ),
         }
     except Exception as exc:
+        persisted = database.get_exploration(exploration_id) or {}
+        progress = persisted.get("progress")
+        progress = progress if isinstance(progress, dict) else {}
+        repairs = _strategy_repair_evidence(progress)
+        executor = (
+            progress.get("agentic_executor")
+            if isinstance(progress.get("agentic_executor"), dict)
+            else {}
+        )
+        adapter_evidence = _adapter_evidence_from_progress(progress)
+        source_coverage = _source_coverage(source_names, adapter_evidence)
+        failure_stage, failure_code = _safe_failure_location(exc, progress)
+        source_only_retries = sum(
+            item.get("retry_scope") == "source_only" for item in repairs
+        )
+        full_pipeline_retries = sum(
+            item.get("retry_scope") == "full_pipeline" for item in repairs
+        )
+        successful_artifact_reuse = any(
+            item.get("retry_scope") == "source_only"
+            and item.get("source_artifact_reuse_observed") is True
+            for item in repairs
+        )
         return {
-            "research_version": research_version,
+            **build_identity,
             "status": "failed",
             "production_orchestration": True,
             "orchestration": "backend.app.services.explore._run_exploration",
             "duration_s": round(time.perf_counter() - started, 3),
-            "full_pipeline_retries": 0,
-            "source_only_retries": 0,
-            "retry_scope": "none",
-            "source_artifact_reuse_observed": False,
+            "failure_stage": failure_stage,
+            "failure_code": failure_code,
+            "qualifying_output": False,
+            "qualification_failure_codes": ["production_build_failed"],
+            "full_pipeline_retries": full_pipeline_retries,
+            "source_only_retries": source_only_retries,
+            "retry_scope": str(executor.get("retry_scope") or "none"),
+            "source_artifact_reuse_observed": successful_artifact_reuse,
+            "successful_artifact_reuse": successful_artifact_reuse,
+            "source_completion_count": source_coverage["completed_count"],
+            "source_failure_count": source_coverage["uncompleted_count"],
+            "source_coverage": source_coverage,
+            "build_model_call_count": _measured_model_calls(progress),
+            "model_calls_measured": _measured_model_calls(progress) is not None,
+            "adapters": adapter_evidence,
+            "query_revisions": repairs,
+            "quality_score": None,
             **_safe_error(exc),
         }
 
@@ -1565,6 +1810,22 @@ async def _measure_admin_initial_payload() -> Dict[str, Any]:
         }
 
 
+def _has_qualifying_production_output(build: Mapping[str, Any]) -> bool:
+    included = build.get("included_articles")
+    model_calls = build.get("build_model_call_count")
+    return (
+        build.get("status") == "success"
+        and build.get("production_orchestration") is True
+        and build.get("qualifying_output") is True
+        and isinstance(included, int)
+        and not isinstance(included, bool)
+        and included > 0
+        and isinstance(model_calls, int)
+        and not isinstance(model_calls, bool)
+        and model_calls > 0
+    )
+
+
 def summarize_live_source_evidence(
     builds: List[Mapping[str, Any]],
     admin_measurement: Mapping[str, Any],
@@ -1578,7 +1839,16 @@ def summarize_live_source_evidence(
         if build.get("status") == "success"
         and build.get("production_orchestration") is True
     ]
-    durations = [float(build["duration_s"]) for build in completed]
+    v2_builds = [build for build in builds if build.get("research_version") == 2]
+    status_completed_v2 = [
+        build for build in completed if build.get("research_version") == 2
+    ]
+    completed_v2 = [
+        build
+        for build in status_completed_v2
+        if _has_qualifying_production_output(build)
+    ]
+    durations = [float(build["duration_s"]) for build in completed_v2]
     version_scores = {
         version: [
             float(build["quality_score"])
@@ -1589,23 +1859,19 @@ def summarize_live_source_evidence(
     }
     completed_adapter_names = {
         str(adapter.get("source"))
-        for build in completed
+        for build in completed_v2
         for adapter in (
-            build.get("adapters")
-            if isinstance(build.get("adapters"), list)
-            else []
+            build.get("adapters") if isinstance(build.get("adapters"), list) else []
         )
         if isinstance(adapter, dict)
         and adapter.get("status") in _COMPLETED_ADAPTER_STATUSES
     }
     source_only = [
-        build
-        for build in completed
-        if int(build.get("source_only_retries") or 0) > 0
+        build for build in v2_builds if int(build.get("source_only_retries") or 0) > 0
     ]
     primary_payload_sizes = [
         int(build.get("max_primary_endpoint_bytes") or 0)
-        for build in completed
+        for build in completed_v2
         if isinstance(build.get("max_primary_endpoint_bytes"), int)
     ]
     completed_versions = {
@@ -1613,26 +1879,107 @@ def summarize_live_source_evidence(
         for build in completed
         if build.get("research_version") in {1, 2}
     }
-    # Gate 7 deliberately uses completed V2 production briefs. The current live
-    # harness runs one V1/V2 pair, so one measured V2 brief plus both observed
-    # versions is the strongest honest minimum sample available without inventing
-    # repeated live traffic.
     v2_model_call_counts = [
         int(build["build_model_call_count"])
-        for build in completed
-        if build.get("research_version") == 2
-        and isinstance(build.get("build_model_call_count"), int)
+        for build in completed_v2
+        if isinstance(build.get("build_model_call_count"), int)
         and not isinstance(build.get("build_model_call_count"), bool)
         and int(build["build_model_call_count"]) >= 0
     ]
+    completed_pair_builds: Dict[str, List[Mapping[str, Any]]] = {}
+    requested_pair_ids: set[str] = set()
+    for build in builds:
+        pair_id = build.get("pair_id")
+        version = build.get("research_version")
+        if not isinstance(pair_id, str) or version not in {1, 2}:
+            continue
+        requested_pair_ids.add(pair_id)
+        if build in completed and _has_qualifying_production_output(build):
+            completed_pair_builds.setdefault(pair_id, []).append(build)
+    completed_pair_count = sum(
+        len(pair_builds) == 2
+        and {int(build["research_version"]) for build in pair_builds} == {1, 2}
+        and len({str(build.get("scenario_id")) for build in pair_builds}) == 1
+        and len({str(build.get("sample_id")) for build in pair_builds}) == 1
+        for pair_builds in completed_pair_builds.values()
+    )
+    profiles = {
+        str(build.get("qualification_profile") or "")
+        for build in builds
+        if build.get("qualification_profile")
+    }
+    qualification_profile = profiles.pop() if len(profiles) == 1 else "unknown"
+    revision_values = {
+        str(build.get("git_revision") or "")
+        for build in builds
+        if build.get("git_revision")
+    }
+    git_revision = revision_values.pop() if len(revision_values) == 1 else None
+    source_requested = sum(
+        int((build.get("source_coverage") or {}).get("requested_count") or 0)
+        for build in v2_builds
+        if isinstance(build.get("source_coverage"), dict)
+    )
+    source_completed = sum(
+        int((build.get("source_coverage") or {}).get("completed_count") or 0)
+        for build in v2_builds
+        if isinstance(build.get("source_coverage"), dict)
+    )
+    source_uncompleted = sum(
+        int((build.get("source_coverage") or {}).get("uncompleted_count") or 0)
+        for build in v2_builds
+        if isinstance(build.get("source_coverage"), dict)
+    )
+    live_production_evidence = bool(builds) and all(
+        build.get("synthetic") is False
+        and build.get("evidence_kind") == "live-production"
+        and build.get("production_orchestration") is True
+        and build.get("orchestration")
+        == "backend.app.services.explore._run_exploration"
+        and build.get("git_dirty") is False
+        and isinstance(build.get("git_revision"), str)
+        and bool(str(build["git_revision"]).strip())
+        for build in builds
+    )
+    qualification_eligible = (
+        qualification_profile == "production"
+        and live_production_evidence
+        and len(v2_builds) >= PRODUCTION_V2_BUILD_COUNT
+        and len(completed_v2) >= PRODUCTION_V2_BUILD_COUNT
+        and len(completed_v2) == len(v2_builds)
+        and len(requested_pair_ids) >= PRODUCTION_PAIRED_BUILD_COUNT
+        and completed_pair_count >= PRODUCTION_PAIRED_BUILD_COUNT
+    )
     return {
+        "qualification_profile": qualification_profile,
+        "qualification_eligible": qualification_eligible,
+        "live_production_evidence": live_production_evidence,
+        "required_completed_v2_builds": PRODUCTION_V2_BUILD_COUNT,
+        "required_completed_pair_count": PRODUCTION_PAIRED_BUILD_COUNT,
+        "v2_builds_requested": len(v2_builds),
+        "v2_builds_status_completed": len(status_completed_v2),
+        "v2_builds_completed": len(completed_v2),
+        "v2_zero_work_builds": len(status_completed_v2) - len(completed_v2),
+        "paired_builds_requested": len(requested_pair_ids),
+        "paired_builds_completed": completed_pair_count,
+        "git_revision": git_revision,
+        "git_dirty": any(bool(build.get("git_dirty")) for build in builds),
         "builds_requested": len(builds),
         "builds_completed": len(completed),
         "adapters_requested": adapters_requested,
         "adapters_succeeded": len(completed_adapter_names),
+        "source_observations_requested": source_requested,
+        "source_observations_completed": source_completed,
+        "source_observations_uncompleted": source_uncompleted,
+        "source_completion_rate_pct": _percent(
+            source_completed,
+            source_requested,
+        ),
         "full_pipeline_retry_rate_pct": _percent(
-            sum(int(build.get("full_pipeline_retries") or 0) > 0 for build in builds),
-            len(builds),
+            sum(
+                int(build.get("full_pipeline_retries") or 0) > 0 for build in v2_builds
+            ),
+            len(v2_builds),
         ),
         "v2_full_pipeline_retry_count": sum(
             int(build.get("full_pipeline_retries") or 0)
@@ -1640,8 +1987,7 @@ def summarize_live_source_evidence(
             if build.get("research_version") == 2
         ),
         "source_only_retry_count": sum(
-            int(build.get("source_only_retries") or 0)
-            for build in completed
+            int(build.get("source_only_retries") or 0) for build in v2_builds
         ),
         "source_artifact_reuse_rate_pct": _percent(
             sum(
@@ -1673,17 +2019,26 @@ def summarize_live_source_evidence(
             else None
         ),
         "max_primary_endpoint_bytes": (
-            max(primary_payload_sizes)
-            if primary_payload_sizes
-            else None
+            max(primary_payload_sizes) if primary_payload_sizes else None
         ),
         "v1_quality_score": _mean(version_scores[1]),
         "v2_quality_score": _mean(version_scores[2]),
     }
 
 
-async def _run_live_sources(source_names: List[str]) -> Dict[str, Any]:
+async def _run_live_sources(
+    source_names: List[str],
+    *,
+    qualification_profile: str = "production",
+    v2_build_count: int | None = None,
+    paired_build_count: int | None = None,
+) -> Dict[str, Any]:
     started_at = _timestamp()
+    v2_count, pair_count = _resolve_live_source_counts(
+        qualification_profile=qualification_profile,
+        v2_build_count=v2_build_count,
+        paired_build_count=paired_build_count,
+    )
     source_state = _require_clean_source("live-sources")
     forbidden = sorted(set(source_names) & PRIVATE_SOURCE_NAMES)
     if forbidden:
@@ -1702,18 +2057,43 @@ async def _run_live_sources(source_names: List[str]) -> Dict[str, Any]:
     if missing:
         raise ValueError(f"Unknown public source adapter(s): {', '.join(missing)}")
 
+    matrix = _live_source_build_matrix(
+        load_live_source_scenarios(),
+        v2_build_count=v2_count,
+        paired_build_count=pair_count,
+    )
     with _isolated_runtime():
-        builds = [
-            await _run_production_build(
-                research_version=version,
-                source_names=source_names,
+        builds = []
+        for spec in matrix:
+            builds.append(
+                await _run_production_build(
+                    research_version=spec.research_version,
+                    source_names=source_names,
+                    scenario_id=spec.scenario.id,
+                    sample_id=spec.sample_id,
+                    pair_id=spec.pair_id,
+                    source_state=source_state,
+                    synthetic=False,
+                    qualification_profile=qualification_profile,
+                    statement=spec.scenario.statement,
+                    target_items=spec.scenario.target_items,
+                    candidate_limit=spec.scenario.candidate_limit,
+                    topic_prefix=f"live-{spec.sample_id}",
+                )
             )
-            for version in (1, 2)
-        ]
         admin_measurement = await _measure_admin_initial_payload()
     report = {
         "benchmark_version": REPORT_VERSION,
         "mode": "live-sources",
+        "qualification": {
+            "profile": qualification_profile,
+            "qualification_eligible_profile": (qualification_profile == "production"),
+            "minimum_completed_v2_builds": PRODUCTION_V2_BUILD_COUNT,
+            "minimum_completed_pair_count": PRODUCTION_PAIRED_BUILD_COUNT,
+            "planned_v2_builds": v2_count,
+            "planned_pair_count": pair_count,
+            "serial_execution": True,
+        },
         "summary": summarize_live_source_evidence(
             builds,
             admin_measurement,
@@ -1729,6 +2109,10 @@ async def _run_live_sources(source_names: List[str]) -> Dict[str, Any]:
         source_state=source_state,
         execution_kind="live-sources-production-build",
     )
+    report["provenance"]["qualification_profile"] = qualification_profile
+    report["provenance"]["qualification_eligible"] = report["summary"][
+        "qualification_eligible"
+    ]
     return report
 
 
@@ -1743,8 +2127,10 @@ def run_benchmark_suite(mode: str = "offline") -> Dict[str, Any]:
     raise ValueError(f"Unsupported benchmark mode: {mode}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Morning Dispatch Agentic 0.2 benchmark")
+def _benchmark_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Morning Dispatch Agentic 0.2 benchmark"
+    )
     parser.add_argument(
         "--mode",
         choices=("offline", "live-inference", "live-sources"),
@@ -1765,7 +2151,48 @@ def main() -> None:
         default=",".join(DEFAULT_PUBLIC_LIVE_SOURCES),
         help="Comma-separated public adapters for live-sources mode",
     )
+    parser.add_argument(
+        "--live-source-profile",
+        choices=("production", "smoke"),
+        default="production",
+        help=(
+            "Qualification matrix size for live-sources mode. Production requires "
+            "at least 20 V2 builds and 3 paired baselines; smoke is bounded and "
+            "never qualification-eligible."
+        ),
+    )
+    parser.add_argument(
+        "--v2-build-count",
+        type=int,
+        help="Override the number of V2 live-source builds within profile bounds",
+    )
+    parser.add_argument(
+        "--paired-build-count",
+        type=int,
+        help="Override the number of paired V1/V2 baselines within profile bounds",
+    )
+    return parser
+
+
+def main() -> None:
+    parser = _benchmark_parser()
     args = parser.parse_args()
+    default_filename = f"benchmark_{args.mode.replace('-', '_')}.json"
+    if args.mode == "live-sources" and args.live_source_profile == "smoke":
+        default_filename = "benchmark_live_sources_smoke.json"
+    output = args.output or (args.evidence_dir / default_filename)
+    canonical_live_output = (
+        args.evidence_dir / "benchmark_live_sources.json"
+    ).resolve()
+    if (
+        args.mode == "live-sources"
+        and args.live_source_profile == "smoke"
+        and output.resolve() == canonical_live_output
+    ):
+        parser.error(
+            "smoke evidence cannot overwrite the canonical production "
+            "live-source report"
+        )
     scenarios = load_benchmark_scenarios()
     if args.mode == "offline":
         report = asyncio.run(_run_offline(scenarios))
@@ -1773,16 +2200,20 @@ def main() -> None:
         report = asyncio.run(_run_live_inference(scenarios))
     else:
         source_names = [
-            value.strip()
-            for value in args.sources.split(",")
-            if value.strip()
+            value.strip() for value in args.sources.split(",") if value.strip()
         ]
-        report = asyncio.run(_run_live_sources(source_names))
+        try:
+            report = asyncio.run(
+                _run_live_sources(
+                    source_names,
+                    qualification_profile=args.live_source_profile,
+                    v2_build_count=args.v2_build_count,
+                    paired_build_count=args.paired_build_count,
+                )
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
 
-    output = args.output or (
-        args.evidence_dir
-        / f"benchmark_{args.mode.replace('-', '_')}.json"
-    )
     _atomic_write_json(output, report)
     print(f"Benchmark completed: {args.mode}")
     print(f"Report: {output}")
