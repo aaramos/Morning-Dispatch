@@ -349,7 +349,7 @@ def _activate_strategy(
             "previous_version_id": active_id,
             "strategy": asdict(target),
         }
-    activated = activate_strategy_version(topic_id, version_id)
+    activated = activate_strategy_version(topic_id, version_id, reason=reason)
     if activated is None or activated.version_id != version_id:
         raise HTTPException(status_code=409, detail="Strategy activation did not complete")
     return {

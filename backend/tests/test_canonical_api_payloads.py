@@ -15,6 +15,7 @@ from backend.agents.research.types import (
 )
 from backend.app.core.config import Settings, get_settings, reset_settings_cache
 from backend.app.db import database
+from backend.app.db.core import connect
 from backend.app.db.explorations import append_exploration_event, list_exploration_events
 from backend.app.db.research import (
     create_research_session,
@@ -232,6 +233,19 @@ def test_strategy_activation_is_explicit_and_conflict_safe() -> None:
     assert activated.status_code == 200
     assert activated.json()["strategy"]["version_id"] == first.version_id
     assert get_active_strategy_version(topic_id).version_id == first.version_id
+    with connect() as connection:
+        activation_event = connection.execute(
+            """
+            SELECT reason
+            FROM strategy_activation_events
+            WHERE topic_id = ?
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (topic_id,),
+        ).fetchone()
+    assert activation_event is not None
+    assert activation_event["reason"] == "Operator-selected rollback"
 
 
 def test_admin_library_is_searchable_paginated_and_under_150kb() -> None:
