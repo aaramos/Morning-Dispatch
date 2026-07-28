@@ -80,6 +80,23 @@ _FAILED_ADAPTER_STATUSES = {"failed", "timed_out", "error", "skipped"}
 _LIVE_HN_RECOVERY_SCENARIO = "live_hn_recovery_drill"
 _LIVE_HN_FAULT_TYPE = "live_candidate_starvation"
 _LIVE_HN_FAULT_SCOPE = "initial_discovery_hacker_news"
+_LIBRARIAN_STRUCTURAL_ISSUES = {
+    "payload_not_object",
+    "top_level_fields",
+    "items_not_array",
+    "item_count",
+    "item_not_object",
+    "item_fields",
+    "id_not_string",
+    "title",
+    "summary",
+    "keywords",
+    "content_type",
+    "id_order",
+    "parse_error",
+    "schema_error",
+    "invalid_response",
+}
 
 
 @dataclass(frozen=True)
@@ -2372,6 +2389,74 @@ def _measured_model_calls(progress: Mapping[str, Any]) -> int | None:
     return max(0, used)
 
 
+def _sanitized_librarian_inference_diagnostics(
+    inference_run_id: str,
+) -> List[Dict[str, Any]]:
+    from backend.app.db import database
+
+    summary = database.inference_metrics_summary(limit=5000)
+    recent = summary.get("recent")
+    if not isinstance(recent, list):
+        return []
+    diagnostics: List[Dict[str, Any]] = []
+    for row in reversed(recent):
+        if (
+            not isinstance(row, dict)
+            or row.get("run_id") != inference_run_id
+            or row.get("route_name") != "librarian"
+        ):
+            continue
+        detail = str(row.get("error_detail") or "")
+        if detail.startswith("Librarian response schema issue: "):
+            candidate_issue = detail.removeprefix(
+                "Librarian response schema issue: "
+            )
+        elif detail.startswith("Librarian inference failed ("):
+            candidate_issue = detail.removeprefix(
+                "Librarian inference failed ("
+            ).removesuffix(")")
+        else:
+            candidate_issue = ""
+        structural_issue = (
+            candidate_issue
+            if candidate_issue in _LIBRARIAN_STRUCTURAL_ISSUES
+            else None
+        )
+        diagnostics.append(
+            {
+                "article_id": _safe_identifier(
+                    row.get("article_id"),
+                    "librarian-call",
+                ),
+                "status": _safe_identifier(
+                    row.get("status"),
+                    "unknown",
+                ),
+                "schema_valid": bool(row.get("schema_valid")),
+                "prompt_tokens": (
+                    int(row["prompt_tokens"])
+                    if isinstance(row.get("prompt_tokens"), int)
+                    and not isinstance(row.get("prompt_tokens"), bool)
+                    else None
+                ),
+                "completion_tokens": (
+                    int(row["completion_tokens"])
+                    if isinstance(row.get("completion_tokens"), int)
+                    and not isinstance(row.get("completion_tokens"), bool)
+                    else None
+                ),
+                "total_ms": (
+                    int(row["total_ms"])
+                    if isinstance(row.get("total_ms"), int)
+                    and not isinstance(row.get("total_ms"), bool)
+                    else None
+                ),
+                "structural_issue": structural_issue,
+            }
+        )
+    return diagnostics
+
+
 async def _run_production_build(
     *,
     research_version: int,
@@ -2763,6 +2848,11 @@ async def _run_production_build(
             and item.get("source_artifact_reuse_observed") is True
             for item in repairs
         )
+        inference_metrics = database.inference_token_summary(exploration_id)
+        inference_metric_calls = int(
+            inference_metrics.get("model_call_count") or 0
+        )
+        budget_model_calls = _measured_model_calls(progress)
         return {
             **build_identity,
             **(
@@ -2789,8 +2879,34 @@ async def _run_production_build(
             "source_completion_count": source_coverage["completed_count"],
             "source_failure_count": source_coverage["uncompleted_count"],
             "source_coverage": source_coverage,
-            "build_model_call_count": _measured_model_calls(progress),
-            "model_calls_measured": _measured_model_calls(progress) is not None,
+            "build_model_call_count": budget_model_calls,
+            "model_calls_measured": budget_model_calls is not None,
+            "inference_metric_coverage": {
+                "instrumented_call_count": inference_metric_calls,
+                "budgeted_physical_call_count": budget_model_calls,
+                "uninstrumented_call_gap": (
+                    max(0, budget_model_calls - inference_metric_calls)
+                    if budget_model_calls is not None
+                    else None
+                ),
+                "model_success_count": int(
+                    inference_metrics.get("model_success_count") or 0
+                ),
+                "model_failure_count": int(
+                    inference_metrics.get("model_failure_count") or 0
+                ),
+                "prompt_tokens": int(
+                    inference_metrics.get("prompt_tokens") or 0
+                ),
+                "completion_tokens": int(
+                    inference_metrics.get("completion_tokens") or 0
+                ),
+            },
+            "librarian_inference_diagnostics": (
+                _sanitized_librarian_inference_diagnostics(
+                    exploration_id
+                )
+            ),
             "adapters": adapter_evidence,
             "query_revisions": repairs,
             "source_retry_evidence": source_retry_evidence,
@@ -3129,12 +3245,111 @@ def summarize_live_source_evidence(
     }
 
 
+def _live_source_report(
+    *,
+    source_names: List[str],
+    qualification_profile: str,
+    v2_count: int,
+    pair_count: int,
+    planned_build_count: int,
+    builds: List[Mapping[str, Any]],
+    admin_measurement: Mapping[str, Any],
+    started_at: str,
+    source_state: Mapping[str, Any],
+    partial: bool,
+    halted_on_failure: bool,
+) -> Dict[str, Any]:
+    summary = summarize_live_source_evidence(
+        builds,
+        admin_measurement,
+        adapters_requested=len(source_names),
+        configured_sources=source_names,
+    )
+    if partial:
+        summary["qualification_eligible"] = False
+    report: Dict[str, Any] = {
+        "benchmark_version": REPORT_VERSION,
+        "mode": "live-sources",
+        "partial": partial,
+        "configured_sources": list(source_names),
+        "qualification": {
+            "profile": qualification_profile,
+            "qualification_eligible_profile": (
+                qualification_profile == "production"
+            ),
+            "minimum_completed_v2_builds": PRODUCTION_V2_BUILD_COUNT,
+            "minimum_completed_pair_count": PRODUCTION_PAIRED_BUILD_COUNT,
+            "planned_v2_builds": v2_count,
+            "planned_pair_count": pair_count,
+            "serial_execution": True,
+        },
+        "checkpoint": {
+            "completed_build_records": len(builds),
+            "planned_build_records": planned_build_count,
+            "halted_on_failure": halted_on_failure,
+            "qualification_eligible": False if partial else bool(
+                summary.get("qualification_eligible")
+            ),
+        },
+        "summary": summary,
+        "builds": list(builds),
+        "admin_payload": dict(admin_measurement),
+    }
+    report["provenance"] = _provenance(
+        mode="live-sources",
+        synthetic=False,
+        started_at=started_at,
+        source_state=source_state,
+        execution_kind=(
+            "live-sources-partial-checkpoint"
+            if partial
+            else "live-sources-production-build"
+        ),
+    )
+    report["provenance"]["qualification_profile"] = qualification_profile
+    report["provenance"]["qualification_eligible"] = (
+        False
+        if partial
+        else bool(summary.get("qualification_eligible"))
+    )
+    return report
+
+
+def _partial_report_path(output: Path) -> Path:
+    suffix = output.suffix or ".json"
+    return output.with_name(f"{output.stem}.partial{suffix}")
+
+
+def _live_build_irrevocably_failed(
+    build: Mapping[str, Any],
+    configured_sources: Iterable[str],
+) -> bool:
+    if not _has_qualifying_production_output(build):
+        return True
+    if build.get("research_version") != 2:
+        return False
+    full_retries = build.get("full_pipeline_retries")
+    if (
+        isinstance(full_retries, bool)
+        or not isinstance(full_retries, int)
+        or full_retries != 0
+    ):
+        return True
+    if build.get("required_source_recovery") is True:
+        return not _derive_required_source_recovery_success(
+            build,
+            configured_sources,
+        )
+    return False
+
+
 async def _run_live_sources(
     source_names: List[str],
     *,
     qualification_profile: str = "production",
     v2_build_count: int | None = None,
     paired_build_count: int | None = None,
+    partial_output: Path | None = None,
 ) -> Dict[str, Any]:
     started_at = _timestamp()
     v2_count, pair_count = _resolve_live_source_counts(
@@ -3165,74 +3380,82 @@ async def _run_live_sources(
         v2_build_count=v2_count,
         paired_build_count=pair_count,
     )
-    with _isolated_runtime():
-        builds = []
-        for spec in matrix:
-            builds.append(
-                await _run_production_build(
-                    research_version=spec.research_version,
-                    source_names=source_names,
-                    scenario_id=spec.scenario.id,
-                    sample_id=spec.sample_id,
-                    pair_id=spec.pair_id,
-                    source_state=source_state,
-                    synthetic=False,
-                    qualification_profile=qualification_profile,
-                    required_source_recovery=(spec.scenario.required_source_recovery),
-                    required_source_min_items=(
-                        spec.scenario.required_source_min_items
-                    ),
-                    statement=spec.scenario.statement,
-                    source_queries_override={
-                        source: [
-                            (
-                                spec.scenario.hacker_news_query
-                                if source == "hacker_news"
-                                else spec.scenario.statement
-                            )
-                        ]
-                        for source in source_names
-                    },
-                    target_items=spec.scenario.target_items,
-                    candidate_limit=spec.scenario.candidate_limit,
-                    topic_prefix=f"live-{spec.sample_id}",
-                )
-            )
-        admin_measurement = await _measure_admin_initial_payload()
-    report = {
-        "benchmark_version": REPORT_VERSION,
-        "mode": "live-sources",
-        "configured_sources": list(source_names),
-        "qualification": {
-            "profile": qualification_profile,
-            "qualification_eligible_profile": (qualification_profile == "production"),
-            "minimum_completed_v2_builds": PRODUCTION_V2_BUILD_COUNT,
-            "minimum_completed_pair_count": PRODUCTION_PAIRED_BUILD_COUNT,
-            "planned_v2_builds": v2_count,
-            "planned_pair_count": pair_count,
-            "serial_execution": True,
-        },
-        "summary": summarize_live_source_evidence(
-            builds,
-            admin_measurement,
-            adapters_requested=len(source_names),
-            configured_sources=source_names,
-        ),
-        "builds": builds,
-        "admin_payload": admin_measurement,
+    admin_not_measured = {
+        "endpoint": "/api/admin/status",
+        "status": "not_measured",
+        "bytes": None,
+        "duration_s": 0.0,
+        "reason_code": "matrix_incomplete",
     }
-    report["provenance"] = _provenance(
-        mode="live-sources",
-        synthetic=False,
+    with _isolated_runtime():
+        builds: List[Mapping[str, Any]] = []
+        for spec in matrix:
+            build = await _run_production_build(
+                research_version=spec.research_version,
+                source_names=source_names,
+                scenario_id=spec.scenario.id,
+                sample_id=spec.sample_id,
+                pair_id=spec.pair_id,
+                source_state=source_state,
+                synthetic=False,
+                qualification_profile=qualification_profile,
+                required_source_recovery=(
+                    spec.scenario.required_source_recovery
+                ),
+                required_source_min_items=(
+                    spec.scenario.required_source_min_items
+                ),
+                statement=spec.scenario.statement,
+                source_queries_override={
+                    source: [
+                        (
+                            spec.scenario.hacker_news_query
+                            if source == "hacker_news"
+                            else spec.scenario.statement
+                        )
+                    ]
+                    for source in source_names
+                },
+                target_items=spec.scenario.target_items,
+                candidate_limit=spec.scenario.candidate_limit,
+                topic_prefix=f"live-{spec.sample_id}",
+            )
+            builds.append(build)
+            failed = _live_build_irrevocably_failed(
+                build,
+                source_names,
+            )
+            checkpoint = _live_source_report(
+                source_names=source_names,
+                qualification_profile=qualification_profile,
+                v2_count=v2_count,
+                pair_count=pair_count,
+                planned_build_count=len(matrix),
+                builds=builds,
+                admin_measurement=admin_not_measured,
+                started_at=started_at,
+                source_state=source_state,
+                partial=True,
+                halted_on_failure=failed,
+            )
+            if partial_output is not None:
+                _atomic_write_json(partial_output, checkpoint)
+            if failed:
+                return checkpoint
+        admin_measurement = await _measure_admin_initial_payload()
+    return _live_source_report(
+        source_names=source_names,
+        qualification_profile=qualification_profile,
+        v2_count=v2_count,
+        pair_count=pair_count,
+        planned_build_count=len(matrix),
+        builds=builds,
+        admin_measurement=admin_measurement,
         started_at=started_at,
         source_state=source_state,
-        execution_kind="live-sources-production-build",
+        partial=False,
+        halted_on_failure=False,
     )
-    report["provenance"]["qualification_profile"] = qualification_profile
-    report["provenance"]["qualification_eligible"] = report["summary"][
-        "qualification_eligible"
-    ]
-    return report
 
 
 def run_benchmark_suite(mode: str = "offline") -> Dict[str, Any]:
@@ -3328,12 +3551,22 @@ def main() -> None:
                     qualification_profile=args.live_source_profile,
                     v2_build_count=args.v2_build_count,
                     paired_build_count=args.paired_build_count,
+                    partial_output=_partial_report_path(output),
                 )
             )
         except ValueError as exc:
             parser.error(str(exc))
 
+    if args.mode == "live-sources" and report.get("partial") is True:
+        partial_path = _partial_report_path(output)
+        print("Benchmark halted after the first failed production build.")
+        print(f"Partial report: {partial_path}")
+        print(json.dumps(report["summary"], indent=2))
+        raise SystemExit(1)
+
     _atomic_write_json(output, report)
+    if args.mode == "live-sources":
+        _partial_report_path(output).unlink(missing_ok=True)
     print(f"Benchmark completed: {args.mode}")
     print(f"Report: {output}")
     print(json.dumps(report["summary"], indent=2))

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -1162,6 +1164,303 @@ def test_atomic_report_write_replaces_destination_without_temp_files(tmp_path):
 
     assert json.loads(output.read_text(encoding="utf-8")) == {"complete": True}
     assert not any(path.suffix == ".tmp" for path in tmp_path.iterdir())
+
+
+def test_live_sources_checkpoints_each_build_and_stops_on_first_failure(
+    monkeypatch,
+    tmp_path,
+):
+    scenarios = load_live_source_scenarios()[:3]
+    matrix = [
+        benchmark.LiveSourceBuildSpec(
+            research_version=2,
+            scenario=scenario,
+            sample_id=f"{scenario.id}-sample-01",
+            pair_id=None,
+        )
+        for scenario in scenarios
+    ]
+    success = _observed_live_build(
+        version=2,
+        sample_id=matrix[0].sample_id,
+        pair_id=None,
+        duration_s=10.0,
+        model_calls=2,
+        quality_score=0.8,
+    )
+    failure = _observed_live_build(
+        version=2,
+        sample_id=matrix[1].sample_id,
+        pair_id=None,
+        duration_s=12.0,
+        model_calls=2,
+        quality_score=0.0,
+    )
+    failure.update(
+        status="failed",
+        qualifying_output=False,
+        qualification_failure_codes=["production_build_failed"],
+        failure_stage="librarian",
+        failure_code="invalid_response",
+    )
+    builds = iter((success, failure))
+    calls = 0
+    checkpoint_writes = 0
+
+    async def fake_build(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return next(builds)
+
+    async def must_not_measure_admin():
+        raise AssertionError("failed matrix must not continue to admin")
+
+    monkeypatch.setattr(
+        benchmark,
+        "_require_clean_source",
+        lambda _mode: {
+            "git_revision": "revision-under-test",
+            "git_dirty": False,
+        },
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "_live_source_build_matrix",
+        lambda *_args, **_kwargs: matrix,
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "_isolated_runtime",
+        lambda: nullcontext(tmp_path),
+    )
+    monkeypatch.setattr(benchmark, "_run_production_build", fake_build)
+    monkeypatch.setattr(
+        benchmark,
+        "_measure_admin_initial_payload",
+        must_not_measure_admin,
+    )
+    partial_output = tmp_path / "benchmark_live_sources.partial.json"
+    original_atomic_write = benchmark._atomic_write_json
+
+    def counted_atomic_write(path, payload):
+        nonlocal checkpoint_writes
+        checkpoint_writes += 1
+        original_atomic_write(path, payload)
+
+    monkeypatch.setattr(
+        benchmark,
+        "_atomic_write_json",
+        counted_atomic_write,
+    )
+
+    report = asyncio.run(
+        benchmark._run_live_sources(
+            ["google_news", "hacker_news"],
+            qualification_profile="smoke",
+            v2_build_count=2,
+            paired_build_count=0,
+            partial_output=partial_output,
+        )
+    )
+
+    persisted = json.loads(partial_output.read_text(encoding="utf-8"))
+    assert calls == 2
+    assert checkpoint_writes == 2
+    assert report == persisted
+    assert report["partial"] is True
+    assert report["checkpoint"] == {
+        "completed_build_records": 2,
+        "planned_build_records": 3,
+        "halted_on_failure": True,
+        "qualification_eligible": False,
+    }
+    assert report["summary"]["qualification_eligible"] is False
+    assert report["provenance"]["qualification_eligible"] is False
+    assert report["admin_payload"]["status"] == "not_measured"
+    assert [build["status"] for build in report["builds"]] == [
+        "success",
+        "failed",
+    ]
+
+
+def test_partial_report_path_is_noncanonical():
+    canonical = (
+        benchmark.DEFAULT_EVIDENCE_DIR
+        / "benchmark_live_sources.json"
+    )
+
+    assert benchmark._partial_report_path(canonical) == (
+        benchmark.DEFAULT_EVIDENCE_DIR
+        / "benchmark_live_sources.partial.json"
+    )
+
+
+def test_v2_full_retry_and_invalid_recovery_are_irrevocable():
+    full_retry = _observed_live_build(
+        version=2,
+        sample_id="full-retry",
+        pair_id=None,
+        duration_s=10.0,
+        model_calls=3,
+        quality_score=0.8,
+        full_pipeline_retries=1,
+    )
+    recovery = _valid_required_recovery_build()
+    recovery["recovery_fault_injection"]["active"] = False
+
+    assert benchmark._live_build_irrevocably_failed(
+        full_retry,
+        ["google_news", "hacker_news"],
+    )
+    assert benchmark._live_build_irrevocably_failed(
+        recovery,
+        ["google_news", "hacker_news"],
+    )
+    assert not benchmark._live_build_irrevocably_failed(
+        _valid_required_recovery_build(),
+        ["google_news", "hacker_news"],
+    )
+
+
+def test_partial_cli_exits_nonzero_without_overwriting_canonical(
+    monkeypatch,
+    tmp_path,
+):
+    canonical = tmp_path / "benchmark_live_sources.json"
+    canonical.write_text('{"canonical": "preserved"}\n', encoding="utf-8")
+
+    async def fake_run(_sources, **kwargs):
+        report = {
+            "partial": True,
+            "summary": {"qualification_eligible": False},
+        }
+        benchmark._atomic_write_json(kwargs["partial_output"], report)
+        return report
+
+    monkeypatch.setattr(benchmark, "_run_live_sources", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_agentic_v2.py",
+            "--mode",
+            "live-sources",
+            "--live-source-profile",
+            "smoke",
+            "--output",
+            str(canonical),
+        ],
+    )
+
+    with pytest.raises(SystemExit) as error:
+        benchmark.main()
+
+    assert error.value.code == 1
+    assert json.loads(canonical.read_text(encoding="utf-8")) == {
+        "canonical": "preserved"
+    }
+    assert benchmark._partial_report_path(canonical).exists()
+
+
+def test_successful_cli_publishes_canonical_before_removing_checkpoint(
+    monkeypatch,
+    tmp_path,
+):
+    canonical = tmp_path / "benchmark_live_sources.json"
+    partial = benchmark._partial_report_path(canonical)
+    partial.write_text('{"partial": true}\n', encoding="utf-8")
+    observed_partial_during_publish = False
+
+    async def fake_run(_sources, **_kwargs):
+        return {
+            "partial": False,
+            "summary": {"qualification_eligible": True},
+        }
+
+    original_atomic_write = benchmark._atomic_write_json
+
+    def observed_atomic_write(path, payload):
+        nonlocal observed_partial_during_publish
+        if path == canonical:
+            observed_partial_during_publish = partial.exists()
+        original_atomic_write(path, payload)
+
+    monkeypatch.setattr(benchmark, "_run_live_sources", fake_run)
+    monkeypatch.setattr(
+        benchmark,
+        "_atomic_write_json",
+        observed_atomic_write,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_agentic_v2.py",
+            "--mode",
+            "live-sources",
+            "--live-source-profile",
+            "smoke",
+            "--output",
+            str(canonical),
+        ],
+    )
+
+    benchmark.main()
+
+    assert observed_partial_during_publish is True
+    assert json.loads(canonical.read_text(encoding="utf-8"))["partial"] is False
+    assert not partial.exists()
+
+
+def test_librarian_diagnostics_are_bounded_and_do_not_expose_error_text(
+    monkeypatch,
+):
+    from backend.app.db import database
+
+    monkeypatch.setattr(
+        database,
+        "inference_metrics_summary",
+        lambda **_kwargs: {
+            "recent": [
+                {
+                    "run_id": "run-1",
+                    "route_name": "librarian",
+                    "article_id": "librarian-batch-1-attempt-1",
+                    "status": "schema_error",
+                    "schema_valid": 0,
+                    "prompt_tokens": 500,
+                    "completion_tokens": 1440,
+                    "total_ms": 100,
+                    "error_detail": (
+                        "Librarian response schema issue: "
+                        "sk-proj-must-not-leak"
+                    ),
+                },
+                {
+                    "run_id": "another-run",
+                    "route_name": "librarian",
+                    "error_detail": "unrelated",
+                },
+            ]
+        },
+    )
+
+    diagnostics = benchmark._sanitized_librarian_inference_diagnostics(
+        "run-1"
+    )
+
+    assert diagnostics == [
+        {
+            "article_id": "librarian-batch-1-attempt-1",
+            "status": "schema_error",
+            "schema_valid": False,
+            "prompt_tokens": 500,
+            "completion_tokens": 1440,
+            "total_ms": 100,
+            "structural_issue": None,
+        }
+    ]
+    assert "must-not-leak" not in json.dumps(diagnostics)
 
 
 def test_live_evidence_refuses_dirty_source(monkeypatch):

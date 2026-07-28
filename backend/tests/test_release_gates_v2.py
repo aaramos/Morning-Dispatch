@@ -452,6 +452,22 @@ def test_release_gates_passing_metrics():
     assert len(failures) == 0
 
 
+def test_release_gate_rejects_partial_live_source_checkpoint():
+    reports = _cutover_reports(
+        datetime(2026, 7, 27, 12, 0, tzinfo=UTC)
+    )
+    reports["live-sources"]["partial"] = True
+    reports["live-sources"]["summary"]["qualification_eligible"] = False
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any(
+        "partial checkpoints cannot qualify" in failure
+        for failure in failures
+    )
+
+
 def test_release_gates_failing_metrics():
     reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
     reports["offline"]["summary"]["canned_calls"] = 1

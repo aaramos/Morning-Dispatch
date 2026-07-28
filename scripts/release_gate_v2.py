@@ -338,6 +338,10 @@ def _load_report(
         failures.append(f"Gate 12: {path.name} must contain a JSON object")
         return None
     report: Dict[str, Any] = raw_report
+    if report.get("partial") is True:
+        failures.append(
+            f"Gate 12: {path.name} is a non-qualifying partial checkpoint"
+        )
     if report.get("mode") != mode:
         failures.append(f"Gate 12: {path.name} declares mode {report.get('mode')!r}")
     if report.get("benchmark_version") != REPORT_VERSION:
@@ -523,6 +527,10 @@ def _validate_live_source_evidence(
     report: Mapping[str, Any],
     failures: list[str],
 ) -> None:
+    if report.get("partial") is True:
+        failures.append(
+            "Gate 12: live-sources partial checkpoints cannot qualify"
+        )
     builds = report.get("builds")
     admin_measurement = report.get("admin_payload")
     if not isinstance(builds, list) or not builds:
@@ -1669,6 +1677,10 @@ def check_release_gates(
 ) -> tuple[bool, list[str]]:
     """Validate the twelve approved production gates from measured evidence."""
     failures = check_offline_qualification(reports["offline"])
+    if reports["live-sources"].get("partial") is True:
+        failures.append(
+            "Gate 12: live-sources partial checkpoints cannot qualify"
+        )
     offline = reports["offline"].get("summary")
     inference = reports["live-inference"].get("summary")
     sources = reports["live-sources"].get("summary")
