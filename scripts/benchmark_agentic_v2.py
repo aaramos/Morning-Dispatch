@@ -1756,6 +1756,7 @@ async def _run_production_build(
     synthetic: bool = False,
     qualification_profile: str = "production",
     required_source_recovery: bool = False,
+    required_source_min_items: Mapping[str, int] | None = None,
     statement: str = "Current open-source AI agent research",
     profile_override: Mapping[str, Any] | None = None,
     source_queries_override: Mapping[str, Iterable[str]] | None = None,
@@ -1793,10 +1794,21 @@ async def _run_production_build(
     override = dict(profile_override or {})
     override_content_limits = dict(override.get("content_limits") or {})
     minimum_items = dict(override_content_limits.get("min_items") or {})
-    if required_source_recovery:
-        minimum_items["hacker_news"] = max(
-            1,
-            int(minimum_items.get("hacker_news") or 0),
+    requested_minimum_items = {
+        str(source): max(0, int(value))
+        for source, value in dict(required_source_min_items or {}).items()
+        if source_selection.get(str(source)) is True
+    }
+    if (
+        required_source_recovery
+        and source_selection.get("hacker_news") is True
+        and "hacker_news" not in requested_minimum_items
+    ):
+        requested_minimum_items["hacker_news"] = 1
+    for source, minimum in requested_minimum_items.items():
+        minimum_items[source] = max(
+            minimum,
+            int(minimum_items.get(source) or 0),
         )
     profile = TopicProfile.from_dict(
         {
@@ -1829,6 +1841,7 @@ async def _run_production_build(
         "negative_constraints": list(profile.negative_constraints),
         "requested_sources": [dict(item) for item in profile.requested_sources],
         "lane_priorities": dict(lane_priorities),
+        "required_source_min_items": dict(sorted(minimum_items.items())),
     }
     build_identity.update(
         {
@@ -1836,6 +1849,7 @@ async def _run_production_build(
             "target_items": max(1, int(target_items)),
             "candidate_limit": max(1, int(candidate_limit)),
             "lookback_hours": max(1, int(lookback_hours)),
+            "required_source_min_items": dict(sorted(minimum_items.items())),
             "constraint_profile_sha256": _sha256_json(constraint_profile),
         }
     )
@@ -2512,6 +2526,9 @@ async def _run_live_sources(
                     synthetic=False,
                     qualification_profile=qualification_profile,
                     required_source_recovery=(spec.scenario.required_source_recovery),
+                    required_source_min_items=(
+                        spec.scenario.required_source_min_items
+                    ),
                     statement=spec.scenario.statement,
                     source_queries_override={
                         source: [

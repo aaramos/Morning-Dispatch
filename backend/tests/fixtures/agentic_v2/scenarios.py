@@ -34,6 +34,7 @@ class LiveSourceScenario:
     target_items: int = 3
     candidate_limit: int = 8
     required_source_recovery: bool = False
+    required_source_min_items: Dict[str, int] = field(default_factory=dict)
 
 
 def _fixture_items(
@@ -262,8 +263,9 @@ LIVE_SOURCE_SCENARIOS: tuple[LiveSourceScenario, ...] = (
         id="live_hn_recovery_drill",
         statement="Current open-source AI agent framework releases and evaluations",
         hacker_news_query=("autonomous pull request remediation benchmark failures"),
-        target_items=2,
+        target_items=3,
         required_source_recovery=True,
+        required_source_min_items={"hacker_news": 2},
     ),
 )
 

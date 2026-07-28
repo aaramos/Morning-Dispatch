@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from backend.app.services.source_retry import plan_source_only_retry
 from backend.tests.fixtures.agentic_v2.scenarios import (
     load_benchmark_scenarios,
     load_live_source_scenarios,
@@ -153,6 +154,11 @@ def test_live_source_production_matrix_has_20_v2_builds_and_only_3_v1_pairs():
         for scenario in scenarios
         if not scenario.required_source_recovery
     )
+    assert all(
+        scenario.required_source_min_items == {}
+        for scenario in scenarios
+        if not scenario.required_source_recovery
+    )
     assert all(scenario.candidate_limit == 8 for scenario in scenarios)
     assert {
         scenario.hacker_news_query
@@ -182,7 +188,10 @@ def test_live_source_production_matrix_has_20_v2_builds_and_only_3_v1_pairs():
     assert recovery_drills[0].scenario.statement == (
         "Current open-source AI agent framework releases and evaluations"
     )
-    assert recovery_drills[0].scenario.target_items == 2
+    assert recovery_drills[0].scenario.target_items == 3
+    assert recovery_drills[0].scenario.required_source_min_items == {
+        "hacker_news": 2
+    }
     paired = {item.pair_id for item in matrix if item.pair_id is not None}
     assert len(paired) == 3
     for pair_id in paired:
@@ -211,6 +220,35 @@ def test_live_source_smoke_profile_is_bounded():
             v2_build_count=19,
             paired_build_count=3,
         )
+
+
+def test_recovery_drill_floor_makes_one_hn_item_retry_eligible():
+    plan = plan_source_only_retry(
+        lane_priorities={
+            "google_news": "preferred",
+            "hacker_news": "required",
+        },
+        source_statuses={
+            "google_news": ("completed", 8),
+            "hacker_news": ("completed", 1),
+        },
+        source_floors={"google_news": 0, "hacker_news": 2},
+        total_target_met=True,
+    )
+
+    assert plan.retry_sources == ("hacker_news",)
+    assert plan.retry_eligibility == (
+        {
+            "source": "hacker_news",
+            "lane_priority": "required",
+            "required_floor": 2,
+            "measured_count": 1,
+            "status": "completed",
+            "trigger": "required_floor_unsatisfied",
+            "eligible": True,
+            "reason_code": "required_floor_unsatisfied",
+        },
+    )
 
 
 def _valid_required_recovery_build() -> dict:
