@@ -41,6 +41,20 @@ FOREIGN_TRANSLATION_MAX_TOKENS = 4000
 # lower-ranked foreign articles are kept untranslated (demoted) rather than blocking
 # the build. The rank stage also has an overall wall-clock budget as a final backstop.
 MAX_FOREIGN_TRANSLATIONS_PER_RUN = 12
+LIBRARIAN_BATCH_SYSTEM_PROMPT = """
+You are a content librarian processing a bounded batch of independent articles.
+Return exactly one JSON object with a single top-level field named "items".
+"items" must be an array with exactly one object for every supplied input id,
+in the same order. Copy each id exactly. Every item must contain:
+- id: string
+- title: non-empty canonical clean title
+- summary: non-empty concise summary under 70 words
+- keywords: array of short string labels
+- content_type: one of article, opinion, tutorial, podcast,
+  newsletter_fallback, or discussion
+Do not add prose, markdown, array elements that are not objects, or top-level
+article fields. Do not omit or combine input ids.
+""".strip()
 logger = logging.getLogger(__name__)
 MODEL_ENRICHED_SOURCES = {"model", "model_cache", "model_fallback"}
 
@@ -573,13 +587,13 @@ async def _enrich_librarian_batch(
         try:
             if hasattr(model_client, "complete_json_with_metrics"):
                 response, payload = await model_client.complete_json_with_metrics(
-                    system=load_prompt("librarian"),
+                    system=LIBRARIAN_BATCH_SYSTEM_PROMPT,
                     prompt=attempt_prompt,
                     max_tokens=min(2400, max(320, len(results) * 260)),
                 )
             else:
                 payload = await model_client.complete_json(
-                    system=load_prompt("librarian"),
+                    system=LIBRARIAN_BATCH_SYSTEM_PROMPT,
                     prompt=attempt_prompt,
                     max_tokens=min(2400, max(320, len(results) * 260)),
                 )
@@ -599,6 +613,23 @@ async def _enrich_librarian_batch(
                 len(results),
                 exc.status,
             )
+            invalid_output = exc.status in {
+                "parse_error",
+                "schema_error",
+                "invalid_response",
+            }
+            if required_inference and invalid_output and schema_attempt == 1:
+                _record_librarian_batch_failure(
+                    results[0],
+                    model_client=model_client,
+                    inference_run_id=inference_run_id,
+                    metrics_mode=metrics_mode,
+                    batch_number=batch_number,
+                    prompt=attempt_prompt,
+                    started_at=started_at,
+                    error=exc,
+                )
+                continue
             if required_inference:
                 _record_librarian_batch_failure(
                     results[0],
@@ -705,21 +736,59 @@ async def _enrich_librarian_batch(
 
 
 def _valid_librarian_batch_payload(payload: object, expected_items: int) -> bool:
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or set(payload) != {"items"}:
         return False
     raw_items = payload.get("items")
     if not isinstance(raw_items, list) or len(raw_items) != expected_items:
         return False
-    ids = {
-        str(item.get("id"))
-        for item in raw_items
-        if isinstance(item, dict)
-        and isinstance(item.get("title"), str)
-        and isinstance(item.get("summary"), str)
-        and isinstance(item.get("keywords"), list)
-        and isinstance(item.get("content_type"), str)
+    expected_ids = [str(index) for index in range(expected_items)]
+    actual_ids: list[str] = []
+    allowed_content_types = {
+        "article",
+        "opinion",
+        "tutorial",
+        "podcast",
+        "newsletter_fallback",
+        "discussion",
     }
-    return ids == {str(index) for index in range(expected_items)}
+    required_item_fields = {
+        "id",
+        "title",
+        "summary",
+        "keywords",
+        "content_type",
+    }
+    for item in raw_items:
+        if (
+            not isinstance(item, dict)
+            or set(item) != required_item_fields
+            or not isinstance(item.get("id"), str)
+        ):
+            return False
+        title = item.get("title")
+        summary = item.get("summary")
+        keywords = item.get("keywords")
+        content_type = item.get("content_type")
+        if not isinstance(title, str) or not title.strip():
+            return False
+        if (
+            not isinstance(summary, str)
+            or not summary.strip()
+            or _word_count(summary) > 70
+        ):
+            return False
+        if (
+            not isinstance(keywords, list)
+            or not all(isinstance(keyword, str) for keyword in keywords)
+        ):
+            return False
+        if (
+            not isinstance(content_type, str)
+            or content_type.strip().casefold() not in allowed_content_types
+        ):
+            return False
+        actual_ids.append(item["id"])
+    return actual_ids == expected_ids
 
 
 def _batch_metrics_context(

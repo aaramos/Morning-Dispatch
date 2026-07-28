@@ -16,6 +16,7 @@ from backend.agents.inference_contract import (
 )
 from backend.agents.librarian.articles import ArticleFetchResult
 from backend.agents.librarian.enrichment import (
+    LIBRARIAN_BATCH_SYSTEM_PROMPT,
     enrich_articles,
     refine_ranked_articles_with_model,
 )
@@ -390,6 +391,133 @@ async def test_librarian_invalid_response_repairs_once_then_fails_closed() -> No
     assert error.value.code == "invalid_response"
     assert error.value.attempts == 2
     assert model.calls == 2
+
+
+@pytest.mark.anyio
+async def test_librarian_parse_error_uses_one_batch_schema_repair() -> None:
+    class ParseThenValidModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.system_prompts: list[str] = []
+            self.user_prompts: list[str] = []
+            self.config = type("Config", (), {"model": "batch-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.calls += 1
+            self.system_prompts.append(str(kwargs["system"]))
+            self.user_prompts.append(str(kwargs["prompt"]))
+            if self.calls == 1:
+                raise ModelClientError("truncated JSON", status="parse_error")
+            return {
+                "items": [
+                    {
+                        "id": str(index),
+                        "title": f"Clean title {index}",
+                        "summary": f"Complete summary {index}.",
+                        "keywords": ["AI", "infrastructure"],
+                        "content_type": "article",
+                    }
+                    for index in range(6)
+                ]
+            }
+
+    model = ParseThenValidModel()
+    refined = await refine_ranked_articles_with_model(
+        [_article(f"Story {index}") for index in range(6)],
+        model_client=model,
+        model_max_items=6,
+        batch_size=6,
+        required_inference=True,
+    )
+
+    assert model.calls == 2
+    assert model.system_prompts == [
+        LIBRARIAN_BATCH_SYSTEM_PROMPT,
+        LIBRARIAN_BATCH_SYSTEM_PROMPT,
+    ]
+    assert "single top-level field named \"items\"" in model.system_prompts[0]
+    assert "previous response failed" in model.user_prompts[1]
+    assert [item.title for item in refined] == [
+        f"Clean title {index}" for index in range(6)
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "invalid_payload",
+    [
+        {
+            "items": [
+                {
+                    "id": "0",
+                    "title": "Clean title",
+                    "summary": "Complete summary.",
+                    "keywords": ["AI"],
+                    "content_type": "article",
+                }
+            ],
+            "commentary": "extra top-level output",
+        },
+        {
+            "items": [
+                {
+                    "id": "0",
+                    "title": "Clean title",
+                    "summary": "Complete summary.",
+                    "keywords": ["AI"],
+                    "content_type": "article",
+                    "confidence": 0.9,
+                }
+            ]
+        },
+        {
+            "items": [
+                {
+                    "id": "0",
+                    "title": "Clean title",
+                    "summary": "word " * 71,
+                    "keywords": ["AI"],
+                    "content_type": "article",
+                }
+            ]
+        },
+    ],
+)
+async def test_librarian_rejects_payloads_outside_exact_batch_contract(
+    invalid_payload: dict[str, object],
+) -> None:
+    class InvalidThenValidModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type("Config", (), {"model": "batch-model"})()
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return invalid_payload
+            return {
+                "items": [
+                    {
+                        "id": "0",
+                        "title": "Clean title",
+                        "summary": "Complete summary.",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                ]
+            }
+
+    model = InvalidThenValidModel()
+    refined = await refine_ranked_articles_with_model(
+        [_article("Story")],
+        model_client=model,
+        model_max_items=1,
+        batch_size=2,
+        required_inference=True,
+    )
+
+    assert model.calls == 2
+    assert refined[0].title == "Clean title"
 
 
 @pytest.mark.anyio
