@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import statistics
@@ -52,6 +53,208 @@ PAIR_BINDING_FIELDS = (
     "constraint_profile_sha256",
     "git_revision",
 )
+_REQUIRED_REUSE_STAGES = {"discovery", "fetch", "enrichment", "audit"}
+
+
+def _sha256_value(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value.casefold())
+    )
+
+
+def _unique_sha256_list(
+    value: object,
+    *,
+    expected_count: int | None = None,
+) -> tuple[str, ...] | None:
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(not _sha256_value(item) for item in value)
+        or len(set(value)) != len(value)
+        or (
+            expected_count is not None
+            and len(value) != expected_count
+        )
+    ):
+        return None
+    return tuple(value)
+
+
+def _valid_live_recovery_control_record(
+    build: Mapping[str, Any],
+    configured_sources: set[str],
+) -> bool:
+    """Independently validate the disclosed benchmark control and outcome."""
+    fault = build.get("recovery_fault_injection")
+    if (
+        build.get("synthetic") is not False
+        or not isinstance(fault, dict)
+        or fault.get("type") != "live_candidate_starvation"
+        or fault.get("scope") != "initial_discovery_hacker_news"
+        or fault.get("source") != "hacker_news"
+        or fault.get("active") is not True
+        or fault.get("candidate_origin") != "live_hacker_news_adapter"
+        or fault.get("synthetic_candidates_added") != 0
+        or isinstance(fault.get("synthetic_candidates_added"), bool)
+        or fault.get("unstable_candidate_count") != 0
+        or isinstance(fault.get("unstable_candidate_count"), bool)
+    ):
+        return False
+    initial = fault.get("initial_attempt")
+    retry_release = fault.get("retry_release")
+    if not isinstance(initial, dict) or not isinstance(retry_release, dict):
+        return False
+    initial_count = initial.get("adapter_candidate_count")
+    retry_count = retry_release.get("adapter_candidate_count")
+    initial_scope = initial.get("scope_sources")
+    retry_scope = retry_release.get("scope_sources")
+    if (
+        initial.get("invocation_count") != 1
+        or isinstance(initial.get("invocation_count"), bool)
+        or retry_release.get("invocation_count") != 1
+        or isinstance(retry_release.get("invocation_count"), bool)
+        or not isinstance(initial_scope, list)
+        or any(
+            not isinstance(source, str) or not source
+            for source in initial_scope
+        )
+        or len(initial_scope) != len(set(initial_scope))
+        or set(initial_scope) != configured_sources
+        or retry_scope != ["hacker_news"]
+        or not isinstance(initial_count, int)
+        or isinstance(initial_count, bool)
+        or initial_count < 2
+        or initial.get("real_candidate_count") != initial_count
+        or isinstance(initial.get("real_candidate_count"), bool)
+        or initial.get("capped_candidate_count") != 1
+        or isinstance(initial.get("capped_candidate_count"), bool)
+        or initial.get("cap_applied") is not True
+        or not _sha256_value(initial.get("retained_identity_sha256"))
+        or retry_release.get("scope") != "source_only_retry"
+        or retry_release.get("released") is not True
+        or retry_release.get("cap_applied") is not False
+        or not isinstance(retry_count, int)
+        or isinstance(retry_count, bool)
+        or retry_count < 2
+        or retry_release.get("real_candidate_count") != retry_count
+        or isinstance(retry_release.get("real_candidate_count"), bool)
+    ):
+        return False
+    initial_identities = _unique_sha256_list(
+        initial.get("candidate_identity_sha256"),
+        expected_count=initial_count,
+    )
+    retry_identities = _unique_sha256_list(
+        retry_release.get("candidate_identity_sha256"),
+        expected_count=retry_count,
+    )
+    initial_attempts = _unique_sha256_list(
+        initial.get("query_attempt_id_sha256")
+    )
+    retry_attempts = _unique_sha256_list(
+        retry_release.get("query_attempt_id_sha256")
+    )
+    retained_identity = initial.get("retained_identity_sha256")
+    if (
+        initial_identities is None
+        or retry_identities is None
+        or retained_identity not in initial_identities
+        or not any(identity != retained_identity for identity in retry_identities)
+        or initial_attempts is None
+        or retry_attempts is None
+        or set(initial_attempts).intersection(retry_attempts)
+    ):
+        return False
+    lineage = build.get("query_lineage")
+    if not isinstance(lineage, list):
+        return False
+    lineage_hashes = {
+        hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()
+        for item in lineage
+        if isinstance(item, dict)
+        and item.get("source") == "hacker_news"
+        and (attempt_id := str(item.get("attempt_id") or "").strip())
+    }
+    if not (
+        set(initial_attempts) <= lineage_hashes
+        and set(retry_attempts) <= lineage_hashes
+    ):
+        return False
+
+    evidence = build.get("source_retry_evidence")
+    reused_sources = (
+        evidence.get("reused_sources")
+        if isinstance(evidence, dict)
+        else None
+    )
+    if (
+        build.get("source_only_retries") != 1
+        or isinstance(build.get("source_only_retries"), bool)
+        or build.get("full_pipeline_retries") != 0
+        or isinstance(build.get("full_pipeline_retries"), bool)
+        or not isinstance(evidence, dict)
+        or evidence.get("retry_scope") != "source_only"
+        or evidence.get("retried_sources") != ["hacker_news"]
+        or not isinstance(reused_sources, list)
+        or "google_news" not in reused_sources
+    ):
+        return False
+    requested_floors = build.get("required_source_min_items")
+    initial_by_source = evidence.get("initial_included_by_source")
+    final_by_source = evidence.get("final_included_by_source")
+    gain_by_source = evidence.get("net_included_gain_by_source")
+    if not all(
+        isinstance(value, dict)
+        for value in (
+            requested_floors,
+            initial_by_source,
+            final_by_source,
+            gain_by_source,
+        )
+    ):
+        return False
+    floor = requested_floors.get("hacker_news")
+    initial_included = initial_by_source.get("hacker_news")
+    final_included = final_by_source.get("hacker_news")
+    net_gain = gain_by_source.get("hacker_news")
+    if (
+        not isinstance(floor, int)
+        or isinstance(floor, bool)
+        or floor < 2
+        or not isinstance(initial_included, int)
+        or isinstance(initial_included, bool)
+        or initial_included >= floor
+        or not isinstance(final_included, int)
+        or isinstance(final_included, bool)
+        or final_included < floor
+        or not isinstance(net_gain, int)
+        or isinstance(net_gain, bool)
+        or net_gain <= 0
+        or net_gain != final_included - initial_included
+    ):
+        return False
+    reused_artifacts = evidence.get("reused_artifacts")
+    if not isinstance(reused_artifacts, dict):
+        return False
+    for stage in _REQUIRED_REUSE_STAGES:
+        proofs = reused_artifacts.get(stage)
+        if (
+            not isinstance(proofs, list)
+            or not proofs
+            or not any(
+                isinstance(proof, dict)
+                and proof.get("source") == "google_news"
+                and proof.get("byte_for_byte") is True
+                and _sha256_value(proof.get("before_sha256"))
+                and proof.get("before_sha256") == proof.get("after_sha256")
+                for proof in proofs
+            )
+        ):
+            return False
+    return True
 
 
 def _number(
@@ -1121,7 +1324,54 @@ def _live_v2_gate_metrics(
     structured_reuse_applicable_count = 0
     structured_reuse_count = 0
     mandatory_required_reuse_count = 0
+    control_builds = [
+        build
+        for build in readable
+        if "recovery_fault_injection" in build
+    ]
+    if len(control_builds) != 1:
+        failures.append(
+            "Gate 6: live-sources requires exactly one disclosed "
+            f"recovery-fault build, got {len(control_builds)}"
+        )
+    for index, build in enumerate(readable):
+        if "recovery_fault_injection" not in build:
+            continue
+        if not (
+            build.get("research_version") == 2
+            and build.get("required_source_recovery") is True
+            and build.get("scenario_id") == "live_hn_recovery_drill"
+        ):
+            failures.append(
+                f"Gate 6: live-sources build {index} discloses a recovery "
+                "fault outside the single required V2 drill"
+            )
+
+    required_recovery_builds = [
+        build
+        for build in completed_v2
+        if build.get("required_source_recovery") is True
+        and build.get("scenario_id") == "live_hn_recovery_drill"
+    ]
+    if len(required_recovery_builds) != 1:
+        failures.append(
+            "Gate 6: live-sources requires exactly one completed required "
+            f"V2 recovery drill, got {len(required_recovery_builds)}"
+        )
     for index, build in enumerate(completed_v2):
+        recovery_claimed = (
+            build.get("required_source_recovery") is True
+            or build.get("scenario_id") == "live_hn_recovery_drill"
+            or build.get("required_source_recovery_succeeded") is True
+        )
+        if recovery_claimed and not _valid_live_recovery_control_record(
+            build, configured
+        ):
+            failures.append(
+                f"Gate 6: live-sources V2 build {index} lacks active, "
+                "non-synthetic benchmark starvation-fault evidence bound "
+                "to raw retry and query-lineage records"
+            )
         revisions = build.get("query_revisions")
         if not isinstance(revisions, list):
             failures.append(

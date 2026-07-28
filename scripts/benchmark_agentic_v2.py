@@ -21,7 +21,7 @@ import time
 import uuid
 import re
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,6 +77,9 @@ _FORBIDDEN_V2_INTERVIEW_SYMBOLS = (
 _COMPLETED_ADAPTER_STATUSES = {"completed"}
 _PARTIAL_ADAPTER_STATUSES = {"partial"}
 _FAILED_ADAPTER_STATUSES = {"failed", "timed_out", "error", "skipped"}
+_LIVE_HN_RECOVERY_SCENARIO = "live_hn_recovery_drill"
+_LIVE_HN_FAULT_TYPE = "live_candidate_starvation"
+_LIVE_HN_FAULT_SCOPE = "initial_discovery_hacker_news"
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,306 @@ class LiveSourceBuildSpec:
     scenario: LiveSourceScenario
     sample_id: str
     pair_id: str | None
+
+
+@dataclass
+class _LiveHnRecoveryFault:
+    """Benchmark-only filter over real adapter results; never creates candidates."""
+
+    enabled: bool
+    configured_scope_sources: tuple[str, ...] = ()
+    initial_invocation_count: int = 0
+    initial_scope_sources: tuple[str, ...] = ()
+    initial_adapter_candidate_count: int = 0
+    initial_stable_real_candidate_count: int = 0
+    initial_candidate_identity_sha256: tuple[str, ...] = ()
+    initial_query_attempt_id_sha256: tuple[str, ...] = ()
+    capped_candidate_count: int = 0
+    retained_identity_sha256: str | None = None
+    cap_applied: bool = False
+    retry_invocation_count: int = 0
+    retry_scope_sources: tuple[str, ...] = ()
+    retry_adapter_candidate_count: int = 0
+    retry_stable_real_candidate_count: int = 0
+    retry_candidate_identity_sha256: tuple[str, ...] = ()
+    retry_query_attempt_id_sha256: tuple[str, ...] = ()
+    retry_released: bool = False
+    synthetic_candidates_added: int = 0
+    unstable_candidate_count: int = 0
+
+    def evidence(self) -> Dict[str, Any]:
+        active = (
+            self.enabled
+            and self.cap_applied
+            and self.initial_adapter_candidate_count >= 2
+            and self.initial_invocation_count == 1
+            and self.retry_invocation_count == 1
+            and self.initial_stable_real_candidate_count
+            == self.initial_adapter_candidate_count
+            and self.capped_candidate_count == 1
+            and _valid_sha256(self.retained_identity_sha256)
+        )
+        return {
+            "type": _LIVE_HN_FAULT_TYPE,
+            "scope": _LIVE_HN_FAULT_SCOPE,
+            "source": "hacker_news",
+            "active": active,
+            "candidate_origin": "live_hacker_news_adapter",
+            "synthetic_candidates_added": self.synthetic_candidates_added,
+            "unstable_candidate_count": self.unstable_candidate_count,
+            "initial_attempt": {
+                "invocation_count": self.initial_invocation_count,
+                "scope_sources": list(self.initial_scope_sources),
+                "adapter_candidate_count": self.initial_adapter_candidate_count,
+                "real_candidate_count": (
+                    self.initial_stable_real_candidate_count
+                ),
+                "candidate_identity_sha256": list(
+                    self.initial_candidate_identity_sha256
+                ),
+                "query_attempt_id_sha256": list(
+                    self.initial_query_attempt_id_sha256
+                ),
+                "capped_candidate_count": self.capped_candidate_count,
+                "cap_applied": self.cap_applied,
+                "retained_identity_sha256": self.retained_identity_sha256,
+            },
+            "retry_release": {
+                "invocation_count": self.retry_invocation_count,
+                "scope": "source_only_retry",
+                "scope_sources": list(self.retry_scope_sources),
+                "adapter_candidate_count": self.retry_adapter_candidate_count,
+                "real_candidate_count": (
+                    self.retry_stable_real_candidate_count
+                ),
+                "candidate_identity_sha256": list(
+                    self.retry_candidate_identity_sha256
+                ),
+                "query_attempt_id_sha256": list(
+                    self.retry_query_attempt_id_sha256
+                ),
+                "released": self.retry_released,
+                "cap_applied": False,
+            },
+        }
+
+def _stable_live_hn_candidate_identity(
+    candidate: object,
+) -> tuple[str, str] | None:
+    adapter = str(getattr(candidate, "adapter", "") or "")
+    payload = getattr(candidate, "payload", None)
+    metadata = getattr(payload, "metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    object_id = str(metadata.get("hn_object_id") or "").strip()
+    attempt_id = str(metadata.get("adaptive_query_attempt_id") or "").strip()
+    if (
+        adapter != "hacker_news"
+        or str(getattr(payload, "source_type", "") or "")
+        != "hacker_news_story"
+        or str(getattr(payload, "source_name", "") or "") != "Hacker News"
+        or metadata.get("search_provider") != "hacker_news_algolia"
+        or metadata.get("synthetic") is True
+        or not object_id
+        or not attempt_id
+    ):
+        return None
+    return f"hacker_news:{object_id}", attempt_id
+
+
+def _apply_live_hn_recovery_fault(
+    result: object,
+    *,
+    source_selection: Mapping[str, bool],
+    fault: _LiveHnRecoveryFault,
+) -> object:
+    """Cap only the initial real HN lane; release it for the HN-only retry."""
+    if not fault.enabled:
+        return result
+    from backend.agents.discovery.types import DiscoveryResult
+
+    if not isinstance(result, DiscoveryResult):
+        return result
+    enabled_sources = tuple(
+        sorted(
+            source
+            for source, enabled in source_selection.items()
+            if enabled
+        )
+    )
+    hn_candidates = [
+        candidate
+        for candidate in result.candidates
+        if candidate.adapter == "hacker_news"
+    ]
+    stable_candidates = [
+        (candidate, identity, attempt_id)
+        for candidate in hn_candidates
+        if (stable_identity := _stable_live_hn_candidate_identity(candidate))
+        is not None
+        for identity, attempt_id in (stable_identity,)
+    ]
+    unstable_count = len(hn_candidates) - len(stable_candidates)
+    fault.unstable_candidate_count += unstable_count
+
+    if enabled_sources == ("hacker_news",):
+        fault.retry_invocation_count += 1
+        if fault.retry_invocation_count != 1:
+            return result
+        fault.retry_scope_sources = enabled_sources
+        fault.retry_adapter_candidate_count = len(hn_candidates)
+        fault.retry_stable_real_candidate_count = len(stable_candidates)
+        fault.retry_candidate_identity_sha256 = tuple(
+            hashlib.sha256(identity.encode("utf-8")).hexdigest()
+            for _candidate, identity, _attempt_id in stable_candidates
+        )
+        fault.retry_query_attempt_id_sha256 = tuple(
+            sorted(
+                {
+                    hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()
+                    for _candidate, _identity, attempt_id in stable_candidates
+                }
+            )
+        )
+        fault.retry_released = fault.cap_applied
+        return result
+
+    if (
+        enabled_sources != fault.configured_scope_sources
+        or "hacker_news" not in enabled_sources
+        or "google_news" not in enabled_sources
+    ):
+        return result
+    fault.initial_invocation_count += 1
+    if fault.initial_invocation_count != 1:
+        return result
+    fault.initial_scope_sources = enabled_sources
+    fault.initial_adapter_candidate_count = len(hn_candidates)
+    fault.initial_stable_real_candidate_count = len(stable_candidates)
+    fault.initial_candidate_identity_sha256 = tuple(
+        hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        for _candidate, identity, _attempt_id in stable_candidates
+    )
+    fault.initial_query_attempt_id_sha256 = tuple(
+        sorted(
+            {
+                hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()
+                for _candidate, _identity, attempt_id in stable_candidates
+            }
+        )
+    )
+    if not stable_candidates:
+        return result
+
+    retained, stable_identity, _attempt_id = stable_candidates[0]
+    fault.capped_candidate_count = 1
+    fault.cap_applied = True
+    fault.retained_identity_sha256 = hashlib.sha256(
+        stable_identity.encode("utf-8")
+    ).hexdigest()
+    candidates = tuple(
+        candidate
+        for candidate in result.candidates
+        if candidate.adapter != "hacker_news" or candidate is retained
+    )
+    statuses = tuple(
+        replace(status, candidate_count=1)
+        if status.name == "hacker_news"
+        else status
+        for status in result.statuses
+    )
+    return DiscoveryResult(
+        profile=result.profile,
+        candidates=candidates,
+        statuses=statuses,
+        exclusions=result.exclusions,
+        notes=result.notes,
+    )
+
+
+@contextmanager
+def _live_hn_recovery_fault_context(
+    explore: object,
+    *,
+    enabled: bool,
+    configured_sources: Iterable[str],
+) -> Iterator[_LiveHnRecoveryFault]:
+    """Patch only this benchmark call's DiscoveryRunner output boundary."""
+    configured_scope = tuple(
+        sorted(
+            str(source)
+            for source in configured_sources
+            if isinstance(source, str) and str(source)
+        )
+    )
+    fault = _LiveHnRecoveryFault(
+        enabled=enabled,
+        configured_scope_sources=configured_scope,
+    )
+    if not enabled:
+        yield fault
+        return
+    original_runner = getattr(explore, "DiscoveryRunner")
+
+    class _FaultInjectingDiscoveryRunner:
+        def __init__(self, registry: object) -> None:
+            self._delegate = original_runner(registry)
+
+        async def run(self, profile: object, **kwargs: Any) -> object:
+            selection = kwargs.get("source_selection")
+            if not isinstance(selection, dict):
+                selection = getattr(profile, "source_selection", {})
+            enabled_sources = tuple(
+                sorted(
+                    source
+                    for source, selected in selection.items()
+                    if selected
+                )
+            )
+            callback = kwargs.get("on_adapter_status")
+            if (
+                callable(callback)
+                and enabled_sources == fault.configured_scope_sources
+            ):
+
+                def _capped_callback(status: object) -> None:
+                    candidate_count = getattr(status, "candidate_count", 0)
+                    if (
+                        getattr(status, "name", None) == "hacker_news"
+                        and isinstance(candidate_count, int)
+                        and candidate_count > 1
+                    ):
+                        status = replace(status, candidate_count=1)
+                    callback(status)
+
+                kwargs["on_adapter_status"] = _capped_callback
+            result = await self._delegate.run(profile, **kwargs)
+            return _apply_live_hn_recovery_fault(
+                result,
+                source_selection=selection,
+                fault=fault,
+            )
+
+    with patch.object(
+        explore,
+        "DiscoveryRunner",
+        _FaultInjectingDiscoveryRunner,
+    ):
+        yield fault
+
+
+def _should_enable_live_hn_recovery_fault(
+    *,
+    research_version: int,
+    required_source_recovery: bool,
+    scenario_id: str,
+    synthetic: bool,
+) -> bool:
+    return (
+        research_version == 2
+        and required_source_recovery
+        and scenario_id == _LIVE_HN_RECOVERY_SCENARIO
+        and synthetic is False
+    )
 
 
 def _git_value(*args: str) -> str:
@@ -1450,6 +1753,144 @@ def _strict_source_int_map(
     return result
 
 
+def _strict_sha256_list(
+    value: object,
+    *,
+    expected_count: int | None = None,
+) -> tuple[str, ...] | None:
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(not _valid_sha256(item) for item in value)
+        or len(set(value)) != len(value)
+        or (
+            expected_count is not None
+            and len(value) != expected_count
+        )
+    ):
+        return None
+    return tuple(value)
+
+
+def _valid_live_hn_recovery_fault_evidence(
+    build: Mapping[str, Any],
+    configured_sources: Iterable[str],
+) -> bool:
+    """Validate the active benchmark-only starvation over real HN candidates."""
+    configured = {
+        str(source)
+        for source in configured_sources
+        if isinstance(source, str) and str(source)
+    }
+    fault = build.get("recovery_fault_injection")
+    if (
+        build.get("synthetic") is not False
+        or not isinstance(fault, dict)
+        or fault.get("type") != _LIVE_HN_FAULT_TYPE
+        or fault.get("scope") != _LIVE_HN_FAULT_SCOPE
+        or fault.get("source") != "hacker_news"
+        or fault.get("active") is not True
+        or fault.get("candidate_origin") != "live_hacker_news_adapter"
+        or fault.get("synthetic_candidates_added") != 0
+        or isinstance(fault.get("synthetic_candidates_added"), bool)
+        or fault.get("unstable_candidate_count") != 0
+        or isinstance(fault.get("unstable_candidate_count"), bool)
+    ):
+        return False
+    initial = fault.get("initial_attempt")
+    retry = fault.get("retry_release")
+    if not isinstance(initial, dict) or not isinstance(retry, dict):
+        return False
+
+    initial_scope = _strict_configured_source_list(
+        initial.get("scope_sources"),
+        configured_sources=configured,
+        allow_empty=False,
+    )
+    retry_scope = _strict_configured_source_list(
+        retry.get("scope_sources"),
+        configured_sources=configured,
+        allow_empty=False,
+    )
+    initial_adapter_count = initial.get("adapter_candidate_count")
+    initial_real_count = initial.get("real_candidate_count")
+    capped_count = initial.get("capped_candidate_count")
+    retry_adapter_count = retry.get("adapter_candidate_count")
+    retry_real_count = retry.get("real_candidate_count")
+    initial_invocations = initial.get("invocation_count")
+    retry_invocations = retry.get("invocation_count")
+    if (
+        initial_scope is None
+        or initial_scope != configured
+        or retry_scope != {"hacker_news"}
+        or initial_invocations != 1
+        or isinstance(initial_invocations, bool)
+        or retry_invocations != 1
+        or isinstance(retry_invocations, bool)
+        or isinstance(initial_adapter_count, bool)
+        or not isinstance(initial_adapter_count, int)
+        or initial_adapter_count < 2
+        or isinstance(initial_real_count, bool)
+        or not isinstance(initial_real_count, int)
+        or initial_real_count != initial_adapter_count
+        or isinstance(capped_count, bool)
+        or not isinstance(capped_count, int)
+        or capped_count != 1
+        or initial.get("cap_applied") is not True
+        or not _valid_sha256(initial.get("retained_identity_sha256"))
+        or retry.get("scope") != "source_only_retry"
+        or retry.get("released") is not True
+        or retry.get("cap_applied") is not False
+        or isinstance(retry_adapter_count, bool)
+        or not isinstance(retry_adapter_count, int)
+        or retry_adapter_count < 2
+        or isinstance(retry_real_count, bool)
+        or not isinstance(retry_real_count, int)
+        or retry_real_count != retry_adapter_count
+    ):
+        return False
+    initial_identities = _strict_sha256_list(
+        initial.get("candidate_identity_sha256"),
+        expected_count=initial_adapter_count,
+    )
+    retry_identities = _strict_sha256_list(
+        retry.get("candidate_identity_sha256"),
+        expected_count=retry_adapter_count,
+    )
+    retained_identity = initial.get("retained_identity_sha256")
+    initial_attempts = _strict_sha256_list(
+        initial.get("query_attempt_id_sha256"),
+    )
+    retry_attempts = _strict_sha256_list(
+        retry.get("query_attempt_id_sha256"),
+    )
+    if (
+        initial_identities is None
+        or retry_identities is None
+        or retained_identity not in initial_identities
+        or not any(identity != retained_identity for identity in retry_identities)
+        or initial_attempts is None
+        or retry_attempts is None
+        or set(initial_attempts).intersection(retry_attempts)
+    ):
+        return False
+
+    query_lineage = build.get("query_lineage")
+    if not isinstance(query_lineage, list):
+        return False
+    lineage_attempts = {
+        hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()
+        for item in query_lineage
+        if isinstance(item, dict)
+        and item.get("source") == "hacker_news"
+        and (attempt_id := str(item.get("attempt_id") or "").strip())
+    }
+    return (
+        set(initial_attempts) <= lineage_attempts
+        and set(retry_attempts) <= lineage_attempts
+    )
+
+
 def _derive_required_source_recovery_success(
     build: Mapping[str, Any],
     configured_sources: Iterable[str],
@@ -1467,6 +1908,10 @@ def _derive_required_source_recovery_success(
         or build.get("qualifying_output") is not True
         or build.get("scenario_id") != "live_hn_recovery_drill"
         or build.get("required_source_recovery") is not True
+        or not _valid_live_hn_recovery_fault_evidence(
+            build,
+            configured,
+        )
         or not _valid_sha256(build.get("constraint_profile_sha256"))
         or "hacker_news" not in configured
     ):
@@ -2036,15 +2481,27 @@ async def _run_production_build(
     )
     exploration_id = str(exploration["exploration_id"])
     started = time.perf_counter()
+    recovery_fault_enabled = _should_enable_live_hn_recovery_fault(
+        research_version=research_version,
+        required_source_recovery=required_source_recovery,
+        scenario_id=scenario_id,
+        synthetic=synthetic,
+    )
+    recovery_fault = _LiveHnRecoveryFault(enabled=recovery_fault_enabled)
     try:
-        result = await explore._run_exploration(
-            topic_id,
-            mode="show_now",
-            source_selection=source_selection,
-            candidate_limit=max(1, int(candidate_limit)),
-            lookback_hours=max(1, int(lookback_hours)),
-            existing_exploration=exploration,
-        )
+        with _live_hn_recovery_fault_context(
+            explore,
+            enabled=recovery_fault_enabled,
+            configured_sources=source_names,
+        ) as recovery_fault:
+            result = await explore._run_exploration(
+                topic_id,
+                mode="show_now",
+                source_selection=source_selection,
+                candidate_limit=max(1, int(candidate_limit)),
+                lookback_hours=max(1, int(lookback_hours)),
+                existing_exploration=exploration,
+            )
         duration_s = round(time.perf_counter() - started, 3)
         persisted = database.get_exploration(exploration_id) or {}
         if result is None or persisted.get("status") != "complete":
@@ -2186,6 +2643,13 @@ async def _run_production_build(
         )
         build_record = {
             **build_identity,
+            **(
+                {
+                    "recovery_fault_injection": recovery_fault.evidence(),
+                }
+                if recovery_fault.enabled
+                else {}
+            ),
             "status": "success",
             "production_orchestration": True,
             "orchestration": "backend.app.services.explore._run_exploration",
@@ -2293,6 +2757,13 @@ async def _run_production_build(
         )
         return {
             **build_identity,
+            **(
+                {
+                    "recovery_fault_injection": recovery_fault.evidence(),
+                }
+                if recovery_fault.enabled
+                else {}
+            ),
             "status": "failed",
             "production_orchestration": True,
             "orchestration": "backend.app.services.explore._run_exploration",

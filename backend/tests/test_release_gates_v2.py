@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -219,6 +220,47 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
     builds[1]["required_source_recovery"] = True
     builds[1]["required_source_recovery_succeeded"] = True
     builds[1]["required_source_min_items"] = {"hacker_news": 2}
+    initial_attempt_id = "hn-initial-attempt"
+    retry_attempt_id = "hn-retry-attempt"
+    builds[1]["query_lineage"] = [
+        {"attempt_id": initial_attempt_id, "source": "hacker_news"},
+        {"attempt_id": retry_attempt_id, "source": "hacker_news"},
+    ]
+    builds[1]["recovery_fault_injection"] = {
+        "type": "live_candidate_starvation",
+        "scope": "initial_discovery_hacker_news",
+        "source": "hacker_news",
+        "active": True,
+        "candidate_origin": "live_hacker_news_adapter",
+        "synthetic_candidates_added": 0,
+        "unstable_candidate_count": 0,
+        "initial_attempt": {
+            "invocation_count": 1,
+            "scope_sources": ["google_news", "hacker_news"],
+            "adapter_candidate_count": 3,
+            "real_candidate_count": 3,
+            "candidate_identity_sha256": ["d" * 64, "e" * 64, "f" * 64],
+            "query_attempt_id_sha256": [
+                hashlib.sha256(initial_attempt_id.encode()).hexdigest()
+            ],
+            "capped_candidate_count": 1,
+            "cap_applied": True,
+            "retained_identity_sha256": "d" * 64,
+        },
+        "retry_release": {
+            "invocation_count": 1,
+            "scope": "source_only_retry",
+            "scope_sources": ["hacker_news"],
+            "adapter_candidate_count": 3,
+            "real_candidate_count": 3,
+            "candidate_identity_sha256": ["1" * 64, "2" * 64, "3" * 64],
+            "query_attempt_id_sha256": [
+                hashlib.sha256(retry_attempt_id.encode()).hexdigest()
+            ],
+            "released": True,
+            "cap_applied": False,
+        },
+    }
     fingerprint = "a" * 64
     reused_artifacts = {
         stage: [
@@ -297,6 +339,7 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
         build["source_artifact_reuse_observed"] = False
         build["required_source_recovery"] = False
         build["required_source_recovery_succeeded"] = False
+        build.pop("recovery_fault_injection", None)
         build["query_revisions"] = []
         build["source_retry_evidence"] = {
             "retry_scope": "none",
@@ -980,6 +1023,53 @@ def test_required_recovery_success_boolean_cannot_hide_no_gain():
     )
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing",
+        "inactive",
+        "malformed_scope",
+        "repeated_initial",
+        "unbound_attempt",
+        "fault_on_non_drill",
+    ],
+)
+def test_gate_rejects_adversarial_recovery_control_records(mutation):
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    recovery = _required_recovery_build(reports)
+    if mutation == "missing":
+        recovery.pop("recovery_fault_injection")
+    elif mutation == "inactive":
+        recovery["recovery_fault_injection"]["active"] = False
+    elif mutation == "malformed_scope":
+        recovery["recovery_fault_injection"]["initial_attempt"][
+            "scope_sources"
+        ] = [{"source": "hacker_news"}]
+    elif mutation == "repeated_initial":
+        recovery["recovery_fault_injection"]["initial_attempt"][
+            "invocation_count"
+        ] = 2
+    elif mutation == "unbound_attempt":
+        recovery["recovery_fault_injection"]["retry_release"][
+            "query_attempt_id_sha256"
+        ] = ["0" * 64]
+    else:
+        non_drill = next(
+            build
+            for build in reports["live-sources"]["builds"]
+            if build.get("research_version") == 2
+            and build.get("required_source_recovery") is not True
+        )
+        non_drill["recovery_fault_injection"] = copy.deepcopy(
+            recovery["recovery_fault_injection"]
+        )
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("recovery-fault" in failure or "starvation-fault" in failure for failure in failures)
+
+
 def _required_recovery_build(reports: dict[str, dict]) -> dict:
     return next(
         build
@@ -1162,7 +1252,7 @@ def test_summary_and_gate_reject_the_same_invalid_recovery_evidence(
     )
 
 
-def test_gate_allows_additional_retried_lane_with_disjoint_reuse():
+def test_gate_rejects_additional_lane_in_hn_only_controlled_retry():
     reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
     recovery = copy.deepcopy(_required_recovery_build(reports))
     configured = {"hacker_news", "google_news", "academic"}
@@ -1174,23 +1264,14 @@ def test_gate_allows_additional_retried_lane_with_disjoint_reuse():
     recovery["source_retry_evidence"]["final_included_by_source"]["academic"] = 0
     recovery["source_retry_evidence"]["net_included_gain_by_source"]["academic"] = 0
 
-    assert benchmark._derive_required_source_recovery_success(
+    assert not benchmark._derive_required_source_recovery_success(
         recovery,
         configured,
     )
-    failures: list[str] = []
-    reuse_proved, required, reuse_applicable = (
-        release_gate._validate_source_retry_record(
-            recovery["source_retry_evidence"],
-            build_index=0,
-            configured=configured,
-            required_recovery=True,
-            required_sources={"hacker_news"},
-            failures=failures,
-        )
+    assert not release_gate._valid_live_recovery_control_record(
+        recovery,
+        configured,
     )
-    assert (reuse_proved, required, reuse_applicable) == (True, True, True)
-    assert failures == []
 
 
 def test_retry_not_applicable_is_excluded_but_incidental_retry_cannot_qualify():

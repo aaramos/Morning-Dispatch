@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from backend.agents.digestor.base import NormalizedPayload
+from backend.agents.discovery.types import (
+    AdapterStatus,
+    Candidate,
+    DiscoveryResult,
+    TopicProfile,
+)
 from backend.app.services.source_retry import plan_source_only_retry
 from backend.tests.fixtures.agentic_v2.scenarios import (
     load_benchmark_scenarios,
@@ -86,11 +96,70 @@ def _observed_live_build(
     }
     if required_source_recovery:
         fingerprint = "c" * 64
+        initial_attempt_id = "hn-initial-attempt"
+        retry_attempt_id = "hn-retry-attempt"
         build.update(
             {
                 "scenario_id": "live_hn_recovery_drill",
                 "source_only_retries": 1,
                 "required_source_min_items": {"hacker_news": 2},
+                "recovery_fault_injection": {
+                    "type": "live_candidate_starvation",
+                    "scope": "initial_discovery_hacker_news",
+                    "source": "hacker_news",
+                    "active": True,
+                    "candidate_origin": "live_hacker_news_adapter",
+                    "synthetic_candidates_added": 0,
+                    "unstable_candidate_count": 0,
+                    "initial_attempt": {
+                        "invocation_count": 1,
+                        "scope_sources": ["google_news", "hacker_news"],
+                        "adapter_candidate_count": 3,
+                        "real_candidate_count": 3,
+                        "candidate_identity_sha256": [
+                            "d" * 64,
+                            "e" * 64,
+                            "f" * 64,
+                        ],
+                        "query_attempt_id_sha256": [
+                            hashlib.sha256(
+                                initial_attempt_id.encode()
+                            ).hexdigest()
+                        ],
+                        "capped_candidate_count": 1,
+                        "cap_applied": True,
+                        "retained_identity_sha256": "d" * 64,
+                    },
+                    "retry_release": {
+                        "invocation_count": 1,
+                        "scope": "source_only_retry",
+                        "scope_sources": ["hacker_news"],
+                        "adapter_candidate_count": 3,
+                        "real_candidate_count": 3,
+                        "candidate_identity_sha256": [
+                            "1" * 64,
+                            "2" * 64,
+                            "3" * 64,
+                        ],
+                        "query_attempt_id_sha256": [
+                            hashlib.sha256(
+                                retry_attempt_id.encode()
+                            ).hexdigest()
+                        ],
+                        "released": True,
+                        "cap_applied": False,
+                    },
+                },
+                "query_lineage": [
+                    {
+                        "attempt_id": initial_attempt_id,
+                        "source": "hacker_news",
+                    },
+                    {
+                        "attempt_id": retry_attempt_id,
+                        "source": "hacker_news",
+                    },
+                ],
                 "source_artifact_reuse_observed": True,
                 "successful_artifact_reuse": True,
                 "query_revisions": [{"retry_scope": "source_only"}],
@@ -279,6 +348,182 @@ def test_recovery_drill_floor_makes_one_hn_item_retry_eligible():
     )
 
 
+def _live_hn_result(*, attempt_id: str) -> DiscoveryResult:
+    profile = TopicProfile(
+        topic_id="benchmark-fault",
+        statement="agentic systems",
+        scope="agentic systems",
+    )
+    hn_candidates = tuple(
+        Candidate(
+            adapter="hacker_news",
+            payload=NormalizedPayload(
+                id=f"hn-{index}",
+                source_type="hacker_news_story",
+                source_name="Hacker News",
+                raw_text=f"real HN result {index}",
+                metadata={
+                    "hn_object_id": str(index),
+                    "search_provider": "hacker_news_algolia",
+                    "adaptive_query_attempt_id": attempt_id,
+                },
+            ),
+        )
+        for index in range(3)
+    )
+    google_candidate = Candidate(
+        adapter="google_news",
+        payload=NormalizedPayload(
+            id="google-1",
+            source_type="google_news_story",
+            source_name="Google News",
+            raw_text="real Google result",
+        ),
+    )
+    return DiscoveryResult(
+        profile=profile,
+        candidates=(*hn_candidates, google_candidate),
+        statuses=(
+            AdapterStatus(
+                name="hacker_news",
+                status="completed",
+                candidate_count=3,
+            ),
+            AdapterStatus(
+                name="google_news",
+                status="completed",
+                candidate_count=1,
+            ),
+        ),
+    )
+
+
+def test_live_hn_fault_caps_real_initial_results_and_releases_retry():
+    initial = _live_hn_result(attempt_id="initial-attempt")
+    retry = _live_hn_result(attempt_id="retry-attempt")
+    fault = benchmark._LiveHnRecoveryFault(
+        enabled=True,
+        configured_scope_sources=("google_news", "hacker_news"),
+    )
+
+    capped = benchmark._apply_live_hn_recovery_fault(
+        initial,
+        source_selection={"google_news": True, "hacker_news": True},
+        fault=fault,
+    )
+    released = benchmark._apply_live_hn_recovery_fault(
+        retry,
+        source_selection={"google_news": False, "hacker_news": True},
+        fault=fault,
+    )
+
+    retained_hn = [
+        candidate
+        for candidate in capped.candidates
+        if candidate.adapter == "hacker_news"
+    ]
+    assert retained_hn == [initial.candidates[0]]
+    assert released is retry
+    assert fault.initial_invocation_count == 1
+    assert fault.retry_invocation_count == 1
+    assert fault.initial_adapter_candidate_count == 3
+    assert fault.retry_adapter_candidate_count == 3
+    assert fault.synthetic_candidates_added == 0
+    assert fault.unstable_candidate_count == 0
+    assert next(
+        status
+        for status in capped.statuses
+        if status.name == "hacker_news"
+    ).candidate_count == 1
+
+
+def test_live_hn_fault_wraps_initial_progress_and_counts_extra_retry():
+    initial = _live_hn_result(attempt_id="initial-attempt")
+    retry = _live_hn_result(attempt_id="retry-attempt")
+    results = iter((initial, retry, retry))
+
+    class FakeRunner:
+        def __init__(self, _registry):
+            pass
+
+        async def run(self, _profile, **kwargs):
+            callback = kwargs.get("on_adapter_status")
+            if callback:
+                callback(
+                    AdapterStatus(
+                        name="hacker_news",
+                        status="completed",
+                        candidate_count=3,
+                    )
+                )
+            return next(results)
+
+    explore = SimpleNamespace(DiscoveryRunner=FakeRunner)
+    observed_statuses = []
+
+    async def exercise():
+        with benchmark._live_hn_recovery_fault_context(
+            explore,
+            enabled=True,
+            configured_sources=["google_news", "hacker_news"],
+        ) as fault:
+            runner = explore.DiscoveryRunner(object())
+            await runner.run(
+                initial.profile,
+                source_selection={
+                    "google_news": True,
+                    "hacker_news": True,
+                },
+                on_adapter_status=observed_statuses.append,
+            )
+            await runner.run(
+                retry.profile,
+                source_selection={
+                    "google_news": False,
+                    "hacker_news": True,
+                },
+            )
+            await runner.run(
+                retry.profile,
+                source_selection={
+                    "google_news": False,
+                    "hacker_news": True,
+                },
+            )
+            return fault
+
+    fault = asyncio.run(exercise())
+
+    assert observed_statuses[0].candidate_count == 1
+    assert fault.initial_invocation_count == 1
+    assert fault.retry_invocation_count == 2
+    assert fault.evidence()["active"] is False
+
+
+@pytest.mark.parametrize(
+    ("research_version", "required", "scenario", "synthetic", "expected"),
+    [
+        (2, True, "live_hn_recovery_drill", False, True),
+        (1, True, "live_hn_recovery_drill", False, False),
+        (2, False, "live_hn_recovery_drill", False, False),
+        (2, True, "another_scenario", False, False),
+        (2, True, "live_hn_recovery_drill", True, False),
+    ],
+)
+def test_live_hn_fault_activation_is_exactly_scoped(
+    research_version, required, scenario, synthetic, expected
+):
+    assert (
+        benchmark._should_enable_live_hn_recovery_fault(
+            research_version=research_version,
+            required_source_recovery=required,
+            scenario_id=scenario,
+            synthetic=synthetic,
+        )
+        is expected
+    )
+
+
 def _valid_required_recovery_build() -> dict:
     return _observed_live_build(
         version=2,
@@ -304,6 +549,53 @@ def _invalidate_recovery_condition(build: dict, condition: str) -> None:
         "hn_status": lambda: build["adapters"][0].update(status="failed"),
         "hn_reason": lambda: build["adapters"][0].update(reason_code="zero_yield"),
         "hn_candidates": lambda: build["adapters"][0].update(candidate_count=0),
+        "fault_missing": lambda: build.pop("recovery_fault_injection"),
+        "fault_inactive": lambda: build["recovery_fault_injection"].update(
+            active=False
+        ),
+        "fault_synthetic": lambda: build["recovery_fault_injection"].update(
+            synthetic_candidates_added=1
+        ),
+        "fault_unstable": lambda: build["recovery_fault_injection"].update(
+            unstable_candidate_count=1
+        ),
+        "fault_initial_count": lambda: build["recovery_fault_injection"][
+            "initial_attempt"
+        ].update(adapter_candidate_count=1, real_candidate_count=1),
+        "fault_initial_invocations": lambda: build["recovery_fault_injection"][
+            "initial_attempt"
+        ].update(invocation_count=2),
+        "fault_initial_scope": lambda: build["recovery_fault_injection"][
+            "initial_attempt"
+        ].update(scope_sources=["hacker_news"]),
+        "fault_initial_identities": lambda: build["recovery_fault_injection"][
+            "initial_attempt"
+        ].update(candidate_identity_sha256=["d" * 64]),
+        "fault_initial_attempt": lambda: build["recovery_fault_injection"][
+            "initial_attempt"
+        ].update(query_attempt_id_sha256=["0" * 64]),
+        "fault_cap": lambda: build["recovery_fault_injection"][
+            "initial_attempt"
+        ].update(capped_candidate_count=2),
+        "fault_retry_release": lambda: build["recovery_fault_injection"][
+            "retry_release"
+        ].update(released=False),
+        "fault_retry_count": lambda: build["recovery_fault_injection"][
+            "retry_release"
+        ].update(adapter_candidate_count=1, real_candidate_count=1),
+        "fault_retry_invocations": lambda: build["recovery_fault_injection"][
+            "retry_release"
+        ].update(invocation_count=2),
+        "fault_retry_identities": lambda: build["recovery_fault_injection"][
+            "retry_release"
+        ].update(candidate_identity_sha256=["d" * 64] * 3),
+        "fault_retry_attempt": lambda: build["recovery_fault_injection"][
+            "retry_release"
+        ].update(
+            query_attempt_id_sha256=build["recovery_fault_injection"][
+                "initial_attempt"
+            ]["query_attempt_id_sha256"]
+        ),
         "retry_scope": lambda: retry.update(retry_scope="none"),
         "retried_hn": lambda: retry.update(retried_sources=["google_news"]),
         "retried_unique": lambda: retry.update(
@@ -395,6 +687,21 @@ def test_required_recovery_derives_from_strict_raw_evidence():
         "hn_status",
         "hn_reason",
         "hn_candidates",
+        "fault_missing",
+        "fault_inactive",
+        "fault_synthetic",
+        "fault_unstable",
+        "fault_initial_count",
+        "fault_initial_invocations",
+        "fault_initial_scope",
+        "fault_initial_identities",
+        "fault_initial_attempt",
+        "fault_cap",
+        "fault_retry_release",
+        "fault_retry_count",
+        "fault_retry_invocations",
+        "fault_retry_identities",
+        "fault_retry_attempt",
         "retry_scope",
         "retried_hn",
         "retried_unique",
@@ -442,7 +749,7 @@ def test_required_recovery_rejects_each_invalid_condition(condition):
     )
 
 
-def test_required_recovery_allows_additional_retry_with_third_reused_lane():
+def test_required_recovery_rejects_additional_retried_lane():
     build = _valid_required_recovery_build()
     build["source_coverage"]["requested_sources"].append("academic")
     build["adapters"].append(
@@ -462,7 +769,7 @@ def test_required_recovery_allows_additional_retry_with_third_reused_lane():
     build["source_retry_evidence"]["final_included_by_source"]["academic"] = 0
     build["source_retry_evidence"]["net_included_gain_by_source"]["academic"] = 0
 
-    assert benchmark._derive_required_source_recovery_success(
+    assert not benchmark._derive_required_source_recovery_success(
         build,
         ["hacker_news", "google_news", "academic"],
     )
