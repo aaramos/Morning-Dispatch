@@ -65,33 +65,29 @@ describe("ResearchSessionPanel", () => {
     expect(screen.queryByText("Selects article detail level")).toBeNull();
   });
 
-  it("keeps failures conversational and allows an explicit retry", () => {
+  it("shows the real safe model failure and allows an explicit retry", () => {
     const onRetry = vi.fn();
     render(
       <ResearchSessionPanel
         statement="Research AI market"
         messages={[
           { id: "user-1", role: "user", content: "Research AI market" },
-          {
-            id: "assistant-1",
-            role: "assistant",
-            content: "The planner returned an invalid action payload twice.",
-          },
         ]}
-        blocker="The planner returned an invalid action payload twice."
+        blocker="The refinement model request failed. Check model health and resume this session."
         profile={{ scope: "AI infrastructure vendors" }}
         onSubmitAnswer={() => {}}
         onClearBlocker={onRetry}
-        blockerActionLabel="Retry planner"
+        blockerActionLabel="Try AI again"
       />,
     );
 
-    expect(screen.getByText("The planner returned an invalid action payload twice.")).toBeTruthy();
-    expect(screen.getByText("Dispatch paused")).toBeTruthy();
-    expect(screen.getByText(/Retry this planning step/)).toBeTruthy();
+    expect(screen.getByText(/refinement model request failed/)).toBeTruthy();
+    expect(screen.getByText("AI model unavailable")).toBeTruthy();
+    expect(screen.queryByText(/Retry this planning step/)).toBeNull();
+    expect(screen.queryByText("Dispatch paused")).toBeNull();
     expect(screen.queryByText(/fallback/i)).toBeNull();
     expect(screen.queryByText("Review or adjust what Dispatch inferred")).toBeNull();
-    fireEvent.click(screen.getByText("Retry planner"));
+    fireEvent.click(screen.getByText("Try AI again"));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 

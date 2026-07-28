@@ -53,6 +53,9 @@ export function ResearchSessionPanel({
   const visibleMessages = messages.length
     ? messages
     : [{ id: "initial-request", role: "user" as const, content: statement }];
+  const modelUnavailable = Boolean(
+    blocker && /(?:refinement|local|configured) model|model (?:request|health|route)/i.test(blocker),
+  );
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -105,8 +108,8 @@ export function ResearchSessionPanel({
 
       {blocker ? (
         <div className="research-session-blocker" role="alert">
-          <strong>Dispatch paused</strong>
-          <span>Retry this planning step without changing your request.</span>
+          <strong>{modelUnavailable ? "AI model unavailable" : "Dispatch paused"}</strong>
+          <span>{blocker}</span>
           {onClearBlocker ? (
             <button type="button" onClick={onClearBlocker}>
               {blockerActionLabel}

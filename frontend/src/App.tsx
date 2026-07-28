@@ -2214,7 +2214,13 @@ function DispatchApp() {
                     blocker={agenticBlocker}
                     working={busy || streaming}
                     onSubmitAnswer={(value) => void answerRefinement(false, value)}
-                    blockerActionLabel={agenticSession ? "Retry planner" : "Retry V2"}
+                    blockerActionLabel={
+                      agenticBlocker && /model/i.test(agenticBlocker)
+                        ? "Try AI again"
+                        : agenticSession
+                          ? "Try planning again"
+                          : "Retry V2"
+                    }
                     onClearBlocker={() => {
                       setAgenticBlocker(null);
                       setAgenticMessages((current) => current.filter(
@@ -2424,7 +2430,6 @@ function DispatchApp() {
 
 
 void ConfirmationPanel;
-
 
 
 
