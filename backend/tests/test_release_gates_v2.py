@@ -2,7 +2,168 @@
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime, timedelta
+
+from scripts import release_gate_v2 as release_gate
+from scripts.benchmark_agentic_v2 import REPORT_VERSION, summarize_live_source_evidence
 from scripts.release_gate_v2 import check_release_gates
+
+
+def _provenance(
+    *,
+    mode: str,
+    execution_kind: str,
+    synthetic: bool,
+    completed_at: datetime,
+) -> dict:
+    return {
+        "mode": mode,
+        "synthetic": synthetic,
+        "execution_kind": execution_kind,
+        "started_at": (completed_at - timedelta(minutes=1)).isoformat(),
+        "completed_at": completed_at.isoformat(),
+        "git_revision": "revision-under-test",
+        "git_dirty": False,
+        "host_execution": "local",
+        "run_id": f"run-{mode}",
+    }
+
+
+def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
+    offline = {
+        "benchmark_version": REPORT_VERSION,
+        "mode": "offline",
+        "summary": {
+            "canned_calls": 0,
+            "silent_fallbacks": 0,
+            "repeated_purposes": 0,
+            "hard_constraint_preservation_pct": 100.0,
+            "max_sse_event_bytes": 9000,
+            "median_build_duration_s": 0.1,
+        },
+        "provenance": _provenance(
+            mode="offline",
+            execution_kind="deterministic-production-components",
+            synthetic=True,
+            completed_at=completed_at,
+        ),
+    }
+    inference_scenario = {
+        "id": "clear-request",
+        "expected_clear": True,
+        "action_kind": "start_build",
+        "questions_asked": 0,
+        "valid": True,
+        "model_calls": 1,
+        "repairs": 0,
+        "duplicate_replans": 0,
+        "prompt_tokens": 100,
+        "completion_tokens": 25,
+        "model_total_ms": 400,
+        "wall_clock_s": 0.5,
+    }
+    inference = {
+        "benchmark_version": REPORT_VERSION,
+        "mode": "live-inference",
+        "summary": {
+            "total_scenarios": 1,
+            "successful_model_actions": 1,
+            "total_model_calls": 1,
+            "zero_question_clear_request_rate_pct": 100.0,
+            "repeated_purposes": 0,
+            "median_model_calls": 1,
+            "median_inference_duration_s": 0.5,
+            "p95_inference_duration_s": 0.5,
+            "total_prompt_tokens": 100,
+            "total_completion_tokens": 25,
+            "total_model_ms": 400,
+            "repair_rate_pct": 0.0,
+        },
+        "scenarios": [inference_scenario],
+        "provenance": _provenance(
+            mode="live-inference",
+            execution_kind="live-model-planner",
+            synthetic=False,
+            completed_at=completed_at,
+        ),
+    }
+    builds = [
+        {
+            "research_version": 1,
+            "status": "success",
+            "production_orchestration": True,
+            "orchestration": "backend.app.services.explore._run_exploration",
+            "duration_s": 40.0,
+            "full_pipeline_retries": 0,
+            "included_articles": 6,
+            "unresolved_articles": 0,
+            "dropped_articles": 1,
+            "quality_score": 0.8,
+            "adapters": [
+                {
+                    "source": "hacker_news",
+                    "status": "completed",
+                    "candidate_count": 8,
+                    "elapsed_ms": 300,
+                }
+            ],
+        },
+        {
+            "research_version": 2,
+            "status": "success",
+            "production_orchestration": True,
+            "orchestration": "backend.app.services.explore._run_exploration",
+            "duration_s": 50.0,
+            "full_pipeline_retries": 0,
+            "included_articles": 6,
+            "unresolved_articles": 0,
+            "dropped_articles": 0,
+            "quality_score": 0.85,
+            "adapters": [
+                {
+                    "source": "hacker_news",
+                    "status": "completed",
+                    "candidate_count": 9,
+                    "elapsed_ms": 250,
+                }
+            ],
+        },
+    ]
+    admin = {
+        "endpoint": "/api/admin/status",
+        "status": "success",
+        "bytes": 100_000,
+        "duration_s": 0.1,
+    }
+    sources = {
+        "benchmark_version": REPORT_VERSION,
+        "mode": "live-sources",
+        "summary": summarize_live_source_evidence(
+            builds,
+            admin,
+            adapters_requested=1,
+        ),
+        "builds": builds,
+        "admin_payload": admin,
+        "provenance": _provenance(
+            mode="live-sources",
+            execution_kind="live-sources-production-build",
+            synthetic=False,
+            completed_at=completed_at,
+        ),
+    }
+    return {
+        "offline": offline,
+        "live-inference": inference,
+        "live-sources": sources,
+    }
+
+
+def _write_reports(directory, reports: dict[str, dict]) -> None:
+    for mode, payload in reports.items():
+        path = directory / release_gate.REPORT_FILENAMES[mode]
+        path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 def test_release_gates_passing_metrics():
@@ -19,6 +180,7 @@ def test_release_gates_passing_metrics():
             "zero_question_clear_request_rate_pct": 80.0,
             "median_model_calls": 2,
             "successful_model_actions": 5,
+            "total_model_calls": 10,
         }},
         "live-sources": {"summary": {
             "full_pipeline_retry_rate_pct": 2.0,
@@ -50,6 +212,7 @@ def test_release_gates_failing_metrics():
             "zero_question_clear_request_rate_pct": 50.0,
             "median_model_calls": 2,
             "successful_model_actions": 5,
+            "total_model_calls": 10,
         }},
         "live-sources": {"summary": {
             "full_pipeline_retry_rate_pct": 15.0,
@@ -65,3 +228,128 @@ def test_release_gates_failing_metrics():
     passed, failures = check_release_gates(reports)
     assert passed is False
     assert len(failures) == 4
+
+
+def test_load_reports_from_configurable_evidence_dir(monkeypatch, tmp_path):
+    now = datetime(2026, 7, 27, 12, 0, tzinfo=UTC)
+    reports = _cutover_reports(now)
+    _write_reports(tmp_path, reports)
+    monkeypatch.setattr(release_gate, "_git_revision", lambda: "revision-under-test")
+
+    failures: list[str] = []
+    loaded = {
+        mode: release_gate._load_report(
+            mode,
+            failures,
+            evidence_dir=tmp_path,
+            max_age=timedelta(hours=24),
+            now=now,
+        )
+        for mode in release_gate.REPORT_FILENAMES
+    }
+
+    assert failures == []
+    assert loaded == reports
+    passed, gate_failures = check_release_gates(loaded)  # type: ignore[arg-type]
+    assert passed is True
+    assert gate_failures == []
+
+
+def test_live_report_rejects_stale_dirty_and_synthetic_provenance(
+    monkeypatch,
+    tmp_path,
+):
+    now = datetime(2026, 7, 27, 12, 0, tzinfo=UTC)
+    report = _cutover_reports(now - timedelta(days=3))["live-inference"]
+    report["provenance"]["git_dirty"] = True
+    report["provenance"]["synthetic"] = True
+    _write_reports(tmp_path, {"live-inference": report})
+    monkeypatch.setattr(release_gate, "_git_revision", lambda: "revision-under-test")
+
+    failures: list[str] = []
+    loaded = release_gate._load_report(
+        "live-inference",
+        failures,
+        evidence_dir=tmp_path,
+        max_age=timedelta(hours=24),
+        now=now,
+    )
+
+    assert loaded is not None
+    assert any("evidence is stale" in failure for failure in failures)
+    assert any("produced from dirty source" in failure for failure in failures)
+    assert any("not verified live evidence" in failure for failure in failures)
+
+
+def test_live_source_summary_tampering_is_rejected(monkeypatch, tmp_path):
+    now = datetime(2026, 7, 27, 12, 0, tzinfo=UTC)
+    report = _cutover_reports(now)["live-sources"]
+    report["summary"]["median_build_duration_s"] = 1.0
+    report["summary"]["full_pipeline_retry_rate_pct"] = 9.0
+    _write_reports(tmp_path, {"live-sources": report})
+    monkeypatch.setattr(release_gate, "_git_revision", lambda: "revision-under-test")
+
+    failures: list[str] = []
+    release_gate._load_report(
+        "live-sources",
+        failures,
+        evidence_dir=tmp_path,
+        now=now,
+    )
+
+    assert any(
+        "median_build_duration_s" in failure
+        and "does not match observed production builds" in failure
+        for failure in failures
+    )
+    assert any(
+        "full_pipeline_retry_rate_pct" in failure
+        and "does not match observed production builds" in failure
+        for failure in failures
+    )
+
+
+def test_live_inference_summary_tampering_is_rejected(monkeypatch, tmp_path):
+    now = datetime(2026, 7, 27, 12, 0, tzinfo=UTC)
+    report = _cutover_reports(now)["live-inference"]
+    report["summary"]["successful_model_actions"] = 99
+    _write_reports(tmp_path, {"live-inference": report})
+    monkeypatch.setattr(release_gate, "_git_revision", lambda: "revision-under-test")
+
+    failures: list[str] = []
+    release_gate._load_report(
+        "live-inference",
+        failures,
+        evidence_dir=tmp_path,
+        now=now,
+    )
+
+    assert any(
+        "successful_model_actions" in failure
+        and "does not match measured scenarios" in failure
+        for failure in failures
+    )
+
+
+def test_malformed_live_source_evidence_is_rejected(monkeypatch, tmp_path):
+    now = datetime(2026, 7, 27, 12, 0, tzinfo=UTC)
+    report = _cutover_reports(now)["live-sources"]
+    report["admin_payload"] = {
+        "endpoint": "/not-admin",
+        "status": "success",
+        "bytes": "small",
+    }
+    report["builds"][1]["production_orchestration"] = False
+    _write_reports(tmp_path, {"live-sources": report})
+    monkeypatch.setattr(release_gate, "_git_revision", lambda: "revision-under-test")
+
+    failures: list[str] = []
+    release_gate._load_report(
+        "live-sources",
+        failures,
+        evidence_dir=tmp_path,
+        now=now,
+    )
+
+    assert any("Admin payload was not measured" in failure for failure in failures)
+    assert any("not production orchestration" in failure for failure in failures)

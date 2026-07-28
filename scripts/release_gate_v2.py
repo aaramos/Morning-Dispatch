@@ -6,23 +6,30 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import statistics
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-from scripts.benchmark_agentic_v2 import run_benchmark_suite  # noqa: E402
+from scripts.benchmark_agentic_v2 import (  # noqa: E402
+    DEFAULT_EVIDENCE_DIR,
+    REPORT_VERSION,
+    run_benchmark_suite,
+    summarize_live_source_evidence,
+)
 
-BENCHMARK_DIR = project_root / "artifacts" / "benchmarks"
-REQUIRED_REPORTS = {
-    "offline": BENCHMARK_DIR / "benchmark_offline.json",
-    "live-inference": BENCHMARK_DIR / "benchmark_live_inference.json",
-    "live-sources": BENCHMARK_DIR / "benchmark_live_sources.json",
+REPORT_FILENAMES = {
+    "offline": "benchmark_offline.json",
+    "live-inference": "benchmark_live_inference.json",
+    "live-sources": "benchmark_live_sources.json",
 }
+DEFAULT_MAX_EVIDENCE_AGE_HOURS = 24.0
 
 
 def _number(
@@ -54,8 +61,46 @@ def _git_revision() -> str:
     return result.stdout.strip()
 
 
-def _load_report(mode: str, failures: list[str]) -> Dict[str, Any] | None:
-    path = REQUIRED_REPORTS[mode]
+def _git_dirty() -> bool:
+    result = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=project_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode != 0 or bool(result.stdout.strip())
+
+
+def _parse_timestamp(
+    value: Any,
+    *,
+    label: str,
+    failures: list[str],
+) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        failures.append(f"{label}: missing execution timestamp")
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        failures.append(f"{label}: malformed execution timestamp")
+        return None
+    if parsed.tzinfo is None:
+        failures.append(f"{label}: timestamp must include a timezone")
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _load_report(
+    mode: str,
+    failures: list[str],
+    *,
+    evidence_dir: Path = DEFAULT_EVIDENCE_DIR,
+    max_age: timedelta = timedelta(hours=DEFAULT_MAX_EVIDENCE_AGE_HOURS),
+    now: datetime | None = None,
+) -> Dict[str, Any] | None:
+    path = evidence_dir / REPORT_FILENAMES[mode]
     if not path.exists():
         failures.append(f"Gate 12: missing {path.name}")
         return None
@@ -67,25 +112,291 @@ def _load_report(mode: str, failures: list[str]) -> Dict[str, Any] | None:
     if report.get("mode") != mode:
         failures.append(f"Gate 12: {path.name} declares mode {report.get('mode')!r}")
         return None
+    if report.get("benchmark_version") != REPORT_VERSION:
+        failures.append(
+            f"Gate 12: {path.name} uses unsupported benchmark schema "
+            f"{report.get('benchmark_version')!r}"
+        )
     provenance = report.get("provenance")
     if not isinstance(provenance, dict):
         failures.append(f"Gate 12: {path.name} lacks execution provenance")
         return None
     if provenance.get("mode") != mode:
         failures.append(f"Gate 12: {path.name} provenance mode mismatch")
-    if not provenance.get("started_at") or not provenance.get("completed_at"):
-        failures.append(f"Gate 12: {path.name} lacks execution timestamps")
+    started = _parse_timestamp(
+        provenance.get("started_at"),
+        label=f"Gate 12: {path.name} started_at",
+        failures=failures,
+    )
+    completed = _parse_timestamp(
+        provenance.get("completed_at"),
+        label=f"Gate 12: {path.name} completed_at",
+        failures=failures,
+    )
+    current_time = (now or datetime.now(UTC)).astimezone(UTC)
+    if started is not None and completed is not None:
+        if completed < started:
+            failures.append(f"Gate 12: {path.name} completed before it started")
+        if completed > current_time + timedelta(minutes=5):
+            failures.append(f"Gate 12: {path.name} has a future completion timestamp")
+        if current_time - completed > max_age:
+            failures.append(f"Gate 12: {path.name} evidence is stale")
     if provenance.get("git_revision") != _git_revision():
         failures.append(f"Gate 12: {path.name} was not produced from the current revision")
+    if provenance.get("git_dirty") is not False:
+        failures.append(f"Gate 12: {path.name} was produced from dirty source")
+    if not isinstance(provenance.get("run_id"), str) or not provenance["run_id"]:
+        failures.append(f"Gate 12: {path.name} lacks a benchmark run id")
+    if provenance.get("host_execution") != "local":
+        failures.append(f"Gate 12: {path.name} has unsupported host provenance")
     if mode != "offline" and provenance.get("synthetic") is not False:
         failures.append(f"Gate 12: {path.name} is not verified live evidence")
     if mode == "offline" and provenance.get("synthetic") is not True:
         failures.append(f"Gate 12: {path.name} does not disclose deterministic execution")
+    expected_execution = {
+        "offline": "deterministic-production-components",
+        "live-inference": "live-model-planner",
+        "live-sources": "live-sources-production-build",
+    }[mode]
+    if provenance.get("execution_kind") != expected_execution:
+        failures.append(f"Gate 12: {path.name} execution provenance is invalid")
     summary = report.get("summary")
     if not isinstance(summary, dict):
         failures.append(f"Gate 12: {path.name} lacks a summary object")
         return None
+    if mode == "live-inference":
+        _validate_live_inference_evidence(report, failures)
+    elif mode == "live-sources":
+        _validate_live_source_evidence(report, failures)
     return report
+
+
+def _finite_value(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
+def _metric_matches(left: Any, right: Any) -> bool:
+    left_number = _finite_value(left)
+    right_number = _finite_value(right)
+    if left_number is None or right_number is None:
+        return left is None and right is None
+    return math.isclose(left_number, right_number, rel_tol=1e-9, abs_tol=1e-6)
+
+
+def _validate_live_inference_evidence(
+    report: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    scenarios = report.get("scenarios")
+    if not isinstance(scenarios, list) or not scenarios:
+        failures.append("Gate 12: live-inference has no measured scenario records")
+        return
+    normalized: list[dict[str, Any]] = []
+    for index, scenario in enumerate(scenarios):
+        if not isinstance(scenario, dict):
+            failures.append(
+                f"Gate 12: live-inference scenario {index} is malformed"
+            )
+            continue
+        required_numbers = (
+            "questions_asked",
+            "model_calls",
+            "repairs",
+            "duplicate_replans",
+            "prompt_tokens",
+            "completion_tokens",
+            "model_total_ms",
+            "wall_clock_s",
+        )
+        if any(_finite_value(scenario.get(key)) is None for key in required_numbers):
+            failures.append(
+                f"Gate 12: live-inference scenario {index} lacks measured model metrics"
+            )
+            continue
+        if any(float(scenario[key]) < 0 for key in required_numbers):
+            failures.append(
+                f"Gate 12: live-inference scenario {index} has negative model metrics"
+            )
+            continue
+        if not isinstance(scenario.get("valid"), bool) or not isinstance(
+            scenario.get("expected_clear"), bool
+        ):
+            failures.append(
+                f"Gate 12: live-inference scenario {index} has malformed outcome flags"
+            )
+            continue
+        normalized.append(scenario)
+    if len(normalized) != len(scenarios):
+        return
+
+    clear = [scenario for scenario in normalized if scenario["expected_clear"]]
+    expected = {
+        "total_scenarios": len(normalized),
+        "successful_model_actions": sum(scenario["valid"] for scenario in normalized),
+        "total_model_calls": sum(
+            int(scenario["model_calls"]) for scenario in normalized
+        ),
+        "zero_question_clear_request_rate_pct": (
+            round(
+                100.0
+                * sum(scenario["questions_asked"] == 0 for scenario in clear)
+                / len(clear),
+                3,
+            )
+            if clear
+            else 0.0
+        ),
+        "repeated_purposes": sum(
+            int(scenario["duplicate_replans"]) for scenario in normalized
+        ),
+        "median_model_calls": statistics.median(
+            [int(scenario["model_calls"]) for scenario in normalized]
+        ),
+        "total_prompt_tokens": sum(
+            int(scenario["prompt_tokens"]) for scenario in normalized
+        ),
+        "total_completion_tokens": sum(
+            int(scenario["completion_tokens"]) for scenario in normalized
+        ),
+        "total_model_ms": sum(
+            int(scenario["model_total_ms"]) for scenario in normalized
+        ),
+        "median_inference_duration_s": statistics.median(
+            [float(scenario["wall_clock_s"]) for scenario in normalized]
+        ),
+        "p95_inference_duration_s": sorted(
+            float(scenario["wall_clock_s"]) for scenario in normalized
+        )[
+            min(
+                len(normalized) - 1,
+                max(0, int(round((len(normalized) - 1) * 0.95))),
+            )
+        ],
+        "repair_rate_pct": round(
+            100.0
+            * sum(scenario["repairs"] > 0 for scenario in normalized)
+            / len(normalized),
+            3,
+        ),
+    }
+    summary = report.get("summary")
+    assert isinstance(summary, dict)
+    for key, expected_value in expected.items():
+        if not _metric_matches(summary.get(key), expected_value):
+            failures.append(
+                f"Gate 12: live-inference summary metric '{key}' "
+                "does not match measured scenarios"
+            )
+
+
+def _validate_live_source_evidence(
+    report: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    builds = report.get("builds")
+    admin_measurement = report.get("admin_payload")
+    if not isinstance(builds, list) or not builds:
+        failures.append("Gate 12: live-sources has no production build records")
+        return
+    if not isinstance(admin_measurement, dict):
+        failures.append("Gate 12: live-sources lacks an Admin payload measurement")
+        return
+    if (
+        admin_measurement.get("endpoint") != "/api/admin/status"
+        or admin_measurement.get("status") != "success"
+        or _finite_value(admin_measurement.get("bytes")) is None
+        or float(admin_measurement.get("bytes") or 0) <= 0
+    ):
+        failures.append(
+            "Gate 12: live-sources Admin payload was not measured from /api/admin/status"
+        )
+
+    versions: set[int] = set()
+    normalized: list[dict[str, Any]] = []
+    for index, build in enumerate(builds):
+        if not isinstance(build, dict):
+            failures.append(f"Gate 12: live-sources build {index} is malformed")
+            continue
+        version = build.get("research_version")
+        if version not in {1, 2}:
+            failures.append(
+                f"Gate 12: live-sources build {index} has no valid research version"
+            )
+            continue
+        versions.add(int(version))
+        if (
+            build.get("production_orchestration") is not True
+            or build.get("orchestration")
+            != "backend.app.services.explore._run_exploration"
+        ):
+            failures.append(
+                f"Gate 12: live-sources build {index} is not production orchestration"
+            )
+            continue
+        if build.get("status") != "success":
+            failures.append(
+                f"Gate 12: live-sources V{version} production build did not complete"
+            )
+            continue
+        required_numbers = (
+            "duration_s",
+            "full_pipeline_retries",
+            "included_articles",
+            "unresolved_articles",
+            "dropped_articles",
+            "quality_score",
+        )
+        if any(_finite_value(build.get(key)) is None for key in required_numbers):
+            failures.append(
+                f"Gate 12: live-sources build {index} lacks measured build metrics"
+            )
+            continue
+        if any(float(build[key]) < 0 for key in required_numbers):
+            failures.append(
+                f"Gate 12: live-sources build {index} has negative build metrics"
+            )
+            continue
+        if not 0.0 <= float(build["quality_score"]) <= 1.0:
+            failures.append(
+                f"Gate 12: live-sources build {index} quality score is out of bounds"
+            )
+            continue
+        adapters = build.get("adapters")
+        if not isinstance(adapters, list):
+            failures.append(
+                f"Gate 12: live-sources build {index} lacks adapter observations"
+            )
+            continue
+        normalized.append(build)
+    if versions != {1, 2}:
+        failures.append("Gate 12: live-sources must contain completed V1 and V2 builds")
+    if len(normalized) != len(builds):
+        return
+
+    summary = report.get("summary")
+    assert isinstance(summary, dict)
+    adapters_requested = summary.get("adapters_requested")
+    if (
+        isinstance(adapters_requested, bool)
+        or not isinstance(adapters_requested, int)
+        or adapters_requested < 1
+    ):
+        failures.append("Gate 12: live-sources adapters_requested is malformed")
+        return
+    derived = summarize_live_source_evidence(
+        normalized,
+        admin_measurement,
+        adapters_requested=adapters_requested,
+    )
+    for key, expected_value in derived.items():
+        if not _metric_matches(summary.get(key), expected_value):
+            failures.append(
+                f"Gate 12: live-sources summary metric '{key}' "
+                "does not match observed production builds"
+            )
 
 
 def check_offline_qualification(report: Dict[str, Any]) -> list[str]:
@@ -217,6 +528,14 @@ def check_release_gates(
     )
     if model_successes is not None and model_successes < 1:
         failures.append("Gate 12: no live refinement model action completed")
+    model_calls = _number(
+        inference,
+        "total_model_calls",
+        failures,
+        report="live-inference",
+    )
+    if model_calls is not None and model_calls < 1:
+        failures.append("Gate 12: no live refinement model call was measured")
 
     # Offline duration is intentionally not accepted as production build evidence.
     if offline.get("median_build_duration_s") is None:
@@ -230,6 +549,21 @@ def main() -> None:
         "--require-cutover",
         action="store_true",
         help="Require current, live, production-cutover evidence",
+    )
+    parser.add_argument(
+        "--evidence-dir",
+        type=Path,
+        default=DEFAULT_EVIDENCE_DIR,
+        help=(
+            "Directory containing benchmark reports "
+            f"(default: {DEFAULT_EVIDENCE_DIR})"
+        ),
+    )
+    parser.add_argument(
+        "--max-evidence-age-hours",
+        type=float,
+        default=DEFAULT_MAX_EVIDENCE_AGE_HOURS,
+        help="Maximum age of cutover evidence (default: 24 hours)",
     )
     args = parser.parse_args()
 
@@ -246,12 +580,25 @@ def main() -> None:
         return
 
     load_failures: list[str] = []
+    if args.max_evidence_age_hours <= 0 or not math.isfinite(
+        args.max_evidence_age_hours
+    ):
+        load_failures.append("Gate 12: maximum evidence age must be positive and finite")
+    if _git_dirty():
+        load_failures.append(
+            "Gate 12: production cutover requires a clean committed source tree"
+        )
     loaded: Dict[str, Dict[str, Any]] = {}
-    for mode in REQUIRED_REPORTS:
-        report = _load_report(mode, load_failures)
+    for mode in REPORT_FILENAMES:
+        report = _load_report(
+            mode,
+            load_failures,
+            evidence_dir=args.evidence_dir,
+            max_age=timedelta(hours=max(args.max_evidence_age_hours, 0.001)),
+        )
         if report is not None:
             loaded[mode] = report
-    if load_failures or len(loaded) != len(REQUIRED_REPORTS):
+    if load_failures or len(loaded) != len(REPORT_FILENAMES):
         print("PRODUCTION CUTOVER QUALIFICATION FAILED")
         for failure in load_failures:
             print(f"- {failure}")

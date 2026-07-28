@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import statistics
@@ -17,17 +18,16 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List
+from typing import Any, Dict, Iterable, Iterator, List, Mapping
 
 repo_root = Path(__file__).resolve().parent.parent
 if str(repo_root) not in sys.path:
     sys.path.insert(0, str(repo_root))
 
-from backend.agents.discovery.registry import default_source_registry  # noqa: E402
-from backend.agents.discovery.types import SourceAdapterContext, TopicProfile  # noqa: E402
 from backend.agents.research.planner import plan_next_action  # noqa: E402
 from backend.agents.research.policy import apply_strategy_delta  # noqa: E402
 from backend.agents.research.search_controller import run_adaptive_source_search  # noqa: E402
@@ -54,15 +54,17 @@ from backend.tests.fixtures.agentic_v2.scenarios import (  # noqa: E402
     load_benchmark_scenarios,
 )
 
-REPORT_VERSION = "0.2.1"
+REPORT_VERSION = "0.3.0"
 PRIVATE_SOURCE_NAMES = {"gmail", "collections", "podcasts"}
 DEFAULT_PUBLIC_LIVE_SOURCES = ("hacker_news", "academic")
+DEFAULT_EVIDENCE_DIR = repo_root / "runtime" / "release_evidence"
 _FORBIDDEN_V2_INTERVIEW_SYMBOLS = (
     "_QUESTION_VARIANTS",
     "_deterministic_question",
     "_refinement_reply_with_required_question",
     "_astream_fallback",
 )
+_COMPLETED_ADAPTER_STATUSES = {"completed"}
 
 
 def _git_value(*args: str) -> str:
@@ -82,6 +84,23 @@ def _git_value(*args: str) -> str:
 
 def _timestamp() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _source_state() -> Dict[str, Any]:
+    return {
+        "git_revision": _git_value("rev-parse", "HEAD"),
+        "git_dirty": bool(_git_value("status", "--porcelain")),
+    }
+
+
+def _require_clean_source(mode: str) -> Dict[str, Any]:
+    state = _source_state()
+    if state["git_dirty"]:
+        raise RuntimeError(
+            f"{mode} evidence requires a clean committed source tree; "
+            "commit or remove local changes before running it"
+        )
+    return state
 
 
 @contextmanager
@@ -115,15 +134,25 @@ def _isolated_runtime() -> Iterator[Path]:
             reset_settings_cache()
 
 
-def _provenance(*, mode: str, synthetic: bool, started_at: str) -> Dict[str, Any]:
+def _provenance(
+    *,
+    mode: str,
+    synthetic: bool,
+    started_at: str,
+    source_state: Mapping[str, Any] | None = None,
+    execution_kind: str,
+) -> Dict[str, Any]:
+    state = dict(source_state or _source_state())
     return {
         "mode": mode,
         "synthetic": synthetic,
+        "execution_kind": execution_kind,
         "started_at": started_at,
         "completed_at": _timestamp(),
-        "git_revision": _git_value("rev-parse", "HEAD"),
-        "git_dirty": bool(_git_value("status", "--porcelain")),
+        "git_revision": state["git_revision"],
+        "git_dirty": bool(state["git_dirty"]),
         "host_execution": "local",
+        "run_id": str(uuid.uuid4()),
     }
 
 
@@ -137,6 +166,48 @@ def _percentile(values: Iterable[float], percentile: float) -> float:
         return 0.0
     index = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * percentile))))
     return float(ordered[index])
+
+
+def _mean(values: Iterable[float]) -> float | None:
+    numbers = list(values)
+    if not numbers:
+        return None
+    return round(statistics.mean(numbers), 6)
+
+
+def _query_evidence(query: str) -> Dict[str, Any]:
+    """Record query lineage without retaining potentially sensitive query text."""
+    normalized = " ".join(str(query or "").split())
+    return {
+        "sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+        "characters": len(normalized),
+    }
+
+
+def _safe_error(exc: BaseException) -> Dict[str, str]:
+    """Return bounded error evidence without messages, paths, tokens, or tracebacks."""
+    return {"error_type": type(exc).__name__[:120]}
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically publish a complete report in the destination directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, raw_temp_path = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temp_path = Path(raw_temp_path)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def _scenario_model(scenario: BenchmarkScenario):
@@ -379,6 +450,7 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
         mode="offline",
         synthetic=True,
         started_at=started_at,
+        execution_kind="deterministic-production-components",
     )
     return report
 
@@ -387,6 +459,7 @@ async def _run_live_inference(
     scenarios: List[BenchmarkScenario],
 ) -> Dict[str, Any]:
     started_at = _timestamp()
+    source_state = _require_clean_source("live-inference")
     results: List[Dict[str, Any]] = []
     with _isolated_runtime():
         for scenario in scenarios:
@@ -427,6 +500,7 @@ async def _run_live_inference(
         "summary": {
             "total_scenarios": len(results),
             "successful_model_actions": sum(result["valid"] for result in results),
+            "total_model_calls": sum(result["model_calls"] for result in results),
             "zero_question_clear_request_rate_pct": _percent(
                 sum(result["questions_asked"] == 0 for result in clear),
                 len(clear),
@@ -444,6 +518,7 @@ async def _run_live_inference(
             ),
             "total_prompt_tokens": sum(result["prompt_tokens"] for result in results),
             "total_completion_tokens": sum(result["completion_tokens"] for result in results),
+            "total_model_ms": sum(result["model_total_ms"] for result in results),
             "repair_rate_pct": _percent(
                 sum(result["repairs"] > 0 for result in results),
                 len(results),
@@ -455,136 +530,331 @@ async def _run_live_inference(
         mode="live-inference",
         synthetic=False,
         started_at=started_at,
+        source_state=source_state,
+        execution_kind="live-model-planner",
     )
     return report
 
 
+def _build_quality_score(
+    *,
+    included: int,
+    unresolved: int,
+    dropped: int,
+    requested_sources: int,
+    completed_sources: int,
+    target_items: int,
+) -> tuple[float, Dict[str, float]]:
+    """Apply one version-neutral rubric to observed production build statistics."""
+    considered = included + unresolved + dropped
+    components = {
+        "target_coverage": min(1.0, included / max(1, target_items)),
+        "resolved_yield": included / max(1, considered),
+        "source_completion": completed_sources / max(1, requested_sources),
+    }
+    return round(statistics.mean(components.values()), 6), {
+        key: round(value, 6) for key, value in components.items()
+    }
+
+
+def _strategy_repair_evidence(progress: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    evidence: List[Dict[str, Any]] = []
+    repairs = progress.get("strategy_repairs")
+    if not isinstance(repairs, list):
+        return evidence
+    for raw_repair in repairs:
+        if not isinstance(raw_repair, dict):
+            continue
+        before = raw_repair.get("before_search_queries")
+        after = raw_repair.get("after_search_queries")
+        evidence.append(
+            {
+                "attempt": int(raw_repair.get("attempt") or 0),
+                "retry_attempt": int(raw_repair.get("retry_attempt") or 0),
+                "retry_scope": "full_pipeline",
+                "source_artifact_reuse_observed": False,
+                "trigger": str(raw_repair.get("trigger") or "unknown")[:80],
+                "changed": bool(raw_repair.get("changed")),
+                "before": [
+                    _query_evidence(str(query))
+                    for query in before
+                    if isinstance(query, str)
+                ] if isinstance(before, list) else [],
+                "after": [
+                    _query_evidence(str(query))
+                    for query in after
+                    if isinstance(query, str)
+                ] if isinstance(after, list) else [],
+            }
+        )
+    return evidence
+
+
+async def _run_production_build(
+    *,
+    research_version: int,
+    source_names: List[str],
+) -> Dict[str, Any]:
+    """Run the real production exploration orchestration in the isolated database."""
+    from backend.agents.discovery.types import TopicProfile
+    from backend.app.db import database
+    from backend.app.services import explore
+
+    topic_id = f"live-source-v{research_version}-{uuid.uuid4()}"
+    source_selection = {name: True for name in source_names}
+    target_items = 6
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": topic_id,
+            "statement": "Current open-source AI agent research",
+            "scope": "Open-source AI agent frameworks and evaluations",
+            "search_queries": ["open source AI agent framework evaluation"],
+            "source_queries": {
+                name: ["open source AI agent framework evaluation"]
+                for name in source_names
+            },
+            "source_selection": source_selection,
+            "content_limits": {"target_items": target_items},
+        }
+    )
+    database.upsert_topic_profile(profile.to_dict())
+    exploration = database.create_exploration(
+        topic_id=topic_id,
+        mode="show_now",
+        source_selection=source_selection,
+        research_version=research_version,
+    )
+    exploration_id = str(exploration["exploration_id"])
+    started = time.perf_counter()
+    try:
+        result = await explore._run_exploration(
+            topic_id,
+            mode="show_now",
+            source_selection=source_selection,
+            candidate_limit=20,
+            lookback_hours=24 * 365,
+            existing_exploration=exploration,
+        )
+        duration_s = round(time.perf_counter() - started, 3)
+        persisted = database.get_exploration(exploration_id) or {}
+        if result is None or persisted.get("status") != "complete":
+            raise RuntimeError("production exploration did not complete")
+        progress = persisted.get("progress")
+        if not isinstance(progress, dict):
+            progress = {}
+        brief = result.get("brief")
+        stats = brief.get("stats") if isinstance(brief, dict) else None
+        if not isinstance(stats, dict):
+            raise RuntimeError("production exploration did not produce build statistics")
+        discovery = result.get("discovery")
+        statuses = discovery.get("statuses") if isinstance(discovery, dict) else None
+        if not isinstance(statuses, list):
+            statuses = []
+        adapter_evidence = [
+            {
+                "source": str(status.get("name") or "")[:80],
+                "status": str(status.get("status") or "unknown")[:80],
+                "candidate_count": int(status.get("candidate_count") or 0),
+                "elapsed_ms": int(status.get("elapsed_ms") or 0),
+            }
+            for status in statuses
+            if isinstance(status, dict)
+        ]
+        completed_sources = sum(
+            evidence["status"] in _COMPLETED_ADAPTER_STATUSES
+            for evidence in adapter_evidence
+        )
+        included = int(stats.get("included_article_count") or 0)
+        unresolved = int(stats.get("unresolved_count") or 0)
+        dropped = int(stats.get("dropped_count") or 0)
+        quality_score, quality_components = _build_quality_score(
+            included=included,
+            unresolved=unresolved,
+            dropped=dropped,
+            requested_sources=len(source_names),
+            completed_sources=completed_sources,
+            target_items=target_items,
+        )
+        repairs = _strategy_repair_evidence(progress)
+        return {
+            "research_version": research_version,
+            "status": "success",
+            "production_orchestration": True,
+            "orchestration": "backend.app.services.explore._run_exploration",
+            "duration_s": duration_s,
+            "full_pipeline_retries": len(repairs),
+            "included_articles": included,
+            "unresolved_articles": unresolved,
+            "dropped_articles": dropped,
+            "quality_score": quality_score,
+            "quality_components": quality_components,
+            "adapters": adapter_evidence,
+            "query_revisions": repairs,
+        }
+    except Exception as exc:
+        return {
+            "research_version": research_version,
+            "status": "failed",
+            "production_orchestration": True,
+            "orchestration": "backend.app.services.explore._run_exploration",
+            "duration_s": round(time.perf_counter() - started, 3),
+            "full_pipeline_retries": 0,
+            **_safe_error(exc),
+        }
+
+
+async def _measure_admin_initial_payload() -> Dict[str, Any]:
+    """Measure the serialized response emitted by the real Admin status handler."""
+    from starlette.requests import Request
+
+    from backend.app.api.admin import admin_status
+
+    request = Request(
+        {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/admin/status",
+            "raw_path": b"/api/admin/status",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 0),
+            "server": ("127.0.0.1", 8000),
+            "root_path": "",
+        }
+    )
+    started = time.perf_counter()
+    try:
+        payload = await admin_status(request)
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+        return {
+            "endpoint": "/api/admin/status",
+            "status": "success",
+            "bytes": len(encoded),
+            "duration_s": round(time.perf_counter() - started, 3),
+        }
+    except Exception as exc:
+        return {
+            "endpoint": "/api/admin/status",
+            "status": "failed",
+            "bytes": None,
+            "duration_s": round(time.perf_counter() - started, 3),
+            **_safe_error(exc),
+        }
+
+
+def summarize_live_source_evidence(
+    builds: List[Mapping[str, Any]],
+    admin_measurement: Mapping[str, Any],
+    *,
+    adapters_requested: int,
+) -> Dict[str, Any]:
+    """Derive every gate metric exclusively from observed build records."""
+    completed = [
+        build
+        for build in builds
+        if build.get("status") == "success"
+        and build.get("production_orchestration") is True
+    ]
+    durations = [float(build["duration_s"]) for build in completed]
+    version_scores = {
+        version: [
+            float(build["quality_score"])
+            for build in completed
+            if build.get("research_version") == version
+        ]
+        for version in (1, 2)
+    }
+    completed_adapter_names = {
+        str(adapter.get("source"))
+        for build in completed
+        for adapter in (
+            build.get("adapters")
+            if isinstance(build.get("adapters"), list)
+            else []
+        )
+        if isinstance(adapter, dict)
+        and adapter.get("status") in _COMPLETED_ADAPTER_STATUSES
+    }
+    return {
+        "builds_requested": len(builds),
+        "builds_completed": len(completed),
+        "adapters_requested": adapters_requested,
+        "adapters_succeeded": len(completed_adapter_names),
+        "full_pipeline_retry_rate_pct": _percent(
+            sum(int(build.get("full_pipeline_retries") or 0) > 0 for build in builds),
+            len(builds),
+        ),
+        "median_build_duration_s": (
+            round(float(statistics.median(durations)), 6) if durations else None
+        ),
+        "p95_build_duration_s": (
+            round(_percentile(durations, 0.95), 6) if durations else None
+        ),
+        "max_admin_payload_bytes": (
+            int(admin_measurement["bytes"])
+            if admin_measurement.get("status") == "success"
+            and isinstance(admin_measurement.get("bytes"), int)
+            else None
+        ),
+        "v1_quality_score": _mean(version_scores[1]),
+        "v2_quality_score": _mean(version_scores[2]),
+    }
+
+
 async def _run_live_sources(source_names: List[str]) -> Dict[str, Any]:
     started_at = _timestamp()
+    source_state = _require_clean_source("live-sources")
     forbidden = sorted(set(source_names) & PRIVATE_SOURCE_NAMES)
     if forbidden:
         raise ValueError(
             "Private sources require explicit application-level authorization and "
             f"cannot run in this benchmark: {', '.join(forbidden)}"
         )
-    registry = default_source_registry()
-    adapters = {
-        adapter.name: adapter
-        for adapter in registry.adapters()
-        if adapter.name in source_names
-    }
-    missing = sorted(set(source_names) - set(adapters))
+    if not source_names:
+        raise ValueError("At least one public source adapter is required")
+
+    # Validate configured names through the same registry used by production.
+    from backend.agents.discovery.registry import default_source_registry
+
+    available = {adapter.name for adapter in default_source_registry().adapters()}
+    missing = sorted(set(source_names) - available)
     if missing:
         raise ValueError(f"Unknown public source adapter(s): {', '.join(missing)}")
 
-    results: List[Dict[str, Any]] = []
     with _isolated_runtime():
-        session = create_research_session(
-            "Current open-source AI agent research",
-            {},
-        )
-        for source_name in source_names:
-            adapter = adapters[source_name]
-            profile = TopicProfile.from_dict(
-                {
-                    "statement": "Current open-source AI agent research",
-                    "scope": "Open-source AI agent frameworks and evaluations",
-                    "search_queries": ["open source AI agent framework evaluation"],
-                    "source_queries": {
-                        source_name: ["open source AI agent framework evaluation"]
-                    },
-                    "source_selection": {source_name: True},
-                }
+        builds = [
+            await _run_production_build(
+                research_version=version,
+                source_names=source_names,
             )
-            context = SourceAdapterContext(
-                exploration_id=f"live-source-{source_name}",
-                lookback_hours=24 * 365,
-                candidate_limit=10,
-            )
-
-            async def call_adapter(
-                _source: str,
-                query: str,
-                *,
-                selected_adapter=adapter,
-            ) -> List[Dict[str, Any]]:
-                query_profile = TopicProfile.from_dict(
-                    {
-                        **profile.to_dict(),
-                        "search_queries": [query],
-                        "source_queries": {source_name: [query]},
-                    }
-                )
-                candidates = await selected_adapter.query(query_profile, context)
-                return [
-                    {
-                        "title": candidate.payload.metadata.get("title")
-                        or candidate.payload.raw_text[:160],
-                        "url": candidate.payload.original_url,
-                        "score": candidate.score,
-                    }
-                    for candidate in candidates
-                ]
-
-            started = time.perf_counter()
-            try:
-                observations, attempts = await run_adaptive_source_search(
-                    session_id=session["session_id"],
-                    source=source_name,
-                    initial_query=profile.query_for_source(source_name),
-                    adapter_func=call_adapter,
-                    max_rounds=2,
-                )
-                results.append(
-                    {
-                        "source": source_name,
-                        "status": "success",
-                        "duration_s": round(time.perf_counter() - started, 3),
-                        "query_attempts": len(attempts),
-                        "query_revisions": max(0, len(attempts) - 1),
-                        "result_count": observations[-1].result_count if observations else 0,
-                        "unique_urls": observations[-1].unique_urls if observations else 0,
-                        "topic_relevance": observations[-1].topic_relevance if observations else 0.0,
-                        "lineage": [
-                            {
-                                "attempt_id": attempt.attempt_id,
-                                "parent_attempt_id": attempt.parent_attempt_id,
-                                "query": attempt.query,
-                                "mutation_type": attempt.mutation_type,
-                                "measured_count": attempt.measured_count,
-                            }
-                            for attempt in attempts
-                        ],
-                    }
-                )
-            except Exception as exc:
-                results.append(
-                    {
-                        "source": source_name,
-                        "status": "failed",
-                        "duration_s": round(time.perf_counter() - started, 3),
-                        "error_type": type(exc).__name__,
-                    }
-                )
+            for version in (1, 2)
+        ]
+        admin_measurement = await _measure_admin_initial_payload()
     report = {
         "benchmark_version": REPORT_VERSION,
         "mode": "live-sources",
-        "summary": {
-            "adapters_requested": len(source_names),
-            "adapters_succeeded": sum(result["status"] == "success" for result in results),
-            "total_results": sum(int(result.get("result_count", 0)) for result in results),
-            "total_query_attempts": sum(int(result.get("query_attempts", 0)) for result in results),
-            "total_query_revisions": sum(int(result.get("query_revisions", 0)) for result in results),
-            "median_source_duration_s": statistics.median(
-                [float(result["duration_s"]) for result in results]
-            ) if results else 0,
-        },
-        "sources": results,
+        "summary": summarize_live_source_evidence(
+            builds,
+            admin_measurement,
+            adapters_requested=len(source_names),
+        ),
+        "builds": builds,
+        "admin_payload": admin_measurement,
     }
     report["provenance"] = _provenance(
         mode="live-sources",
         synthetic=False,
         started_at=started_at,
+        source_state=source_state,
+        execution_kind="live-sources-production-build",
     )
     return report
 
@@ -609,6 +879,15 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path)
     parser.add_argument(
+        "--evidence-dir",
+        type=Path,
+        default=DEFAULT_EVIDENCE_DIR,
+        help=(
+            "Directory for reports when --output is omitted "
+            f"(default: {DEFAULT_EVIDENCE_DIR})"
+        ),
+    )
+    parser.add_argument(
         "--sources",
         default=",".join(DEFAULT_PUBLIC_LIVE_SOURCES),
         help="Comma-separated public adapters for live-sources mode",
@@ -628,13 +907,10 @@ def main() -> None:
         report = asyncio.run(_run_live_sources(source_names))
 
     output = args.output or (
-        repo_root
-        / "artifacts"
-        / "benchmarks"
+        args.evidence_dir
         / f"benchmark_{args.mode.replace('-', '_')}.json"
     )
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(output, report)
     print(f"Benchmark completed: {args.mode}")
     print(f"Report: {output}")
     print(json.dumps(report["summary"], indent=2))
