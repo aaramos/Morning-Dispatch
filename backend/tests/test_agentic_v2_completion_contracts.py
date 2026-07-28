@@ -795,6 +795,116 @@ async def test_required_source_audit_full_chunk_repair_can_complete():
 
 
 @pytest.mark.anyio
+async def test_required_source_audit_uses_bounded_eight_candidate_chunks():
+    articles = [_article(f"Story {index}") for index in range(16)]
+
+    class CompleteAuditModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[dict[str, Any]] = []
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.calls += 1
+            prompt = json.loads(kwargs["prompt"])
+            self.prompts.append(prompt)
+            return {
+                "decisions": [
+                    {
+                        "index": int(item["index"]),
+                        "decision": "include",
+                        "confidence": 0.9,
+                        "constraint_failures": [],
+                        "reason": "Relevant.",
+                    }
+                    for item in prompt["articles"]
+                ],
+                "summary": "Every candidate was audited.",
+            }
+
+    model = CompleteAuditModel()
+    updated, _decisions, summary = await apply_source_audit(
+        {"statement": "AI infrastructure"},
+        articles,
+        lookback_hours=24,
+        model_client=model,
+        required_inference=True,
+    )
+
+    assert model.calls == 2
+    assert [
+        [int(item["index"]) for item in prompt["articles"]]
+        for prompt in model.prompts
+    ] == [list(range(8)), list(range(8, 16))]
+    assert [
+        prompt["decision_contract"]["expected_count"] for prompt in model.prompts
+    ] == [8, 8]
+    assert all("repair_turn" not in prompt for prompt in model.prompts)
+    assert len(updated) == 16
+    assert summary["candidate_count"] == 16
+    assert summary["included_count"] == 16
+
+
+@pytest.mark.anyio
+async def test_required_source_audit_repair_receives_safe_coverage_diagnostics():
+    articles = [_article(f"Story {index}") for index in range(6)]
+
+    class CoverageRepairModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[dict[str, Any]] = []
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.calls += 1
+            prompt = json.loads(kwargs["prompt"])
+            self.prompts.append(prompt)
+            indexes = [int(item["index"]) for item in prompt["articles"]]
+            if self.calls == 1:
+                indexes = indexes[:4]
+            return {
+                "decisions": [
+                    {
+                        "index": index,
+                        "decision": "include",
+                        "confidence": 0.9,
+                        "constraint_failures": [],
+                        "reason": "Relevant.",
+                    }
+                    for index in indexes
+                ],
+                "summary": "Candidate audit.",
+            }
+
+    model = CoverageRepairModel()
+    updated, _decisions, summary = await apply_source_audit(
+        {"statement": "AI infrastructure"},
+        articles,
+        lookback_hours=24,
+        model_client=model,
+        required_inference=True,
+    )
+
+    assert model.calls == 2
+    assert "repair_turn" not in model.prompts[0]
+    repair = model.prompts[1]["repair_turn"]
+    assert repair["validation_issue"] == {
+        "code": "incomplete_decision_coverage",
+        "expected_count": 6,
+        "actual_count": 4,
+        "expected_indexes": list(range(6)),
+        "missing_indexes": [4, 5],
+        "unexpected_indexes": [],
+        "duplicate_indexes": [],
+        "invalid_entry_count": 0,
+        "invalid_decision_count": 0,
+    }
+    assert "replacement JSON object" in repair["instruction"]
+    assert len(updated) == 6
+    assert summary["included_count"] == 6
+
+
+@pytest.mark.anyio
 async def test_required_blocker_is_safe_persisted_and_reports_zero_fallbacks():
     topic = upsert_topic_profile(
         {"topic_id": "topic_blocker", "statement": "Blocker persistence"}

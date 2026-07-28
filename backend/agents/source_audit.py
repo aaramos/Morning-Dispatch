@@ -29,6 +29,11 @@ RETRY_AUDIT_CANDIDATES = 4
 # the decision JSON mid-array (parse_error) and forcing the whole audit into a
 # deterministic fallback.
 AUDIT_CHUNK_SIZE = 20
+# Required V2 audit responses must contain exactly one decision for every
+# candidate. Keep those envelopes smaller than the legacy best-effort chunks so
+# one malformed long response cannot block an otherwise healthy multi-source
+# build.
+REQUIRED_AUDIT_CHUNK_SIZE = 8
 URL_DATE_RE = re.compile(r"/(20\d{2})[/-](0?[1-9]|1[0-2])(?:[/-](0?[1-9]|[12]\d|3[01]))?")
 SYNDICATED_AGGREGATOR_DOMAINS = {
     "finance.yahoo.com",
@@ -115,7 +120,8 @@ async def apply_source_audit(
     # Audit in small chunks so each model response stays within its token budget;
     # a single failing chunk degrades on its own instead of sinking the rest.
     profile_record = _profile_record(profile)
-    chunks = [candidates[i : i + AUDIT_CHUNK_SIZE] for i in range(0, len(candidates), AUDIT_CHUNK_SIZE)]
+    chunk_size = REQUIRED_AUDIT_CHUNK_SIZE if required_inference else AUDIT_CHUNK_SIZE
+    chunks = [candidates[i : i + chunk_size] for i in range(0, len(candidates), chunk_size)]
     merged_decisions: list[dict[str, Any]] = []
     summaries: list[str] = []
     total_elapsed_ms = 0
@@ -244,7 +250,7 @@ async def _audit_chunk_with_retry(
             low_yield=low_yield,
             required_inference=required_inference,
         )
-    except ModelClientError:
+    except ModelClientError as first_error:
         retry_candidates = (
             list(chunk)
             if required_inference
@@ -264,6 +270,7 @@ async def _audit_chunk_with_retry(
             compact=True,
             low_yield=low_yield,
             required_inference=required_inference,
+            repair_error=first_error if required_inference else None,
         )
 
 
@@ -280,8 +287,16 @@ async def _complete_audit(
     compact: bool,
     low_yield: bool = False,
     required_inference: bool = False,
+    repair_error: ModelClientError | None = None,
 ) -> tuple[dict[str, Any], int]:
-    prompt = _audit_prompt(profile, result_list, candidates, lookback_hours, compact=compact)
+    prompt = _audit_prompt(
+        profile,
+        result_list,
+        candidates,
+        lookback_hours,
+        compact=compact,
+        repair_issue=_audit_repair_issue(repair_error, candidates),
+    )
     system_prompt = load_prompt("source_audit")
     if low_yield:
         adjacent_terms = _profile_adjacent_terms(profile)
@@ -311,10 +326,13 @@ async def _complete_audit(
                 prompt=prompt,
                 max_tokens=max_tokens,
             )
-            if required_inference and not _valid_required_audit_payload(
-                payload,
-                candidates,
-            ):
+            validation_issue = (
+                _required_audit_payload_issue(payload, candidates)
+                if required_inference
+                else None
+            )
+            if validation_issue is not None:
+                error_detail = _audit_validation_summary(validation_issue)
                 record_model_response_metric(
                     run_id=inference_run_id,
                     article_id=article_id,
@@ -326,12 +344,9 @@ async def _complete_audit(
                     status="schema_error",
                     schema_valid=False,
                     fallback_triggered=not required_inference,
-                    error_detail="Source audit response failed schema validation",
+                    error_detail=error_detail,
                 )
-                raise ModelClientError(
-                    "Source audit response failed schema validation",
-                    status="schema_error",
-                )
+                raise _AuditPayloadError(validation_issue)
             record_model_response_metric(
                 run_id=inference_run_id,
                 article_id=article_id,
@@ -343,14 +358,13 @@ async def _complete_audit(
             )
             return payload, _elapsed_ms(started_at)
         payload = await client.complete_json(system=system_prompt, prompt=prompt, max_tokens=max_tokens)
-        if required_inference and not _valid_required_audit_payload(
-            payload,
-            candidates,
-        ):
-            raise ModelClientError(
-                "Source audit response failed schema validation",
-                status="schema_error",
-            )
+        validation_issue = (
+            _required_audit_payload_issue(payload, candidates)
+            if required_inference
+            else None
+        )
+        if validation_issue is not None:
+            raise _AuditPayloadError(validation_issue)
         return payload, _elapsed_ms(started_at)
     except TimeoutError as exc:
         timeout_error = ModelClientError(
@@ -387,26 +401,106 @@ def _valid_required_audit_payload(
     candidates: list[int],
 ) -> bool:
     """Require exactly one valid judgment for every candidate in the chunk."""
+    return _required_audit_payload_issue(payload, candidates) is None
+
+
+class _AuditPayloadError(ModelClientError):
+    """Schema failure carrying only bounded, non-content diagnostics."""
+
+    def __init__(self, validation_issue: dict[str, Any]) -> None:
+        super().__init__(
+            "Source audit response failed schema validation",
+            status="schema_error",
+        )
+        self.validation_issue = validation_issue
+
+
+def _required_audit_payload_issue(
+    payload: object,
+    candidates: list[int],
+) -> dict[str, Any] | None:
+    """Return safe structural diagnostics, never raw model output."""
     if not isinstance(payload, dict):
-        return False
+        return {
+            "code": "payload_not_object",
+            "expected_count": len(candidates),
+            "expected_indexes": list(candidates),
+        }
     decisions = payload.get("decisions")
-    if not isinstance(decisions, list) or len(decisions) != len(candidates):
-        return False
+    if not isinstance(decisions, list):
+        return {
+            "code": "decisions_not_array",
+            "expected_count": len(candidates),
+            "expected_indexes": list(candidates),
+        }
     expected = set(candidates)
     seen: set[int] = set()
+    duplicate_indexes: set[int] = set()
+    unexpected_indexes: set[int] = set()
+    invalid_entry_count = 0
+    invalid_decision_count = 0
     allowed = {"include", "exclude", "include_as_context"}
     for item in decisions:
         if not isinstance(item, dict):
-            return False
+            invalid_entry_count += 1
+            continue
         try:
             index = int(item.get("index"))
         except (TypeError, ValueError):
-            return False
+            invalid_entry_count += 1
+            continue
         decision = str(item.get("decision") or "").strip().casefold()
-        if index not in expected or index in seen or decision not in allowed:
-            return False
+        if index not in expected:
+            unexpected_indexes.add(index)
+        elif index in seen:
+            duplicate_indexes.add(index)
+        if decision not in allowed:
+            invalid_decision_count += 1
         seen.add(index)
-    return seen == expected
+    missing_indexes = sorted(expected - seen)
+    if (
+        len(decisions) == len(candidates)
+        and not missing_indexes
+        and not duplicate_indexes
+        and not unexpected_indexes
+        and invalid_entry_count == 0
+        and invalid_decision_count == 0
+    ):
+        return None
+    return {
+        "code": "incomplete_decision_coverage",
+        "expected_count": len(candidates),
+        "actual_count": len(decisions),
+        "expected_indexes": list(candidates),
+        "missing_indexes": missing_indexes,
+        "unexpected_indexes": sorted(unexpected_indexes),
+        "duplicate_indexes": sorted(duplicate_indexes),
+        "invalid_entry_count": invalid_entry_count,
+        "invalid_decision_count": invalid_decision_count,
+    }
+
+
+def _audit_repair_issue(
+    error: ModelClientError | None,
+    candidates: list[int],
+) -> dict[str, Any] | None:
+    if error is None:
+        return None
+    issue = getattr(error, "validation_issue", None)
+    if isinstance(issue, dict):
+        return dict(issue)
+    status = str(getattr(error, "status", "") or "model_error")
+    code = status if status in {"parse_error", "schema_error", "empty_output"} else "model_failure"
+    return {
+        "code": code,
+        "expected_count": len(candidates),
+        "expected_indexes": list(candidates),
+    }
+
+
+def _audit_validation_summary(issue: dict[str, Any]) -> str:
+    """Serialize bounded shape diagnostics for metrics without model content."""
+    return json.dumps(issue, sort_keys=True, separators=(",", ":"))[:1000]
 
 
 def _record_audit_error(
@@ -684,6 +778,7 @@ def _audit_prompt(
     lookback_hours: int | None,
     *,
     compact: bool = False,
+    repair_issue: dict[str, Any] | None = None,
 ) -> str:
     if lookback_hours is not None:
         cutoff = datetime.now(UTC) - timedelta(hours=max(1, int(lookback_hours)))
@@ -707,8 +802,7 @@ def _audit_prompt(
         }
     profile_record = _profile_record(profile)
     records = [_article_record(index, results[index], compact=compact) for index in indexes]
-    return json.dumps(
-        {
+    request = {
             "task": "Audit candidate sources before ranking a Morning Dispatch brief.",
             "user_request": profile_record["statement"],
             "refined_scope": profile_record["scope"],
@@ -740,6 +834,14 @@ def _audit_prompt(
                 "Return JSON only."
             ),
             "allowed_decisions": ["include", "exclude", "include_as_context"],
+            "decision_contract": {
+                "expected_count": len(indexes),
+                "expected_indexes": list(indexes),
+                "instruction": (
+                    "Return exactly one decision for every expected index, with no "
+                    "missing, duplicate, or additional indexes."
+                ),
+            },
             "articles": records,
             "schema": {
                 "decisions": [
@@ -756,9 +858,17 @@ def _audit_prompt(
                 ],
                 "summary": "short audit summary",
             },
-        },
-        ensure_ascii=False,
-    )
+        }
+    if repair_issue is not None:
+        request["repair_turn"] = {
+            "instruction": (
+                "The previous response was structurally invalid. Return a complete "
+                "replacement JSON object, not a patch. Include exactly one valid "
+                "decision for every expected index."
+            ),
+            "validation_issue": repair_issue,
+        }
+    return json.dumps(request, ensure_ascii=False)
 
 
 def _profile_record(profile: TopicProfile | dict[str, Any]) -> dict[str, Any]:
