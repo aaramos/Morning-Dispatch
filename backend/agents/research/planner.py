@@ -56,7 +56,9 @@ _PLANNER_STRING_LIST_SCHEMA: dict[str, Any] = {
 }
 
 
-def planner_response_schema() -> Dict[str, Any]:
+def planner_response_schema(
+    allowed_actions: Iterable[PlannerActionKind] | None = None,
+) -> Dict[str, Any]:
     """Provider-enforced discriminated planner contract.
 
     The previous prompt described every possible action field in one object,
@@ -199,13 +201,18 @@ def planner_response_schema() -> Dict[str, Any]:
         ],
         "additionalProperties": False,
     }
-    return {
-        "oneOf": [
+    allowed = set(allowed_actions or PlannerActionKind)
+    branches = [
+        (
+            PlannerActionKind.INFER,
             action_schema(
                 PlannerActionKind.INFER,
                 properties={"profile_patch": infer_profile},
                 required=["profile_patch"],
             ),
+        ),
+        (
+            PlannerActionKind.ASK,
             action_schema(
                 PlannerActionKind.ASK,
                 properties={"uncertainty": uncertainty},
@@ -219,20 +226,60 @@ def planner_response_schema() -> Dict[str, Any]:
                     ),
                 },
             ),
+        ),
+        (
+            PlannerActionKind.PROBE_SEARCH,
             action_schema(
                 PlannerActionKind.PROBE_SEARCH,
                 properties={"profile_patch": probe_profile},
                 required=["profile_patch"],
             ),
+        ),
+        (
+            PlannerActionKind.REVISE_STRATEGY,
             action_schema(
                 PlannerActionKind.REVISE_STRATEGY,
                 properties={"strategy_delta": strategy_delta},
                 required=["strategy_delta"],
             ),
+        ),
+        (
+            PlannerActionKind.START_BUILD,
             action_schema(PlannerActionKind.START_BUILD),
+        ),
+        (
+            PlannerActionKind.REPORT_BLOCKER,
             action_schema(PlannerActionKind.REPORT_BLOCKER),
-        ]
+        ),
+    ]
+    return {"oneOf": [branch for kind, branch in branches if kind in allowed]}
+
+
+def _allowed_planner_actions(
+    profile: Dict[str, Any],
+    budget: ResearchExecutionBudget,
+) -> set[PlannerActionKind]:
+    """Return actions that can actually execute during this planner turn."""
+    allowed = set(PlannerActionKind)
+    selection = profile.get("source_selection")
+    enabled_sources = {
+        str(source)
+        for source, enabled in (selection.items() if isinstance(selection, dict) else [])
+        if enabled is True
     }
+    observations = profile.get("probe_observations")
+    probed_sources = (
+        {str(source) for source in observations}
+        if isinstance(observations, dict)
+        else set()
+    )
+    probes_remaining = (
+        budget.probe_actions < budget.limits.max_probe_actions
+        and bool(enabled_sources - probed_sources)
+    )
+    if not probes_remaining:
+        allowed.discard(PlannerActionKind.PROBE_SEARCH)
+    return allowed
 
 
 def new_id() -> str:
@@ -365,6 +412,7 @@ def validate_planner_payload(
     payload: Dict[str, Any],
     resolved_ids: set[str] | None = None,
     seen_identities: set[StructuralIdentity] | None = None,
+    allowed_actions: set[PlannerActionKind] | None = None,
 ) -> Tuple[Optional[PlannerAction], Optional[str]]:
     """Validate a complete planner payload before any user-visible text is emitted."""
     action_str = payload.get("action")
@@ -375,6 +423,8 @@ def validate_planner_payload(
         action_kind = PlannerActionKind(action_str)
     except ValueError:
         return None, f"Invalid action_kind: {action_str}"
+    if allowed_actions is not None and action_kind not in allowed_actions:
+        return None, f"Action '{action_kind.value}' is unavailable for this turn"
 
     profile_patch = payload.get("profile_patch") or {}
     if not isinstance(profile_patch, dict):
@@ -519,6 +569,7 @@ def _budget_blocker(
 
 async def _production_llm_call(
     metrics: Dict[str, Any],
+    allowed_actions: set[PlannerActionKind],
 ) -> tuple[Optional[LLMCall], Optional[str]]:
     from backend.app.services.model_routing import client_for_agent
 
@@ -538,7 +589,7 @@ async def _production_llm_call(
             prompt=user_prompt,
             max_tokens=1200,
             json_mode=True,
-            response_schema=planner_response_schema(),
+            response_schema=planner_response_schema(allowed_actions),
         )
         metrics.update(
             {
@@ -556,17 +607,35 @@ def _planner_prompt(
     statement: str,
     profile: Dict[str, Any],
     seen: set[StructuralIdentity],
+    allowed_actions: set[PlannerActionKind],
+    budget: ResearchExecutionBudget,
 ) -> str:
     seen_payload = [
         {"kind": kind, "target": target, "purpose_key": purpose}
         for kind, target, purpose in sorted(seen)
     ]
+    allowed_payload = sorted(action.value for action in allowed_actions)
+    observations = profile.get("probe_observations")
+    probed_sources = (
+        sorted(str(source) for source in observations)
+        if isinstance(observations, dict)
+        else []
+    )
+    probes_remaining = max(
+        0,
+        budget.limits.max_probe_actions - budget.probe_actions,
+    )
     return (
         f"Current UTC date: {datetime.now(UTC).date().isoformat()}\n"
         f"Research Statement: {statement}\n"
         f"Current Profile: {json.dumps(profile, sort_keys=True)}\n"
         f"Already asked or resolved structural uncertainties: {json.dumps(seen_payload)}\n\n"
-        "Determine the next action. Do not repeat any listed structural uncertainty."
+        f"Allowed actions for this turn: {json.dumps(allowed_payload)}\n"
+        f"Search probes remaining in this cycle: {probes_remaining}\n"
+        f"Sources already probed: {json.dumps(probed_sources)}\n\n"
+        "Determine the next action using only the allowed actions. Do not repeat any "
+        "listed structural uncertainty. Never probe a source listed as already probed; "
+        "each source probe already performs bounded adaptive query mutation internally."
     )
 
 
@@ -577,6 +646,7 @@ async def _parse_with_one_repair(
     llm_call: LLMCall,
     resolved_ids: set[str],
     seen: set[StructuralIdentity],
+    allowed_actions: set[PlannerActionKind],
     metrics: Dict[str, Any],
     budget: ResearchExecutionBudget,
 ) -> tuple[Optional[PlannerAction], Optional[str]]:
@@ -591,7 +661,12 @@ async def _parse_with_one_repair(
             error = "Planner output must be a JSON object"
         else:
             payload["session_id"] = session_id
-            action, error = validate_planner_payload(payload, resolved_ids, seen)
+            action, error = validate_planner_payload(
+                payload,
+                resolved_ids,
+                seen,
+                allowed_actions,
+            )
             if action or (error and error.startswith("duplicate_uncertainty:")):
                 return action, error
 
@@ -604,7 +679,12 @@ async def _parse_with_one_repair(
     if not repaired:
         return None, error
     repaired["session_id"] = session_id
-    return validate_planner_payload(repaired, resolved_ids, seen)
+    return validate_planner_payload(
+        repaired,
+        resolved_ids,
+        seen,
+        allowed_actions,
+    )
 
 
 async def plan_next_action(
@@ -636,9 +716,13 @@ async def plan_next_action(
             if uncertainty.state != UncertaintyState.REOPENED
         ),
     }
+    allowed_actions = _allowed_planner_actions(profile, budget)
 
     if llm_call is None:
-        llm_call, unavailable_summary = await _production_llm_call(metrics)
+        llm_call, unavailable_summary = await _production_llm_call(
+            metrics,
+            allowed_actions,
+        )
         if llm_call is None:
             action = PlannerAction(
                 id=new_id(),
@@ -650,7 +734,13 @@ async def plan_next_action(
             record_agent_action(session_id, action)
             return action
 
-    prompt = _planner_prompt(statement, profile, seen)
+    prompt = _planner_prompt(
+        statement,
+        profile,
+        seen,
+        allowed_actions,
+        budget,
+    )
     action: Optional[PlannerAction] = None
     error: Optional[str] = None
 
@@ -672,6 +762,7 @@ async def plan_next_action(
                 llm_call=llm_call,
                 resolved_ids=resolved_ids,
                 seen=seen,
+                allowed_actions=allowed_actions,
                 metrics=metrics,
                 budget=budget,
             )

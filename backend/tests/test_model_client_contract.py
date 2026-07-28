@@ -66,7 +66,7 @@ async def test_planner_model_routing_uses_keyword_contract(monkeypatch):
     action = await plan_next_action(
         session_id=sid,
         statement="AI research topic",
-        profile={},
+        profile={"source_selection": {"web_search": True}},
         resolved_uncertainty_ids=[],
     )
 
@@ -76,6 +76,71 @@ async def test_planner_model_routing_uses_keyword_contract(monkeypatch):
     assert calls[0]["json_mode"] is True
     assert calls[0]["response_schema"] == planner_response_schema()
     assert len(calls[0]["response_schema"]["oneOf"]) == len(PlannerActionKind)
+    assert action.action_kind == PlannerActionKind.START_BUILD
+
+
+@pytest.mark.anyio
+async def test_production_schema_excludes_already_probed_search_action(monkeypatch):
+    session = create_research_session("Open weight model releases", {})
+    calls: list[dict] = []
+
+    class FakeKeywordClient:
+        async def complete_response(
+            self,
+            *,
+            system: str,
+            prompt: str,
+            max_tokens: int,
+            json_mode: bool,
+            response_schema: dict | None = None,
+        ):
+            calls.append({"prompt": prompt, "response_schema": response_schema})
+
+            class FakeResp:
+                content = json.dumps(
+                    {
+                        "action": "start_build",
+                        "confidence": 0.95,
+                        "summary": "I found enough evidence to begin.",
+                    }
+                )
+                total_ms = 10
+                prompt_tokens = 5
+                completion_tokens = 5
+
+            return FakeResp()
+
+    from backend.app.services.model_routing import RouteResolution
+
+    monkeypatch.setattr(
+        "backend.app.services.model_routing.client_for_agent",
+        lambda *_args, **_kwargs: RouteResolution(
+            client=FakeKeywordClient(),
+            route={"provider": "local", "model": "test-v2"},
+        ),
+    )
+
+    action = await plan_next_action(
+        session_id=session["session_id"],
+        statement=session["statement"],
+        profile={
+            "source_selection": {"web_search": True},
+            "probe_observations": {
+                "web_search": {
+                    "result_count": 9,
+                    "unique_urls": 9,
+                    "topic_relevance": 0.89,
+                },
+            },
+        },
+        resolved_uncertainty_ids=[],
+    )
+
+    branch_actions = {
+        branch["properties"]["action"]["const"]
+        for branch in calls[0]["response_schema"]["oneOf"]
+    }
+    assert "probe_search" not in branch_actions
     assert action.action_kind == PlannerActionKind.START_BUILD
 
 

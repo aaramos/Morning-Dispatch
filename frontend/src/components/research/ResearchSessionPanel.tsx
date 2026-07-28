@@ -105,8 +105,8 @@ export function ResearchSessionPanel({
 
       {blocker ? (
         <div className="research-session-blocker" role="alert">
-          <strong>Research paused</strong>
-          <span>The real planner error is shown above. No fallback question was substituted.</span>
+          <strong>Dispatch paused</strong>
+          <span>Retry this planning step without changing your request.</span>
           {onClearBlocker ? (
             <button type="button" onClick={onClearBlocker}>
               {blockerActionLabel}
@@ -134,7 +134,7 @@ export function ResearchSessionPanel({
         </form>
       ) : null}
 
-      {profile ? (
+      {profile && !blocker && !working ? (
         <details className="research-assumptions">
           <summary>Review or adjust what Dispatch inferred</summary>
           <section className="research-interpretation" aria-labelledby="research-interpretation-heading">

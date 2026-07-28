@@ -8,6 +8,7 @@ from backend.app.db.database import init_database
 from backend.app.db.research import list_agent_actions
 from backend.agents.research.types import ResearchBudgetLimits
 from backend.app.services.research_session import (
+    resume_research_session_service,
     start_research_session_service,
     submit_user_response_service,
 )
@@ -131,6 +132,11 @@ async def test_probe_executes_and_replans_without_user_turn(monkeypatch):
                 "summary": "Checking whether current evidence is sufficient.",
             })
         assert "probe_observations" in user
+        allowed_line = next(
+            line for line in user.splitlines()
+            if line.startswith("Allowed actions for this turn:")
+        )
+        assert "probe_search" not in allowed_line
         return json.dumps({
             "action": "start_build",
             "summary": "The source probe found sufficient evidence.",
@@ -274,16 +280,17 @@ async def test_planner_budget_is_shared_across_autonomous_actions():
 
 
 @pytest.mark.anyio
-async def test_probe_budget_blocks_probe_execution(monkeypatch):
+async def test_zero_probe_budget_removes_probe_action_instead_of_blocking(monkeypatch):
     async def mock_llm(system: str, user: str) -> str:
+        allowed_line = next(
+            line for line in user.splitlines()
+            if line.startswith("Allowed actions for this turn:")
+        )
+        assert "probe_search" not in allowed_line
         return json.dumps(
             {
-                "action": "probe_search",
-                "profile_patch": {
-                    "probe_source": "web_search",
-                    "probe_query": "agent benchmarks",
-                },
-                "summary": "Probe first.",
+                "action": "start_build",
+                "summary": "The request is clear enough to begin.",
             }
         )
 
@@ -306,7 +313,48 @@ async def test_probe_budget_blocks_probe_execution(monkeypatch):
         ),
     )
 
-    assert result["first_action"].action_kind == "report_blocker"
-    assert result["first_action"].metrics["stop_reason"] == (
-        "probe_actions_budget_exhausted"
+    assert result["first_action"].action_kind == "start_build"
+    assert result["session"]["status"] == "ready"
+
+
+@pytest.mark.anyio
+async def test_resume_does_not_reprobe_a_source_with_persisted_observations():
+    from backend.app.db.research import create_research_session, update_research_session
+
+    session = create_research_session(
+        "Tracking meaningful releases of open weight LLM models",
+        {
+            "source_selection": {"web_search": True},
+            "probe_observations": {
+                "web_search": {
+                    "queries": ["open weight LLM model release 2026"],
+                    "result_count": 9,
+                    "unique_urls": 9,
+                    "topic_relevance": 0.89,
+                },
+            },
+        },
     )
+    update_research_session(session["session_id"], status="blocked")
+
+    async def mock_llm(system: str, user: str) -> str:
+        allowed_line = next(
+            line for line in user.splitlines()
+            if line.startswith("Allowed actions for this turn:")
+        )
+        assert "probe_search" not in allowed_line
+        assert 'Sources already probed: ["web_search"]' in user
+        return json.dumps(
+            {
+                "action": "start_build",
+                "summary": "I found enough current evidence and can start the brief.",
+            }
+        )
+
+    result = await resume_research_session_service(
+        session["session_id"],
+        llm_call=mock_llm,
+    )
+
+    assert result["action"].action_kind == "start_build"
+    assert result["session"]["status"] == "ready"

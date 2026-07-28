@@ -65,7 +65,7 @@ describe("ResearchSessionPanel", () => {
     expect(screen.queryByText("Selects article detail level")).toBeNull();
   });
 
-  it("shows the real blocker in the transcript and allows an explicit retry", () => {
+  it("keeps failures conversational and allows an explicit retry", () => {
     const onRetry = vi.fn();
     render(
       <ResearchSessionPanel
@@ -79,6 +79,7 @@ describe("ResearchSessionPanel", () => {
           },
         ]}
         blocker="The planner returned an invalid action payload twice."
+        profile={{ scope: "AI infrastructure vendors" }}
         onSubmitAnswer={() => {}}
         onClearBlocker={onRetry}
         blockerActionLabel="Retry planner"
@@ -86,7 +87,10 @@ describe("ResearchSessionPanel", () => {
     );
 
     expect(screen.getByText("The planner returned an invalid action payload twice.")).toBeTruthy();
-    expect(screen.getByText(/No fallback question was substituted/)).toBeTruthy();
+    expect(screen.getByText("Dispatch paused")).toBeTruthy();
+    expect(screen.getByText(/Retry this planning step/)).toBeTruthy();
+    expect(screen.queryByText(/fallback/i)).toBeNull();
+    expect(screen.queryByText("Review or adjust what Dispatch inferred")).toBeNull();
     fireEvent.click(screen.getByText("Retry planner"));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
