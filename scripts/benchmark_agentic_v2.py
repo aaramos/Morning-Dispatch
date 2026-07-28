@@ -19,10 +19,13 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+import re
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterable, Iterator, List, Mapping
+from unittest.mock import patch
 
 repo_root = Path(__file__).resolve().parent.parent
 if str(repo_root) not in sys.path:
@@ -30,7 +33,6 @@ if str(repo_root) not in sys.path:
 
 from backend.agents.research.planner import plan_next_action  # noqa: E402
 from backend.agents.research.policy import apply_strategy_delta  # noqa: E402
-from backend.agents.research.search_controller import run_adaptive_source_search  # noqa: E402
 from backend.agents.research.types import (  # noqa: E402
     ChangeAuthority,
     PlannerActionKind,
@@ -43,7 +45,6 @@ from backend.app.db.research import (  # noqa: E402
     create_research_session,
     list_uncertainties,
 )
-from backend.app.services.exploration_executor import execute_exploration_build  # noqa: E402
 from backend.app.services.research_events import format_sse_message  # noqa: E402
 from backend.app.services.research_session import (  # noqa: E402
     start_research_session_service,
@@ -54,7 +55,7 @@ from backend.tests.fixtures.agentic_v2.scenarios import (  # noqa: E402
     load_benchmark_scenarios,
 )
 
-REPORT_VERSION = "0.3.0"
+REPORT_VERSION = "0.4.0"
 PRIVATE_SOURCE_NAMES = {"gmail", "collections", "podcasts"}
 DEFAULT_PUBLIC_LIVE_SOURCES = ("hacker_news", "academic")
 DEFAULT_EVIDENCE_DIR = repo_root / "runtime" / "release_evidence"
@@ -243,13 +244,26 @@ def _scenario_model(scenario: BenchmarkScenario):
                     "summary": "One material uncertainty remains.",
                 }
             )
+        if scenario.id == "scenario_04_paraphrased_interview" and calls == 2:
+            return json.dumps(
+                {
+                    "action": "ask",
+                    "uncertainty": {
+                        "kind": "subtopic_focus",
+                        "target": "different-model-key",
+                        "purpose_key": "new_key_same_information_need",
+                        "question": (
+                            "Would hardware qubit progress be the preferred focus?"
+                        ),
+                        "reason": "The answer changes retrieval and ranking.",
+                        "expected_information_gain": 0.8,
+                    },
+                    "summary": "A follow-up focus question remains.",
+                }
+            )
         return json.dumps(
             {
                 "action": "start_build",
-                "profile_patch": {
-                    "scope": scenario.request,
-                    "search_queries": [scenario.request],
-                },
                 "summary": "The request is sufficiently clear to build.",
             }
         )
@@ -258,16 +272,300 @@ def _scenario_model(scenario: BenchmarkScenario):
     return call
 
 
+_BENCHMARK_SOURCE_TYPES = {
+    "web_search": "web_search",
+    "google_news": "gmail_link",
+    "foreign_media": "foreign_web",
+    "collections": "collection_chunk",
+    "academic": "academic_paper",
+    "regulatory": "regulatory_filing",
+    "hacker_news": "hacker_news_story",
+    "reddit": "reddit_post",
+}
+
+
+class _DeterministicSourceAdapter:
+    """Offline-only adapter injected into the real DiscoveryRunner."""
+
+    def __init__(
+        self,
+        *,
+        source: str,
+        scenario: BenchmarkScenario,
+    ) -> None:
+        from backend.agents.discovery.types import CostProfile
+
+        self.name = source
+        self.scenario = scenario
+        self.cost_profile = CostProfile(
+            label="deterministic-benchmark",
+            timeout_seconds=2.0,
+        )
+        self.good_for = ("deterministic_qualification",)
+        self.calls = 0
+
+    async def query(self, profile, _context):
+        from backend.agents.digestor.base import NormalizedPayload
+        from backend.agents.discovery.types import Candidate
+
+        self.calls += 1
+        behavior = self.scenario.mock_source_results.get(self.name)
+        items = _fixture_results_for_call(
+            behavior,
+            call_number=self.calls,
+            query=profile.query_for_source(self.name),
+        )
+        candidates = []
+        for index, raw_item in enumerate(items):
+            item = dict(raw_item)
+            title = str(item.get("title") or f"{self.name} evidence {index + 1}")
+            snippet = str(item.get("snippet") or item.get("summary") or title)
+            url = str(
+                item.get("url")
+                or f"https://{self.name}.example/{self.scenario.id}/{index}"
+            )
+            source_type = _BENCHMARK_SOURCE_TYPES.get(
+                self.name,
+                "reddit_post",
+            )
+            metadata = {
+                "title": title,
+                "benchmark_adapter": self.name,
+                "story_cluster_id": url,
+                "authority_tier": "primary" if index < 3 else "secondary",
+                "entities": ["benchmark-required"],
+                "facets": list(profile.subtopics),
+            }
+            if self.name == "google_news":
+                metadata.update(
+                    {
+                        "search_query": profile.query_for_source(self.name),
+                        "search_provider": "google_news_rss",
+                    }
+                )
+            raw_text_parts = [
+                title,
+                snippet,
+                "benchmark-required",
+                snippet,
+                "This deterministic evidence is long enough for production "
+                "quality and relevance checks.",
+            ]
+            if float(item.get("score") or 0.0) >= 0.2:
+                raw_text_parts.append(self.scenario.request)
+            raw_text = " ".join(raw_text_parts)
+            payload = NormalizedPayload(
+                id=f"{self.scenario.id}-{self.name}-{index}-{hashlib.sha256(url.encode()).hexdigest()[:8]}",
+                source_type=source_type,
+                source_name=f"{self.name} deterministic fixture",
+                original_url=url,
+                published_at=datetime.now(UTC).isoformat(),
+                raw_text=raw_text,
+                metadata=metadata,
+            )
+            candidates.append(
+                Candidate(
+                    adapter=self.name,
+                    payload=payload,
+                    score=float(item.get("score") or 0.0),
+                    reason=title,
+                )
+            )
+        return candidates
+
+    async def fetch(self, candidate):
+        return candidate.payload
+
+
+class _DeterministicModelClient:
+    """Schema-valid offline inference injected into production agent stages."""
+
+    def __init__(self, agent: str) -> None:
+        self.agent = agent
+        self.calls = 0
+        self.config = SimpleNamespace(model=f"deterministic-{agent}")
+
+    async def complete_json(self, *, system: str, prompt: str, **_kwargs):
+        self.calls += 1
+        if self.agent == "translation":
+            request = json.loads(prompt)
+            body = str(request.get("body") or "")
+            title = str(request.get("title") or "Translated benchmark evidence")
+            return {
+                "can_translate": True,
+                "confidence": "high",
+                "detected_language": (
+                    str(request.get("source_language_hint") or "fr")[:2]
+                ),
+                "title_en": f"Translated: {title}"[:220],
+                "body_en": (
+                    "English translation of the deterministic foreign-media "
+                    f"fixture. {body}"
+                ),
+                "drop_reason": "",
+            }
+        if self.agent == "librarian":
+            request = json.loads(prompt)
+            return {
+                "items": [
+                    {
+                        "id": str(item["id"]),
+                        "title": f"Benchmark evidence {item['id']}",
+                        "summary": (
+                            "Grounded deterministic summary preserving the "
+                            "benchmark-required evidence."
+                        ),
+                        "keywords": ["benchmark-required", "evidence"],
+                        "content_type": "article",
+                    }
+                    for item in request.get("items", [])
+                    if isinstance(item, dict) and "id" in item
+                ]
+            }
+        if self.agent == "source_audit":
+            return {
+                "decisions": [],
+                "summary": "All deterministic candidates satisfy the source rubric.",
+            }
+        if self.agent == "editorial":
+            indexes = sorted(
+                {
+                    int(value)
+                    for value in re.findall(r'"index"\s*:\s*(\d+)', prompt)
+                }
+            )
+            return {
+                "decisions": [
+                    {
+                        "index": index,
+                        "decision": "lead" if position == 0 else "include",
+                        "section": "Noteworthy",
+                        "reason": "Deterministic benchmark editorial selection.",
+                    }
+                    for position, index in enumerate(indexes)
+                ]
+            }
+        if self.agent == "critic":
+            return {
+                "publishable": True,
+                "summary": "The deterministic brief is publishable.",
+                "findings": [],
+            }
+        raise AssertionError(
+            f"Unexpected deterministic model route: {self.agent} ({system[:40]})"
+        )
+
+
+def _fixture_results_for_call(
+    behavior: Any,
+    *,
+    call_number: int,
+    query: str,
+) -> List[Dict[str, Any]]:
+    if isinstance(behavior, list):
+        return [
+            dict(item)
+            for item in behavior
+            if isinstance(item, dict)
+        ]
+    if not isinstance(behavior, dict):
+        return []
+    empty_until = int(behavior.get("empty_until_call") or 0)
+    if call_number <= empty_until:
+        return []
+    if isinstance(behavior.get("initial"), list):
+        key = (
+            "revised"
+            if "evidence" in query.casefold() or call_number > 1
+            else "initial"
+        )
+        values = behavior.get(key)
+    else:
+        values = behavior.get("results")
+    return [
+        dict(item)
+        for item in (values or [])
+        if isinstance(item, dict)
+    ]
+
+
+async def _deterministic_fetch_articles(
+    payloads,
+    **_kwargs,
+):
+    from backend.agents.librarian.articles import ArticleFetchResult
+
+    results = []
+    for payload in payloads:
+        title = str((payload.metadata or {}).get("title") or payload.source_name)
+        results.append(
+            ArticleFetchResult(
+                payload=payload,
+                original_url=payload.original_url,
+                final_url=payload.original_url,
+                canonical_url=payload.original_url,
+                title=title,
+                text=payload.raw_text,
+                excerpt=payload.raw_text[:620],
+                domain=f"{(payload.metadata or {}).get('benchmark_adapter', 'fixture')}.example",
+                status="fetched",
+                link_score=0.9,
+            )
+        )
+    return results
+
+
+def _deterministic_select_fetch_payloads(
+    candidates,
+    **_kwargs,
+):
+    budgets: Dict[str, int] = {}
+    payloads = []
+    for candidate in candidates:
+        payloads.append(candidate.payload)
+        budgets[candidate.adapter] = budgets.get(candidate.adapter, 0) + 1
+    return payloads, budgets
+
+
+def _explicit_source_selection(source_names: Iterable[str]) -> Dict[str, bool]:
+    from backend.agents.discovery.types import DEFAULT_EXPLORE_SOURCE_SELECTION
+
+    enabled = set(source_names)
+    return {
+        source: source in enabled
+        for source in DEFAULT_EXPLORE_SOURCE_SELECTION
+    }
+
+
 async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
+    from backend.agents.discovery.registry import SourceRegistry
+    from backend.app.services import explore, model_routing
+
     started = time.perf_counter()
     model = _scenario_model(scenario)
+    source_selection = _explicit_source_selection(scenario.source_names)
     response = await start_research_session_service(
         statement=scenario.request,
         profile_override={
             "statement": scenario.request,
+            "scope": scenario.request,
             "must_have_terms": ["benchmark-required"],
-            "source_selection": {"web_search": True},
-            "_explicit_user_fields": ["must_have_terms", "source_selection"],
+            "source_selection": source_selection,
+            "source_queries": {
+                source: [f"{scenario.request} benchmark-required"]
+                for source in scenario.source_names
+            },
+            "content_limits": {
+                "target_items": max(1, scenario.expected_min_articles),
+                "min_items": {
+                    source: 1
+                    for source in scenario.source_names
+                },
+            },
+            "_explicit_user_fields": [
+                "must_have_terms",
+                "source_selection",
+            ],
         },
         llm_call=model,
     )
@@ -284,51 +582,9 @@ async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
         action = response["action"]
         session = response["session"]
 
-    fixture_results = next(iter(scenario.mock_source_results.values()), None)
-    if not isinstance(fixture_results, list):
-        fixture_results = [
-            {
-                "title": f"{scenario.title} result {index}",
-                "url": f"https://example.invalid/{scenario.id}/{index}",
-                "score": 0.8,
-            }
-            for index in range(max(3, scenario.expected_min_articles))
-        ]
-    adapter_calls = 0
-
-    async def adapter(_source: str, query: str) -> List[Dict[str, Any]]:
-        nonlocal adapter_calls
-        adapter_calls += 1
-        return [
-            {**dict(item), "query": query}
-            for item in fixture_results
-            if isinstance(item, dict)
-        ]
-
-    async def revise(_source: str, query: str, _observation) -> Dict[str, Any]:
-        return {
-            "query": f"{query} evidence",
-            "mutation_type": "diversify",
-            "reason": "Measured source yield requires another evidence angle.",
-        }
-
-    observations, attempts = await run_adaptive_source_search(
-        session_id=session["session_id"],
-        source="web_search",
-        initial_query=scenario.request,
-        adapter_func=adapter,
-        max_rounds=3,
-        query_revision_call=revise,
-    )
-    execution = execute_exploration_build(
-        exploration_id=f"offline-{scenario.id}",
-        selected_sources={"web_search": True},
-        discovery_results={"web_search": fixture_results},
-        target_count=max(1, scenario.expected_min_articles),
-    )
     uncertainties = list_uncertainties(session["session_id"])
     identities = {
-        (uncertainty.kind.value, uncertainty.target, uncertainty.purpose_key)
+        uncertainty.kind.value
         for uncertainty in uncertainties
     }
     event = format_sse_message(
@@ -340,19 +596,174 @@ async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
             "reason": "z" * 20_000,
         },
     )
-    return {
+    base = {
         "id": scenario.id,
-        "status": "blocked" if action.action_kind == PlannerActionKind.REPORT_BLOCKER else "success",
         "terminal_action": action.action_kind.value,
         "questions_asked": questions,
+        "duplicate_replans": int(action.metrics.get("duplicate_replans", 0)),
         "repeated_purposes": max(0, len(uncertainties) - len(identities)),
-        "model_calls": model.count(),  # type: ignore[attr-defined]
-        "source_query_attempts": len(attempts),
-        "query_revisions": max(0, len(attempts) - 1),
-        "full_pipeline_retries": 0,
-        "source_adapter_calls": adapter_calls,
-        "fetched_articles": observations[-1].result_count if observations else 0,
-        "included_articles": execution["final_included_count"],
+        "planner_model_calls": model.count(),  # type: ignore[attr-defined]
+        "max_sse_event_bytes": len(event.encode("utf-8")),
+    }
+    if action.action_kind == PlannerActionKind.REPORT_BLOCKER:
+        passed = scenario.mock_model_behavior == "outage"
+        return {
+            **base,
+            "status": "blocked",
+            "scenario_passed": passed,
+            "production_orchestration": False,
+            "orchestration": "not_started_due_to_planner_blocker",
+            "model_calls": model.count(),  # type: ignore[attr-defined]
+            "source_query_attempts": 0,
+            "query_revisions": 0,
+            "full_pipeline_retries": 0,
+            "source_only_retries": 0,
+            "source_artifact_reuse_observed": False,
+            "source_adapter_calls": 0,
+            "fetched_articles": 0,
+            "included_articles": 0,
+            "duration_s": round(time.perf_counter() - started, 6),
+            "endpoint_payloads": [],
+        }
+
+    adapters = [
+        _DeterministicSourceAdapter(
+            source=source,
+            scenario=scenario,
+        )
+        for source in scenario.source_names
+    ]
+    route_requests: Dict[str, int] = {}
+    route_clients: Dict[str, _DeterministicModelClient] = {}
+    revision_calls = 0
+
+    def deterministic_route(agent: str, **_kwargs):
+        route_requests[agent] = route_requests.get(agent, 0) + 1
+        client = route_clients.setdefault(
+            agent,
+            _DeterministicModelClient(agent),
+        )
+        return SimpleNamespace(client=client)
+
+    async def deterministic_revision(
+        _source,
+        query,
+        _observation,
+        **_kwargs,
+    ):
+        nonlocal revision_calls
+        revision_calls += 1
+        suffix = f"benchmark-required evidence-angle-{revision_calls}"
+        return {
+            "query": f"{query} {suffix}",
+            "mutation_type": "diversify",
+            "reason": "Measured deterministic evidence requires another angle.",
+        }
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(
+                explore,
+                "default_source_registry",
+                lambda: SourceRegistry(adapters),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                explore,
+                "fetch_articles_for_payloads",
+                _deterministic_fetch_articles,
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                explore,
+                "_select_fetch_payloads_for_budget",
+                _deterministic_select_fetch_payloads,
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                model_routing,
+                "client_for_agent",
+                deterministic_route,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "backend.agents.research.search_controller._model_production_query_revision",
+                deterministic_revision,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "backend.agents.librarian.enrichment.ModelClient.from_settings",
+                return_value=None,
+            )
+        )
+        build = await _run_production_build(
+            research_version=2,
+            source_names=scenario.source_names,
+            statement=scenario.request,
+            profile_override=dict(session.get("profile") or {}),
+            target_items=max(1, scenario.expected_min_articles),
+            topic_prefix=f"offline-{scenario.id}",
+        )
+
+    adapter_calls = {
+        adapter.name: adapter.calls
+        for adapter in adapters
+    }
+    query_revisions = int(build.get("query_revision_count") or 0)
+    retry_scope = str(build.get("retry_scope") or "none")
+    duplicate_count = int(
+        (
+            build.get("story_clustering")
+            if isinstance(build.get("story_clustering"), dict)
+            else {}
+        ).get("duplicate_count")
+        or 0
+    )
+    claimed_sources = {
+        str(item.get("source"))
+        for item in build.get("adapters", [])
+        if isinstance(item, dict)
+    }
+    scenario_passed = all(
+        (
+            build.get("status") == "success",
+            build.get("production_orchestration") is True,
+            set(scenario.source_names).issubset(claimed_sources),
+            int(build.get("included_articles") or 0)
+            >= scenario.expected_min_articles,
+            query_revisions >= scenario.expected_query_revisions,
+            retry_scope == scenario.expected_retry_scope,
+            duplicate_count >= scenario.expected_duplicate_count,
+        )
+    )
+    return {
+        **base,
+        **build,
+        "scenario_passed": scenario_passed,
+        "model_calls": (
+            model.count()  # type: ignore[attr-defined]
+            + sum(client.calls for client in route_clients.values())
+        ),
+        "per_agent_route_requests": route_requests,
+        "per_agent_model_calls": {
+            agent: client.calls
+            for agent, client in sorted(route_clients.items())
+        },
+        "per_model_calls": {
+            str(client.config.model): client.calls
+            for client in sorted(
+                route_clients.values(),
+                key=lambda item: str(item.config.model),
+            )
+        },
+        "query_revision_model_calls": revision_calls,
+        "source_adapter_calls": sum(adapter_calls.values()),
+        "source_adapter_calls_by_lane": adapter_calls,
         "duration_s": round(time.perf_counter() - started, 6),
         "max_sse_event_bytes": len(event.encode("utf-8")),
     }
@@ -389,6 +800,137 @@ def _constraint_preservation_measurement() -> float:
     return 100.0 if preserved else 0.0
 
 
+def _strategy_rollback_next_run_measurement() -> bool:
+    from backend.app.db import database
+    from backend.app.db.research import save_strategy_version
+    from backend.app.services.strategy_learning import (
+        apply_active_strategy_overlay,
+        rollback_strategy,
+    )
+
+    topic_id = f"benchmark-rollback-{uuid.uuid4()}"
+    base_profile = {
+        "topic_id": topic_id,
+        "statement": "Benchmark rollback",
+        "scope": "Benchmark rollback",
+        "keywords": ["base"],
+        "source_selection": _explicit_source_selection(["web_search"]),
+    }
+    database.upsert_topic_profile(base_profile)
+    first = SearchStrategyVersion(
+        version_id=f"{topic_id}-v1",
+        topic_id=topic_id,
+        version_number=1,
+        created_at=_timestamp(),
+        profile_snapshot={
+            **base_profile,
+            "keywords": ["champion"],
+        },
+        is_active=True,
+    )
+    second = SearchStrategyVersion(
+        version_id=f"{topic_id}-v2",
+        topic_id=topic_id,
+        version_number=2,
+        created_at=_timestamp(),
+        profile_snapshot={
+            **base_profile,
+            "keywords": ["challenger"],
+        },
+        is_active=False,
+    )
+    save_strategy_version(first)
+    save_strategy_version(second)
+    activated = rollback_strategy(topic_id, second.version_id)
+    next_run = apply_active_strategy_overlay(topic_id, base_profile)
+    return bool(
+        activated is not None
+        and next_run.get("_active_strategy_version_id") == second.version_id
+        and next_run.get("keywords") == ["challenger"]
+    )
+
+
+def _offline_cross_matrix(
+    results: List[Mapping[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    by_id = {
+        str(result.get("id")): result
+        for result in results
+    }
+    clear = by_id.get("scenario_01_clear_current_events", {})
+    paraphrase = by_id.get("scenario_04_paraphrased_interview", {})
+    blocker = by_id.get("scenario_10_model_outage", {})
+    source_retry = by_id.get("scenario_06_sparse_results", {})
+    successful_builds = [
+        result
+        for result in results
+        if result.get("production_orchestration") is True
+    ]
+    max_payload = max(
+        (
+            int(result.get("max_primary_endpoint_bytes") or 0)
+            for result in successful_builds
+        ),
+        default=0,
+    )
+    return {
+        "clear_request_zero_question": {
+            "passed": clear.get("questions_asked") == 0,
+            "scenario_id": "scenario_01_clear_current_events",
+        },
+        "different_key_paraphrase_duplicate": {
+            "passed": (
+                int(paraphrase.get("duplicate_replans") or 0) >= 1
+                and int(paraphrase.get("repeated_purposes") or 0) == 0
+            ),
+            "scenario_id": "scenario_04_paraphrased_interview",
+        },
+        "model_outage_blocker": {
+            "passed": (
+                blocker.get("terminal_action")
+                == PlannerActionKind.REPORT_BLOCKER.value
+                and blocker.get("production_orchestration") is False
+            ),
+            "scenario_id": "scenario_10_model_outage",
+        },
+        "constraints_through_adaptive_build": {
+            "passed": all(
+                (
+                    result.get("constraint_preservation")
+                    if isinstance(result.get("constraint_preservation"), dict)
+                    else {}
+                ).get("preserved")
+                is True
+                for result in successful_builds
+            ),
+            "build_count": len(successful_builds),
+        },
+        "source_only_artifact_reuse": {
+            "passed": (
+                source_retry.get("retry_scope") == "source_only"
+                and source_retry.get("source_artifact_reuse_observed") is True
+                and int(source_retry.get("full_pipeline_retries") or 0) == 0
+            ),
+            "scenario_id": "scenario_06_sparse_results",
+        },
+        "strategy_rollback_next_run": {
+            "passed": _strategy_rollback_next_run_measurement(),
+        },
+        "canonical_exploration_state": {
+            "passed": all(
+                result.get("canonical_exploration") is True
+                for result in successful_builds
+            ),
+            "build_count": len(successful_builds),
+        },
+        "primary_payload_bounds": {
+            "passed": max_payload < 150 * 1024,
+            "max_bytes": max_payload,
+            "limit_bytes": 150 * 1024,
+        },
+    }
+
+
 def _canned_interview_reference_count() -> int:
     paths = [
         repo_root / "backend" / "agents" / "research",
@@ -408,6 +950,7 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
     started_at = _timestamp()
     with _isolated_runtime():
         results = [await _offline_scenario(scenario) for scenario in scenarios]
+        cross_matrix = _offline_cross_matrix(results)
     clear_results = [
         result
         for result, scenario in zip(results, scenarios, strict=True)
@@ -415,11 +958,20 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
         and scenario.mock_model_behavior != "outage"
     ]
     durations = [float(result["duration_s"]) for result in results]
+    source_only = [
+        result
+        for result in results
+        if int(result.get("source_only_retries") or 0) > 0
+    ]
     report = {
         "benchmark_version": REPORT_VERSION,
         "mode": "offline",
         "summary": {
             "total_scenarios": len(results),
+            "failed_scenarios": sum(
+                result.get("scenario_passed") is not True
+                for result in results
+            ),
             "zero_question_clear_request_rate_pct": _percent(
                 sum(result["questions_asked"] == 0 for result in clear_results),
                 len(clear_results),
@@ -437,20 +989,45 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
                 sum(int(result.get("full_pipeline_retries", 0)) > 0 for result in results),
                 len(results),
             ),
+            "v2_full_pipeline_retry_count": sum(
+                int(result.get("full_pipeline_retries") or 0)
+                for result in results
+            ),
+            "source_only_retry_count": sum(
+                int(result.get("source_only_retries") or 0)
+                for result in results
+            ),
+            "source_artifact_reuse_rate_pct": _percent(
+                sum(
+                    result.get("source_artifact_reuse_observed") is True
+                    for result in source_only
+                ),
+                len(source_only),
+            ),
             "median_model_calls": statistics.median(
                 [int(result["model_calls"]) for result in results]
             ),
             "median_build_duration_s": statistics.median(durations),
             "p95_build_duration_s": _percentile(durations, 0.95),
             "max_sse_event_bytes": max(result["max_sse_event_bytes"] for result in results),
+            "max_primary_endpoint_bytes": max(
+                int(result.get("max_primary_endpoint_bytes") or 0)
+                for result in results
+            ),
+            "cross_matrix_passed": sum(
+                item.get("passed") is True
+                for item in cross_matrix.values()
+            ),
+            "cross_matrix_total": len(cross_matrix),
         },
         "scenarios": results,
+        "cross_matrix": cross_matrix,
     }
     report["provenance"] = _provenance(
         mode="offline",
         synthetic=True,
         started_at=started_at,
-        execution_kind="deterministic-production-components",
+        execution_kind="deterministic-production-orchestration",
     )
     return report
 
@@ -559,6 +1136,45 @@ def _build_quality_score(
 
 def _strategy_repair_evidence(progress: Mapping[str, Any]) -> List[Dict[str, Any]]:
     evidence: List[Dict[str, Any]] = []
+    executor = progress.get("agentic_executor")
+    if isinstance(executor, dict):
+        reuse_counts = executor.get("reused_artifact_counts")
+        reuse_counts = reuse_counts if isinstance(reuse_counts, dict) else {}
+        retry_scope = str(executor.get("retry_scope") or "none")
+        evidence.append(
+            {
+                "attempt": 1,
+                "retry_attempt": 2 if retry_scope != "none" else 0,
+                "retry_scope": retry_scope,
+                "source_artifact_reuse_observed": (
+                    retry_scope == "source_only"
+                    and any(int(value or 0) > 0 for value in reuse_counts.values())
+                ),
+                "retried_sources": [
+                    str(source)[:80]
+                    for source in executor.get("retried_sources", [])
+                    if isinstance(source, str)
+                ],
+                "reused_sources": [
+                    str(source)[:80]
+                    for source in executor.get("reused_sources", [])
+                    if isinstance(source, str)
+                ],
+                "reused_artifact_counts": {
+                    str(key)[:80]: max(0, int(value or 0))
+                    for key, value in reuse_counts.items()
+                },
+                "stop_reason": str(
+                    executor.get("stop_reason") or "unknown"
+                )[:80],
+                "measured_gain": int(
+                    executor.get("measured_gain") or 0
+                ),
+                "final_included_gain": int(
+                    executor.get("final_included_gain") or 0
+                ),
+            }
+        )
     repairs = progress.get("strategy_repairs")
     if not isinstance(repairs, list):
         return evidence
@@ -571,8 +1187,12 @@ def _strategy_repair_evidence(progress: Mapping[str, Any]) -> List[Dict[str, Any
             {
                 "attempt": int(raw_repair.get("attempt") or 0),
                 "retry_attempt": int(raw_repair.get("retry_attempt") or 0),
-                "retry_scope": "full_pipeline",
-                "source_artifact_reuse_observed": False,
+                "retry_scope": str(
+                    raw_repair.get("retry_scope") or "full_pipeline"
+                )[:80],
+                "source_artifact_reuse_observed": bool(
+                    raw_repair.get("source_artifact_reuse_observed")
+                ),
                 "trigger": str(raw_repair.get("trigger") or "unknown")[:80],
                 "changed": bool(raw_repair.get("changed")),
                 "before": [
@@ -590,31 +1210,84 @@ def _strategy_repair_evidence(progress: Mapping[str, Any]) -> List[Dict[str, Any
     return evidence
 
 
+def _primary_endpoint_payload_sizes(
+    *,
+    exploration_id: str,
+    persisted: Mapping[str, Any],
+    result: Mapping[str, Any],
+) -> List[Dict[str, Any]]:
+    payloads = (
+        (
+            f"/api/explore/explorations/{exploration_id}",
+            persisted,
+        ),
+        (
+            f"/api/explore/explorations/{exploration_id}/discovery",
+            result.get("discovery") or {},
+        ),
+        (
+            f"/api/explore/explorations/{exploration_id}/brief",
+            result.get("brief") or {},
+        ),
+    )
+    evidence: List[Dict[str, Any]] = []
+    for endpoint, payload in payloads:
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+        evidence.append(
+            {
+                "endpoint": endpoint,
+                "bytes": len(encoded),
+                "status": "success",
+            }
+        )
+    return evidence
+
+
 async def _run_production_build(
     *,
     research_version: int,
     source_names: List[str],
+    statement: str = "Current open-source AI agent research",
+    profile_override: Mapping[str, Any] | None = None,
+    target_items: int = 6,
+    topic_prefix: str = "live-source",
 ) -> Dict[str, Any]:
     """Run the real production exploration orchestration in the isolated database."""
     from backend.agents.discovery.types import TopicProfile
     from backend.app.db import database
     from backend.app.services import explore
 
-    topic_id = f"live-source-v{research_version}-{uuid.uuid4()}"
-    source_selection = {name: True for name in source_names}
-    target_items = 6
+    topic_id = f"{topic_prefix}-v{research_version}-{uuid.uuid4()}"
+    source_selection = _explicit_source_selection(source_names)
+    override = dict(profile_override or {})
     profile = TopicProfile.from_dict(
         {
+            **override,
             "topic_id": topic_id,
-            "statement": "Current open-source AI agent research",
-            "scope": "Open-source AI agent frameworks and evaluations",
-            "search_queries": ["open source AI agent framework evaluation"],
-            "source_queries": {
-                name: ["open source AI agent framework evaluation"]
-                for name in source_names
-            },
+            "statement": statement,
+            "scope": str(override.get("scope") or statement),
+            "search_queries": list(
+                override.get("search_queries")
+                or [statement]
+            ),
+            "source_queries": dict(
+                override.get("source_queries")
+                or {
+                    name: [statement]
+                    for name in source_names
+                }
+            ),
             "source_selection": source_selection,
-            "content_limits": {"target_items": target_items},
+            "content_limits": {
+                **dict(override.get("content_limits") or {}),
+                "target_items": target_items,
+            },
         }
     )
     database.upsert_topic_profile(profile.to_dict())
@@ -675,21 +1348,145 @@ async def _run_production_build(
             completed_sources=completed_sources,
             target_items=target_items,
         )
+        raw_model_usage = stats.get("model_usage")
+        model_usage = [
+            {
+                "model": str(item.get("model") or "unknown")[:160],
+                "mode": str(item.get("mode") or "unknown")[:80],
+                "call_count": max(0, int(item.get("call_count") or 0)),
+                "success_count": max(0, int(item.get("success_count") or 0)),
+                "failure_count": max(0, int(item.get("failure_count") or 0)),
+            }
+            for item in (
+                raw_model_usage
+                if isinstance(raw_model_usage, list)
+                else []
+            )
+            if isinstance(item, dict)
+        ]
         repairs = _strategy_repair_evidence(progress)
+        executor = (
+            progress.get("agentic_executor")
+            if isinstance(progress.get("agentic_executor"), dict)
+            else {}
+        )
+        pipeline_budget = (
+            executor.get("budget")
+            if isinstance(executor.get("budget"), dict)
+            else {}
+        )
+        from backend.app.db.research import list_query_attempt_records
+
+        query_attempts = list_query_attempt_records(exploration_id)
+        query_lineage = [
+            {
+                "attempt_id": str(attempt.get("attempt_id") or "")[:80],
+                "parent_attempt_id": (
+                    str(attempt.get("parent_attempt_id"))[:80]
+                    if attempt.get("parent_attempt_id")
+                    else None
+                ),
+                "source": str(attempt.get("source") or "")[:80],
+                "query": _query_evidence(str(attempt.get("query") or "")),
+                "measured_count": int(attempt.get("measured_count") or 0),
+                "included_count": int(attempt.get("included_count") or 0),
+                "stop_reason": str(
+                    attempt.get("stop_reason") or ""
+                )[:80],
+                "adopted": bool(attempt.get("adopted")),
+            }
+            for attempt in query_attempts
+        ]
+        endpoint_payloads = _primary_endpoint_payload_sizes(
+            exploration_id=exploration_id,
+            persisted=persisted,
+            result=result,
+        )
+        full_pipeline_retries = sum(
+            item.get("retry_scope") == "full_pipeline"
+            for item in repairs
+        )
+        source_only_retries = sum(
+            item.get("retry_scope") == "source_only"
+            for item in repairs
+        )
+        source_artifact_reuse = any(
+            item.get("retry_scope") == "source_only"
+            and item.get("source_artifact_reuse_observed") is True
+            for item in repairs
+        )
+        discovery_profile = (
+            discovery.get("topic_profile")
+            if isinstance(discovery, dict)
+            and isinstance(discovery.get("topic_profile"), dict)
+            else {}
+        )
         return {
             "research_version": research_version,
             "status": "success",
             "production_orchestration": True,
             "orchestration": "backend.app.services.explore._run_exploration",
             "duration_s": duration_s,
-            "full_pipeline_retries": len(repairs),
+            "canonical_exploration": (
+                str(persisted.get("exploration_id") or "")
+                == exploration_id
+                == str(result["exploration"].get("exploration_id") or "")
+            ),
+            "full_pipeline_retries": full_pipeline_retries,
+            "source_only_retries": source_only_retries,
+            "retry_scope": str(executor.get("retry_scope") or "none"),
+            "source_artifact_reuse_observed": source_artifact_reuse,
             "included_articles": included,
             "unresolved_articles": unresolved,
             "dropped_articles": dropped,
             "quality_score": quality_score,
             "quality_components": quality_components,
+            "build_model_call_count": int(stats.get("model_call_count") or 0),
+            "model_usage": model_usage,
             "adapters": adapter_evidence,
             "query_revisions": repairs,
+            "query_revision_count": sum(
+                bool(attempt.get("parent_attempt_id"))
+                for attempt in query_attempts
+            ),
+            "query_lineage": query_lineage,
+            "stage_seconds": dict(stats.get("stage_seconds") or {}),
+            "attempt_stage_seconds": list(
+                pipeline_budget.get("attempt_stage_seconds") or []
+            ),
+            "pipeline_budget": pipeline_budget,
+            "story_clustering": dict(
+                progress.get("story_clustering") or {}
+            ),
+            "early_rank": dict(progress.get("early_rank") or {}),
+            "constraint_preservation": {
+                "must_have_terms": list(
+                    discovery_profile.get("must_have_terms") or []
+                ),
+                "source_selection": dict(
+                    discovery_profile.get("source_selection") or {}
+                ),
+                "preserved": (
+                    "benchmark-required"
+                    in discovery_profile.get("must_have_terms", [])
+                    and all(
+                        discovery_profile.get("source_selection", {}).get(source)
+                        is True
+                        for source in source_names
+                    )
+                )
+                if profile_override is not None
+                else True,
+            },
+            "endpoint_payloads": endpoint_payloads,
+            "max_primary_endpoint_bytes": max(
+                (
+                    int(item["bytes"])
+                    for item in endpoint_payloads
+                    if isinstance(item.get("bytes"), int)
+                ),
+                default=0,
+            ),
         }
     except Exception as exc:
         return {
@@ -699,6 +1496,9 @@ async def _run_production_build(
             "orchestration": "backend.app.services.explore._run_exploration",
             "duration_s": round(time.perf_counter() - started, 3),
             "full_pipeline_retries": 0,
+            "source_only_retries": 0,
+            "retry_scope": "none",
+            "source_artifact_reuse_observed": False,
             **_safe_error(exc),
         }
 
@@ -783,6 +1583,16 @@ def summarize_live_source_evidence(
         if isinstance(adapter, dict)
         and adapter.get("status") in _COMPLETED_ADAPTER_STATUSES
     }
+    source_only = [
+        build
+        for build in completed
+        if int(build.get("source_only_retries") or 0) > 0
+    ]
+    primary_payload_sizes = [
+        int(build.get("max_primary_endpoint_bytes") or 0)
+        for build in completed
+        if isinstance(build.get("max_primary_endpoint_bytes"), int)
+    ]
     return {
         "builds_requested": len(builds),
         "builds_completed": len(completed),
@@ -792,6 +1602,24 @@ def summarize_live_source_evidence(
             sum(int(build.get("full_pipeline_retries") or 0) > 0 for build in builds),
             len(builds),
         ),
+        "v2_full_pipeline_retry_count": sum(
+            int(build.get("full_pipeline_retries") or 0)
+            for build in builds
+            if build.get("research_version") == 2
+        ),
+        "source_only_retry_count": sum(
+            int(build.get("source_only_retries") or 0)
+            for build in completed
+        ),
+        "source_artifact_reuse_rate_pct": _percent(
+            sum(
+                build.get("source_artifact_reuse_observed") is True
+                for build in source_only
+            ),
+            len(source_only),
+        )
+        if source_only
+        else None,
         "median_build_duration_s": (
             round(float(statistics.median(durations)), 6) if durations else None
         ),
@@ -802,6 +1630,11 @@ def summarize_live_source_evidence(
             int(admin_measurement["bytes"])
             if admin_measurement.get("status") == "success"
             and isinstance(admin_measurement.get("bytes"), int)
+            else None
+        ),
+        "max_primary_endpoint_bytes": (
+            max(primary_payload_sizes)
+            if primary_payload_sizes
             else None
         ),
         "v1_quality_score": _mean(version_scores[1]),

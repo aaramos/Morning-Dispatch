@@ -23,17 +23,51 @@ def test_load_benchmark_scenarios():
 def test_run_offline_benchmark():
     report = run_benchmark_suite("offline")
 
-    assert report["benchmark_version"] == "0.3.0"
+    assert report["benchmark_version"] == "0.4.0"
     assert report["mode"] == "offline"
     assert report["summary"]["total_scenarios"] == 10
+    assert report["summary"]["failed_scenarios"] == 0
     assert report["summary"]["zero_question_clear_request_rate_pct"] >= 70.0
     assert report["summary"]["hard_constraint_preservation_pct"] == 100.0
+    assert report["summary"]["v2_full_pipeline_retry_count"] == 0
+    assert report["summary"]["source_only_retry_count"] >= 1
+    assert report["summary"]["source_artifact_reuse_rate_pct"] == 100.0
+    assert report["summary"]["max_primary_endpoint_bytes"] < 150 * 1024
+    assert report["summary"]["cross_matrix_passed"] == report["summary"]["cross_matrix_total"]
     assert len(report["scenarios"]) == 10
     assert report["provenance"]["synthetic"] is True
     assert (
         report["provenance"]["execution_kind"]
-        == "deterministic-production-components"
+        == "deterministic-production-orchestration"
     )
+    assert all(item["scenario_passed"] for item in report["scenarios"])
+    assert all(item["passed"] for item in report["cross_matrix"].values())
+
+    by_id = {item["id"]: item for item in report["scenarios"]}
+    assert by_id["scenario_04_paraphrased_interview"]["duplicate_replans"] >= 1
+    assert by_id["scenario_06_sparse_results"]["retry_scope"] == "source_only"
+    assert by_id["scenario_06_sparse_results"]["source_artifact_reuse_observed"] is True
+    assert by_id["scenario_01_clear_current_events"]["per_agent_model_calls"] == {
+        "critic": 1,
+        "editorial": 1,
+        "librarian": 1,
+        "source_audit": 1,
+        "translation": 0,
+    }
+    assert (
+        by_id["scenario_08_foreign_media"]["per_agent_model_calls"]["translation"]
+        >= 1
+    )
+    assert by_id["scenario_10_model_outage"]["status"] == "blocked"
+    assert by_id["scenario_10_model_outage"]["production_orchestration"] is False
+    for scenario in load_benchmark_scenarios():
+        if scenario.mock_model_behavior == "outage":
+            continue
+        observed_sources = {
+            item["source"]
+            for item in by_id[scenario.id]["adapters"]
+        }
+        assert set(scenario.source_names).issubset(observed_sources)
 
 
 def test_live_source_summary_is_derived_from_observed_builds():
@@ -80,9 +114,13 @@ def test_live_source_summary_is_derived_from_observed_builds():
         "adapters_requested": 2,
         "adapters_succeeded": 2,
         "full_pipeline_retry_rate_pct": 50.0,
+        "v2_full_pipeline_retry_count": 0,
+        "source_only_retry_count": 0,
+        "source_artifact_reuse_rate_pct": None,
         "median_build_duration_s": 60.0,
         "p95_build_duration_s": 80.0,
         "max_admin_payload_bytes": 12_345,
+        "max_primary_endpoint_bytes": None,
         "v1_quality_score": 0.72,
         "v2_quality_score": 0.81,
     }
@@ -111,6 +149,8 @@ def test_live_source_summary_fails_closed_when_builds_are_incomplete():
     assert summary["median_build_duration_s"] is None
     assert summary["p95_build_duration_s"] is None
     assert summary["max_admin_payload_bytes"] is None
+    assert summary["max_primary_endpoint_bytes"] is None
+    assert summary["source_artifact_reuse_rate_pct"] is None
     assert summary["v1_quality_score"] is None
     assert summary["v2_quality_score"] is None
 
@@ -130,9 +170,22 @@ def test_query_and_error_evidence_do_not_retain_sensitive_text():
     assert error_evidence == {"error_type": "RuntimeError"}
 
 
-def test_retry_evidence_discloses_full_pipeline_scope_without_raw_queries():
+def test_retry_evidence_uses_executor_scope_and_sanitizes_legacy_queries():
     evidence = benchmark._strategy_repair_evidence(
         {
+            "agentic_executor": {
+                "retry_scope": "source_only",
+                "retried_sources": ["academic"],
+                "reused_sources": ["web_search"],
+                "reused_artifact_counts": {
+                    "fetch": 3,
+                    "enrichment": 3,
+                    "audit": 3,
+                },
+                "stop_reason": "target_reached",
+                "measured_gain": 3,
+                "final_included_gain": 2,
+            },
             "strategy_repairs": [
                 {
                     "attempt": 1,
@@ -146,8 +199,11 @@ def test_retry_evidence_discloses_full_pipeline_scope_without_raw_queries():
         }
     )
 
-    assert evidence[0]["retry_scope"] == "full_pipeline"
-    assert evidence[0]["source_artifact_reuse_observed"] is False
+    assert evidence[0]["retry_scope"] == "source_only"
+    assert evidence[0]["source_artifact_reuse_observed"] is True
+    assert evidence[0]["reused_sources"] == ["web_search"]
+    assert evidence[1]["retry_scope"] == "full_pipeline"
+    assert evidence[1]["source_artifact_reuse_observed"] is False
     assert "sensitive" not in json.dumps(evidence)
 
 

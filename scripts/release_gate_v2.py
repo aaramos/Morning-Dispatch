@@ -154,7 +154,7 @@ def _load_report(
     if mode == "offline" and provenance.get("synthetic") is not True:
         failures.append(f"Gate 12: {path.name} does not disclose deterministic execution")
     expected_execution = {
-        "offline": "deterministic-production-components",
+        "offline": "deterministic-production-orchestration",
         "live-inference": "live-model-planner",
         "live-sources": "live-sources-production-build",
     }[mode]
@@ -344,10 +344,13 @@ def _validate_live_source_evidence(
         required_numbers = (
             "duration_s",
             "full_pipeline_retries",
+            "source_only_retries",
             "included_articles",
             "unresolved_articles",
             "dropped_articles",
             "quality_score",
+            "max_primary_endpoint_bytes",
+            "build_model_call_count",
         )
         if any(_finite_value(build.get(key)) is None for key in required_numbers):
             failures.append(
@@ -368,6 +371,91 @@ def _validate_live_source_evidence(
         if not isinstance(adapters, list):
             failures.append(
                 f"Gate 12: live-sources build {index} lacks adapter observations"
+            )
+            continue
+        model_usage = build.get("model_usage")
+        if not isinstance(model_usage, list) or not model_usage:
+            failures.append(
+                f"Gate 12: live-sources build {index} lacks per-model call evidence"
+            )
+            continue
+        valid_model_usage = all(
+            isinstance(item, dict)
+            and isinstance(item.get("model"), str)
+            and bool(str(item["model"]).strip())
+            and isinstance(item.get("mode"), str)
+            and _finite_value(item.get("call_count")) is not None
+            and _finite_value(item.get("success_count")) is not None
+            and _finite_value(item.get("failure_count")) is not None
+            and float(item["call_count"]) >= 0
+            and float(item["success_count"]) >= 0
+            and float(item["failure_count"]) >= 0
+            for item in model_usage
+        )
+        if (
+            not valid_model_usage
+            or sum(int(item["call_count"]) for item in model_usage)
+            != int(build["build_model_call_count"])
+        ):
+            failures.append(
+                f"Gate 12: live-sources build {index} has inconsistent model call evidence"
+            )
+            continue
+        if build.get("canonical_exploration") is not True:
+            failures.append(
+                f"Gate 12: live-sources build {index} is not canonical exploration state"
+            )
+            continue
+        if not isinstance(build.get("stage_seconds"), dict):
+            failures.append(
+                f"Gate 12: live-sources build {index} lacks per-stage timing"
+            )
+            continue
+        if not isinstance(build.get("query_lineage"), list):
+            failures.append(
+                f"Gate 12: live-sources build {index} lacks query lineage"
+            )
+            continue
+        endpoint_payloads = build.get("endpoint_payloads")
+        if not isinstance(endpoint_payloads, list) or not endpoint_payloads:
+            failures.append(
+                f"Gate 12: live-sources build {index} lacks endpoint payload measurements"
+            )
+            continue
+        measured_payload_bytes = [
+            int(payload["bytes"])
+            for payload in endpoint_payloads
+            if isinstance(payload, dict)
+            and payload.get("status") == "success"
+            and isinstance(payload.get("endpoint"), str)
+            and str(payload["endpoint"]).startswith("/api/explore/explorations/")
+            and _finite_value(payload.get("bytes")) is not None
+            and float(payload["bytes"]) > 0
+        ]
+        if len(measured_payload_bytes) != len(endpoint_payloads):
+            failures.append(
+                f"Gate 12: live-sources build {index} has malformed endpoint payload evidence"
+            )
+            continue
+        if max(measured_payload_bytes) != int(build["max_primary_endpoint_bytes"]):
+            failures.append(
+                f"Gate 12: live-sources build {index} endpoint payload maximum is inconsistent"
+            )
+            continue
+        if (
+            version == 2
+            and int(build.get("full_pipeline_retries") or 0) != 0
+        ):
+            failures.append(
+                "Gate 6: live-sources V2 build used a full-pipeline retry"
+            )
+            continue
+        if (
+            int(build.get("source_only_retries") or 0) > 0
+            and build.get("source_artifact_reuse_observed") is not True
+        ):
+            failures.append(
+                f"Gate 6: live-sources build {index} retried without artifact reuse evidence"
             )
             continue
         normalized.append(build)
@@ -405,6 +493,18 @@ def check_offline_qualification(report: Dict[str, Any]) -> list[str]:
     if not isinstance(summary, dict):
         return ["offline: missing summary"]
 
+    failed_scenarios = _number(
+        summary,
+        "failed_scenarios",
+        failures,
+        report="offline",
+    )
+    if failed_scenarios is not None and failed_scenarios != 0:
+        failures.append(
+            "Gate 0: every deterministic production scenario must pass, "
+            f"got {failed_scenarios:g} failures"
+        )
+
     canned = _number(summary, "canned_calls", failures, report="offline")
     if canned is not None and canned != 0:
         failures.append(f"Gate 1: canned V2 interview references must be 0, got {canned:g}")
@@ -433,6 +533,58 @@ def check_offline_qualification(report: Dict[str, Any]) -> list[str]:
         failures.append(
             f"Gate 11: maximum SSE event must be below 10 KB, got {event_bytes:g} bytes"
         )
+    full_v2_retries = _number(
+        summary,
+        "v2_full_pipeline_retry_count",
+        failures,
+        report="offline",
+    )
+    if full_v2_retries is not None and full_v2_retries != 0:
+        failures.append(
+            "Gate 6: deterministic V2 builds must perform zero full-pipeline "
+            f"retries, got {full_v2_retries:g}"
+        )
+    source_only_retries = _number(
+        summary,
+        "source_only_retry_count",
+        failures,
+        report="offline",
+    )
+    if source_only_retries is not None and source_only_retries < 1:
+        failures.append(
+            "Gate 6: deterministic evidence must exercise a source-only retry"
+        )
+    reuse_rate = _number(
+        summary,
+        "source_artifact_reuse_rate_pct",
+        failures,
+        report="offline",
+    )
+    if reuse_rate is not None and reuse_rate != 100.0:
+        failures.append(
+            "Gate 6: source-only retries must prove artifact reuse at 100%, "
+            f"got {reuse_rate:g}%"
+        )
+    primary_bytes = _number(
+        summary,
+        "max_primary_endpoint_bytes",
+        failures,
+        report="offline",
+    )
+    if primary_bytes is not None and primary_bytes >= 150 * 1024:
+        failures.append(
+            "Gate 10: deterministic primary endpoint payload is "
+            f"{primary_bytes:g} bytes, not below 150 KB"
+        )
+    matrix = report.get("cross_matrix")
+    if not isinstance(matrix, dict) or not matrix:
+        failures.append("Gate 12: offline cross-module matrix is missing")
+    else:
+        for key, evidence in matrix.items():
+            if not isinstance(evidence, dict) or evidence.get("passed") is not True:
+                failures.append(
+                    f"Gate 12: cross-module check '{key}' did not pass"
+                )
     return failures
 
 
@@ -464,6 +616,42 @@ def check_release_gates(
     )
     if retry_rate is not None and retry_rate >= 10.0:
         failures.append(f"Gate 6: full-pipeline retry rate is {retry_rate:g}%, not below 10%")
+    v2_full_retries = _number(
+        sources,
+        "v2_full_pipeline_retry_count",
+        failures,
+        report="live-sources",
+    )
+    if v2_full_retries is not None and v2_full_retries != 0:
+        failures.append(
+            "Gate 6: live V2 builds must perform zero full-pipeline retries, "
+            f"got {v2_full_retries:g}"
+        )
+    source_only_retry_count = _number(
+        sources,
+        "source_only_retry_count",
+        failures,
+        report="live-sources",
+    )
+    live_reuse_rate = sources.get("source_artifact_reuse_rate_pct")
+    if (
+        source_only_retry_count is not None
+        and source_only_retry_count > 0
+    ):
+        reuse = _number(
+            sources,
+            "source_artifact_reuse_rate_pct",
+            failures,
+            report="live-sources",
+        )
+        if reuse is not None and reuse != 100.0:
+            failures.append(
+                "Gate 6: every live source-only retry must prove artifact reuse"
+            )
+    elif live_reuse_rate is not None:
+        failures.append(
+            "Gate 6: live reuse rate must be null when no source-only retry ran"
+        )
 
     median_calls = _number(
         inference,
@@ -500,6 +688,17 @@ def check_release_gates(
     )
     if admin_bytes is not None and admin_bytes >= 150 * 1024:
         failures.append(f"Gate 10: Admin payload is {admin_bytes:g} bytes, not below 150 KB")
+    primary_bytes = _number(
+        sources,
+        "max_primary_endpoint_bytes",
+        failures,
+        report="live-sources",
+    )
+    if primary_bytes is not None and primary_bytes >= 150 * 1024:
+        failures.append(
+            "Gate 10: primary exploration endpoint payload is "
+            f"{primary_bytes:g} bytes, not below 150 KB"
+        )
 
     v1_quality = _number(sources, "v1_quality_score", failures, report="live-sources")
     v2_quality = _number(sources, "v2_quality_score", failures, report="live-sources")

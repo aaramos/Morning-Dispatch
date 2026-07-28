@@ -35,16 +35,24 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
         "benchmark_version": REPORT_VERSION,
         "mode": "offline",
         "summary": {
+            "failed_scenarios": 0,
             "canned_calls": 0,
             "silent_fallbacks": 0,
             "repeated_purposes": 0,
             "hard_constraint_preservation_pct": 100.0,
             "max_sse_event_bytes": 9000,
             "median_build_duration_s": 0.1,
+            "v2_full_pipeline_retry_count": 0,
+            "source_only_retry_count": 1,
+            "source_artifact_reuse_rate_pct": 100.0,
+            "max_primary_endpoint_bytes": 12_000,
+        },
+        "cross_matrix": {
+            "production_orchestration": {"passed": True},
         },
         "provenance": _provenance(
             mode="offline",
-            execution_kind="deterministic-production-components",
+            execution_kind="deterministic-production-orchestration",
             synthetic=True,
             completed_at=completed_at,
         ),
@@ -96,10 +104,33 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
             "orchestration": "backend.app.services.explore._run_exploration",
             "duration_s": 40.0,
             "full_pipeline_retries": 0,
+            "source_only_retries": 0,
+            "source_artifact_reuse_observed": False,
             "included_articles": 6,
             "unresolved_articles": 0,
             "dropped_articles": 1,
             "quality_score": 0.8,
+            "build_model_call_count": 1,
+            "model_usage": [
+                {
+                    "model": "benchmark-v1",
+                    "mode": "editorial",
+                    "call_count": 1,
+                    "success_count": 1,
+                    "failure_count": 0,
+                }
+            ],
+            "canonical_exploration": True,
+            "stage_seconds": {"discovery": 1.0, "editorial": 2.0},
+            "query_lineage": [],
+            "endpoint_payloads": [
+                {
+                    "endpoint": "/api/explore/explorations/v1",
+                    "status": "success",
+                    "bytes": 20_000,
+                }
+            ],
+            "max_primary_endpoint_bytes": 20_000,
             "adapters": [
                 {
                     "source": "hacker_news",
@@ -116,10 +147,33 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
             "orchestration": "backend.app.services.explore._run_exploration",
             "duration_s": 50.0,
             "full_pipeline_retries": 0,
+            "source_only_retries": 0,
+            "source_artifact_reuse_observed": False,
             "included_articles": 6,
             "unresolved_articles": 0,
             "dropped_articles": 0,
             "quality_score": 0.85,
+            "build_model_call_count": 1,
+            "model_usage": [
+                {
+                    "model": "benchmark-v2",
+                    "mode": "editorial",
+                    "call_count": 1,
+                    "success_count": 1,
+                    "failure_count": 0,
+                }
+            ],
+            "canonical_exploration": True,
+            "stage_seconds": {"discovery": 1.0, "editorial": 2.0},
+            "query_lineage": [],
+            "endpoint_payloads": [
+                {
+                    "endpoint": "/api/explore/explorations/v2",
+                    "status": "success",
+                    "bytes": 24_000,
+                }
+            ],
+            "max_primary_endpoint_bytes": 24_000,
             "adapters": [
                 {
                     "source": "hacker_news",
@@ -169,13 +223,18 @@ def _write_reports(directory, reports: dict[str, dict]) -> None:
 def test_release_gates_passing_metrics():
     reports = {
         "offline": {"summary": {
+            "failed_scenarios": 0,
             "canned_calls": 0,
             "silent_fallbacks": 0,
             "repeated_purposes": 0,
             "hard_constraint_preservation_pct": 100.0,
             "max_sse_event_bytes": 9000,
             "median_build_duration_s": 0.1,
-        }},
+            "v2_full_pipeline_retry_count": 0,
+            "source_only_retry_count": 1,
+            "source_artifact_reuse_rate_pct": 100.0,
+            "max_primary_endpoint_bytes": 12_000,
+        }, "cross_matrix": {"all": {"passed": True}}},
         "live-inference": {"summary": {
             "zero_question_clear_request_rate_pct": 80.0,
             "median_model_calls": 2,
@@ -184,9 +243,13 @@ def test_release_gates_passing_metrics():
         }},
         "live-sources": {"summary": {
             "full_pipeline_retry_rate_pct": 2.0,
+            "v2_full_pipeline_retry_count": 0,
+            "source_only_retry_count": 0,
+            "source_artifact_reuse_rate_pct": None,
             "median_build_duration_s": 45.0,
             "p95_build_duration_s": 120.0,
             "max_admin_payload_bytes": 100_000,
+            "max_primary_endpoint_bytes": 120_000,
             "v1_quality_score": 0.8,
             "v2_quality_score": 0.82,
             "adapters_succeeded": 2,
@@ -201,13 +264,18 @@ def test_release_gates_passing_metrics():
 def test_release_gates_failing_metrics():
     reports = {
         "offline": {"summary": {
+            "failed_scenarios": 0,
             "canned_calls": 1,
             "silent_fallbacks": 0,
             "repeated_purposes": 0,
             "hard_constraint_preservation_pct": 100.0,
             "max_sse_event_bytes": 9000,
             "median_build_duration_s": 0.1,
-        }},
+            "v2_full_pipeline_retry_count": 0,
+            "source_only_retry_count": 1,
+            "source_artifact_reuse_rate_pct": 100.0,
+            "max_primary_endpoint_bytes": 12_000,
+        }, "cross_matrix": {"all": {"passed": True}}},
         "live-inference": {"summary": {
             "zero_question_clear_request_rate_pct": 50.0,
             "median_model_calls": 2,
@@ -216,9 +284,13 @@ def test_release_gates_failing_metrics():
         }},
         "live-sources": {"summary": {
             "full_pipeline_retry_rate_pct": 15.0,
+            "v2_full_pipeline_retry_count": 0,
+            "source_only_retry_count": 0,
+            "source_artifact_reuse_rate_pct": None,
             "median_build_duration_s": 300.0,
             "p95_build_duration_s": 500.0,
             "max_admin_payload_bytes": 100_000,
+            "max_primary_endpoint_bytes": 120_000,
             "v1_quality_score": 0.8,
             "v2_quality_score": 0.82,
             "adapters_succeeded": 2,
@@ -307,6 +379,32 @@ def test_live_source_summary_tampering_is_rejected(monkeypatch, tmp_path):
         and "does not match observed production builds" in failure
         for failure in failures
     )
+
+
+def test_live_source_v2_retry_contract_is_fail_closed(monkeypatch, tmp_path):
+    now = datetime(2026, 7, 27, 12, 0, tzinfo=UTC)
+    report = _cutover_reports(now)["live-sources"]
+    v2 = report["builds"][1]
+    v2["full_pipeline_retries"] = 1
+    v2["source_only_retries"] = 1
+    v2["source_artifact_reuse_observed"] = False
+    report["summary"] = summarize_live_source_evidence(
+        report["builds"],
+        report["admin_payload"],
+        adapters_requested=1,
+    )
+    _write_reports(tmp_path, {"live-sources": report})
+    monkeypatch.setattr(release_gate, "_git_revision", lambda: "revision-under-test")
+
+    failures: list[str] = []
+    release_gate._load_report(
+        "live-sources",
+        failures,
+        evidence_dir=tmp_path,
+        now=now,
+    )
+
+    assert any("V2 build used a full-pipeline retry" in failure for failure in failures)
 
 
 def test_live_inference_summary_tampering_is_rejected(monkeypatch, tmp_path):

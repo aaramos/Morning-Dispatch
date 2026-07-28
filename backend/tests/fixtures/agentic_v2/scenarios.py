@@ -18,6 +18,33 @@ class BenchmarkScenario:
     expected_min_articles: int = 0
     mock_source_results: Dict[str, Any] = field(default_factory=dict)
     mock_model_behavior: Optional[str] = None
+    source_names: List[str] = field(default_factory=lambda: ["web_search"])
+    expected_query_revisions: int = 0
+    expected_retry_scope: str = "none"
+    expected_duplicate_count: int = 0
+
+
+def _fixture_items(
+    label: str,
+    *,
+    count: int = 5,
+    score: float = 0.9,
+    shared_title: str | None = None,
+) -> List[Dict[str, Any]]:
+    slug = label.lower().replace(" ", "-")
+    return [
+        {
+            "title": shared_title or f"{label} angle{index + 1}",
+            "url": f"https://{slug}.example/{index + 1}",
+            "snippet": (
+                f"{label} primary evidence with current facts "
+                f"facet{index + 1} signal{index + 1} finding{index + 1} "
+                f"perspective{index + 1} evidencepath{index + 1}."
+            ),
+            "score": score,
+        }
+        for index in range(count)
+    ]
 
 
 BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
@@ -29,10 +56,9 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         expected_questions_count=0,
         expected_min_articles=3,
         mock_source_results={
-            "web_search": [
-                {"title": "New AI Model Released", "url": "https://example.com/ai-model", "snippet": "A landmark AI model released today."}
-            ]
+            "web_search": _fixture_items("artificial intelligence models"),
         },
+        source_names=["web_search"],
     ),
     BenchmarkScenario(
         id="scenario_02_ambiguous_request",
@@ -43,6 +69,10 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         expected_questions_count=1,
         expected_uncertainty_ids=["uncertainty_depth_preference"],
         expected_min_articles=2,
+        mock_source_results={
+            "web_search": _fixture_items("solar battery storage breakthroughs"),
+        },
+        source_names=["web_search"],
     ),
     BenchmarkScenario(
         id="scenario_03_detailed_explicit_request",
@@ -51,6 +81,10 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         request="Give me a 24-hour summary of Federal Reserve interest rate policy from financial news, excluding opinion pieces.",
         expected_questions_count=0,
         expected_min_articles=2,
+        mock_source_results={
+            "google_news": _fixture_items("Federal Reserve interest rate policy"),
+        },
+        source_names=["google_news"],
     ),
     BenchmarkScenario(
         id="scenario_04_paraphrased_interview",
@@ -61,6 +95,10 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         expected_questions_count=1,
         expected_uncertainty_ids=["uncertainty_subtopic_focus"],
         expected_min_articles=1,
+        mock_source_results={
+            "web_search": _fixture_items("quantum hardware qubits"),
+        },
+        source_names=["web_search"],
     ),
     BenchmarkScenario(
         id="scenario_05_irrelevant_results",
@@ -69,10 +107,23 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         request="Research semiconductor chip manufacturing supply chain bottlenecks.",
         expected_questions_count=0,
         mock_source_results={
-            "web_search": [
-                {"title": "Buy Potato Chips Online", "url": "https://example.com/chips1", "snippet": "Best potato chips delivered."}
-            ] * 20
+            "web_search": {
+                "initial": [
+                    {
+                        "title": "Buy Potato Chips Online",
+                        "url": "https://example.com/chips1",
+                        "snippet": "Best potato chips delivered.",
+                        "score": 0.05,
+                    }
+                ]
+                * 20,
+                "revised": _fixture_items(
+                    "semiconductor manufacturing supply chain",
+                ),
+            }
         },
+        source_names=["web_search"],
+        expected_query_revisions=1,
     ),
     BenchmarkScenario(
         id="scenario_06_sparse_results",
@@ -80,11 +131,17 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         description="A source returning 1 item, triggering a targeted query revision.",
         request="Research niche Rust programming language compiler optimizations.",
         expected_questions_count=0,
+        expected_min_articles=3,
         mock_source_results={
-            "web_search": [
-                {"title": "Rust Compiler RFC", "url": "https://example.com/rust", "snippet": "New RFC for Rust LLVM codegen."}
-            ]
+            "web_search": _fixture_items("Rust compiler optimization"),
+            "academic": {
+                "empty_until_call": 3,
+                "results": _fixture_items("Rust LLVM codegen research"),
+            },
         },
+        source_names=["web_search", "academic"],
+        expected_query_revisions=2,
+        expected_retry_scope="source_only",
     ),
     BenchmarkScenario(
         id="scenario_07_duplicate_heavy",
@@ -92,12 +149,15 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         description="Result set with identical syndicated stories across multiple domains.",
         request="Research breaking tech IPO news.",
         expected_questions_count=0,
+        expected_min_articles=1,
         mock_source_results={
-            "google_news": [
-                {"title": "Company X Files IPO", "url": "https://siteA.com/ipo", "snippet": "Company X files SEC S-1."},
-                {"title": "Company X Files IPO", "url": "https://siteB.com/ipo", "snippet": "Company X files SEC S-1."}
-            ]
+            "google_news": _fixture_items(
+                "breaking tech IPO",
+                shared_title="Company X Files IPO",
+            ),
         },
+        source_names=["google_news"],
+        expected_duplicate_count=4,
     ),
     BenchmarkScenario(
         id="scenario_08_foreign_media",
@@ -105,6 +165,11 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         description="Request targeting international coverage with translation step.",
         request="Research European Union regulatory reaction to AI models in French and German media.",
         expected_questions_count=0,
+        expected_min_articles=2,
+        mock_source_results={
+            "foreign_media": _fixture_items("EU AI regulation French German media"),
+        },
+        source_names=["foreign_media"],
     ),
     BenchmarkScenario(
         id="scenario_09_private_source",
@@ -112,6 +177,11 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         description="Request leveraging private collections with file-based harness.",
         request="Summarize internal research documents on server optimization.",
         expected_questions_count=0,
+        expected_min_articles=2,
+        mock_source_results={
+            "collections": _fixture_items("internal server optimization"),
+        },
+        source_names=["collections"],
     ),
     BenchmarkScenario(
         id="scenario_10_model_outage",
@@ -120,6 +190,7 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         request="Research autonomous agent architecture.",
         expected_questions_count=0,
         mock_model_behavior="outage",
+        source_names=["web_search"],
     ),
 ]
 
