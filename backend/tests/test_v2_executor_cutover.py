@@ -864,7 +864,7 @@ def test_agentic_digest_clusters_and_early_ranks_before_batched_refinement(
     assert refinement_calls == [
         {
                 "count": 2,
-                "batch_size": 4,
+                "batch_size": 2,
                 "translation_client": translator,
         }
     ]

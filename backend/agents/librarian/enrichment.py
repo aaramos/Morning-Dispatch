@@ -26,6 +26,13 @@ from backend.app.db import database
 
 
 MAX_SUMMARY_CHARS = 620
+MAX_MODEL_TITLE_CHARS = 180
+MAX_MODEL_SUMMARY_WORDS = 45
+MAX_MODEL_SUMMARY_CHARS = 500
+MAX_MODEL_KEYWORDS = 5
+MAX_MODEL_KEYWORD_CHARS = 48
+MAX_BATCH_EVIDENCE_CHARS = 4000
+MAX_REPAIR_EVIDENCE_CHARS = 1000
 # Per-article enrichment input clip: how much of the article body the librarian model
 # sees when writing the title/summary/keywords. Larger windows improve summary
 # faithfulness and entity coverage; sized for 32k+ context models (Qwen3.6-35B, Gemma-4).
@@ -47,9 +54,9 @@ Return exactly one JSON object with a single top-level field named "items".
 "items" must be an array with exactly one object for every supplied input id,
 in the same order. Copy each id exactly. Every item must contain:
 - id: string
-- title: non-empty canonical clean title
-- summary: non-empty concise summary under 70 words
-- keywords: array of short string labels
+- title: non-empty canonical clean title, at most 180 characters
+- summary: non-empty concise summary, at most 45 words and 500 characters
+- keywords: at most 5 non-empty string labels, each at most 48 characters
 - content_type: one of article, opinion, tutorial, podcast,
   newsletter_fallback, or discussion
 Do not add prose, markdown, array elements that are not objects, or top-level
@@ -585,10 +592,7 @@ async def _enrich_librarian_batch(
             raise required_model_unavailable("librarian")
         return results, False
     items = [
-        {
-            "id": str(index),
-            "article": _librarian_prompt(result),
-        }
+        _librarian_batch_input(result, index=index)
         for index, result in enumerate(results)
     ]
     prompt = json.dumps(
@@ -601,9 +605,11 @@ async def _enrich_librarian_batch(
                 "items": [
                     {
                         "id": "input id",
-                        "title": "concise title",
-                        "summary": "summary under 70 words",
-                        "keywords": ["short labels"],
+                        "title": "concise title, max 180 characters",
+                        "summary": "summary, max 45 words and 500 characters",
+                        "keywords": [
+                            "up to 5 labels, each max 48 characters"
+                        ],
                         "content_type": (
                             "article|opinion|tutorial|podcast|"
                             "newsletter_fallback|discussion"
@@ -809,7 +815,32 @@ async def _enrich_librarian_batch(
 
 
 def _librarian_batch_max_tokens(candidate_count: int) -> int:
-    return min(2400, max(640, max(1, int(candidate_count)) * 360))
+    return min(2400, max(1200, max(1, int(candidate_count)) * 1200))
+
+
+def _librarian_batch_input(
+    result: ArticleFetchResult,
+    *,
+    index: int,
+) -> dict[str, str]:
+    evidence = str(
+        result.text
+        or result.excerpt
+        or result.editor_summary
+        or result.payload.raw_text
+        or ""
+    )[:MAX_BATCH_EVIDENCE_CHARS]
+    return {
+        "id": str(index),
+        "title": str(result.title or "")[:240],
+        "source": str(
+            result.payload.source_name
+            or result.domain
+            or "unknown"
+        )[:160],
+        "published_at": str(result.payload.published_at or "")[:64],
+        "evidence": evidence,
+    }
 
 
 def _librarian_batch_repair_prompt(
@@ -832,7 +863,7 @@ def _librarian_batch_repair_prompt(
                 or result.text
                 or result.payload.raw_text
                 or ""
-            )[:1600],
+            )[:MAX_REPAIR_EVIDENCE_CHARS],
         }
         for index, result in enumerate(results)
     ]
@@ -896,17 +927,29 @@ def _librarian_batch_payload_issue(
         summary = item.get("summary")
         keywords = item.get("keywords")
         content_type = item.get("content_type")
-        if not isinstance(title, str) or not title.strip():
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or len(title.strip()) > MAX_MODEL_TITLE_CHARS
+        ):
             return "title"
         if (
             not isinstance(summary, str)
             or not summary.strip()
-            or _word_count(summary) > 70
+            or _word_count(summary) > MAX_MODEL_SUMMARY_WORDS
+            or len(summary.strip()) > MAX_MODEL_SUMMARY_CHARS
         ):
             return "summary"
         if (
             not isinstance(keywords, list)
+            or not keywords
+            or len(keywords) > MAX_MODEL_KEYWORDS
             or not all(isinstance(keyword, str) for keyword in keywords)
+            or any(
+                not keyword.strip()
+                or len(keyword.strip()) > MAX_MODEL_KEYWORD_CHARS
+                for keyword in keywords
+            )
         ):
             return "keywords"
         if (
