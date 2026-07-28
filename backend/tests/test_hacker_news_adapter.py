@@ -114,6 +114,7 @@ def test_hacker_news_adapter_query_sorts_and_dedupes(monkeypatch) -> None:
     assert (
         candidates[0].payload.metadata["title"] == "High"
     )  # highest points+comments first
+    assert candidates[0].payload.metadata["hn_object_id"] == "2"
     assert all(isinstance(c, Candidate) for c in candidates)
     assert all(c.adapter == "hacker_news" for c in candidates)
     assert all(c.payload.source_type == "hacker_news_story" for c in candidates)

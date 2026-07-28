@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
@@ -91,6 +91,7 @@ from backend.app.services.pipeline_budget import (
 )
 from backend.app.services.story_clustering import cluster_article_results
 from backend.app.services.strategy_learning import apply_active_strategy_overlay
+from backend.app.services.source_retry import artifact_reuse_record
 from backend.agents.editor import prepare_issue_articles
 from backend.agents.editorial_decisions import apply_editorial_decisions
 from backend.agents.librarian.articles import ArticleFetchResult, fetch_articles_for_payloads
@@ -1541,25 +1542,182 @@ def _selected_source_starvation(
     if not selected_sources:
         return []
 
-    payload_adapters = {
-        candidate.payload.id: candidate.adapter for candidate in discovery.candidates
-    }
-    included_counts: dict[str, int] = {}
-    for result in article_results:
-        if not (result.fetched and result.tier != "dropped"):
-            continue
-        adapter = payload_adapters.get(
-            result.payload.id,
-            _adapter_from_payload_type(result.payload.source_type, result.payload.metadata),
-        )
-        if adapter:
-            included_counts[adapter] = included_counts.get(adapter, 0) + 1
+    included_counts = _included_by_selected_source(
+        source_selection,
+        article_results,
+        payload_adapters={
+            candidate.payload.id: candidate.adapter
+            for candidate in discovery.candidates
+        },
+    )
 
     return [
         source
         for source in sorted(selected_sources)
-        if included_counts.get(source, 0) <= 0
+        if included_counts.get(source, 0)
+        < brief_settings.source_min_items(
+            source,
+            discovery.profile.content_limits,
+        )
     ]
+
+
+def _included_by_selected_source(
+    source_selection: dict[str, bool],
+    article_results: list[ArticleFetchResult],
+    *,
+    payload_adapters: dict[str, str] | None = None,
+) -> dict[str, int]:
+    counts = {
+        source: 0
+        for source, enabled in source_selection.items()
+        if enabled
+    }
+    for result in article_results:
+        if not (result.fetched and result.tier != "dropped"):
+            continue
+        adapter = (payload_adapters or {}).get(
+            result.payload.id,
+            _result_adapter(result),
+        )
+        if adapter in counts:
+            counts[adapter] += 1
+    return dict(sorted(counts.items()))
+
+
+def _required_source_floors(
+    profile: TopicProfile,
+    source_selection: dict[str, bool],
+) -> dict[str, int]:
+    return {
+        source: floor
+        for source, enabled in sorted(source_selection.items())
+        if enabled
+        and (
+            floor := brief_settings.source_min_items(
+                source,
+                profile.content_limits,
+            )
+        )
+        > 0
+    }
+
+
+def _source_floor_evidence(
+    *,
+    initial_counts: dict[str, int],
+    final_counts: dict[str, int],
+    required_floors: dict[str, int],
+) -> dict[str, object]:
+    sources = sorted(
+        set(initial_counts)
+        | set(final_counts)
+        | set(required_floors)
+    )
+    net_gain = {
+        source: final_counts.get(source, 0) - initial_counts.get(source, 0)
+        for source in sources
+    }
+    initial_deficits = {
+        source: max(
+            0,
+            floor - initial_counts.get(source, 0),
+        )
+        for source, floor in sorted(required_floors.items())
+    }
+    final_deficits = {
+        source: max(
+            0,
+            floor - final_counts.get(source, 0),
+        )
+        for source, floor in sorted(required_floors.items())
+    }
+    return {
+        "initial_included_by_source": {
+            source: initial_counts.get(source, 0)
+            for source in sources
+        },
+        "required_floors": dict(sorted(required_floors.items())),
+        "effective_source_floors": dict(sorted(required_floors.items())),
+        "initial_floor_deficits": initial_deficits,
+        "final_included_by_source": {
+            source: final_counts.get(source, 0)
+            for source in sources
+        },
+        "final_floor_deficits": final_deficits,
+        "net_included_gain_by_source": net_gain,
+        "recovered_sources": [
+            source
+            for source in sorted(required_floors)
+            if initial_deficits[source] > 0
+            and final_deficits[source] == 0
+            and net_gain.get(source, 0) > 0
+        ],
+        "required_floors_satisfied": all(
+            final_counts.get(source, 0) >= floor
+            for source, floor in required_floors.items()
+        ),
+    }
+
+
+def _source_local_article_artifact(
+    result: ArticleFetchResult,
+) -> dict[str, Any]:
+    artifact = asdict(result)
+    artifact.pop("tier", None)
+    metadata = artifact.get("metadata")
+    if isinstance(metadata, dict):
+        artifact["metadata"] = {
+            key: value
+            for key, value in metadata.items()
+            if key != "agentic_drop_reason"
+        }
+    return artifact
+
+
+def _source_stage_reuse_records(
+    *,
+    sources: list[str],
+    before: list[ArticleFetchResult],
+    after: list[ArticleFetchResult],
+    payload_adapters: dict[str, str],
+) -> list[dict[str, Any]]:
+    def grouped(
+        results: list[ArticleFetchResult],
+        source: str,
+    ) -> list[dict[str, Any]]:
+        artifacts = [
+            _source_local_article_artifact(result)
+            for result in results
+            if payload_adapters.get(
+                result.payload.id,
+                _result_adapter(result),
+            )
+            == source
+        ]
+        return sorted(
+            artifacts,
+            key=lambda artifact: json.dumps(
+                artifact,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ),
+        )
+
+    records: list[dict[str, Any]] = []
+    for source in sources:
+        before_artifacts = grouped(before, source)
+        if not before_artifacts:
+            continue
+        records.append(
+            artifact_reuse_record(
+                source,
+                before_artifacts,
+                grouped(after, source),
+            )
+        )
+    return records
 
 
 def _fetch_floor_for_adapter(adapter: str, profile: TopicProfile, *, cap: int) -> int:
@@ -1977,6 +2135,18 @@ async def _run_v2_source_only_retry_pipeline(
     list[ArticleFetchResult],
 ]:
     """Retry starved V2 lanes and carry successful pipeline artifacts forward."""
+    initial_included_by_source = _included_by_selected_source(
+        source_selection,
+        article_results,
+        payload_adapters={
+            candidate.payload.id: candidate.adapter
+            for candidate in discovery.candidates
+        },
+    )
+    required_floors = _required_source_floors(
+        profile,
+        source_selection,
+    )
     initial_intermediates = {
         key: list(value)
         for key, value in dict(progress.get("_intermediates") or {}).items()
@@ -2011,6 +2181,14 @@ async def _run_v2_source_only_retry_pipeline(
     discovery = execution.discovery
     _synchronize_query_budget(pipeline_budget, exploration_id)
     evidence = dict(execution.evidence)
+    evidence.update(
+        _source_floor_evidence(
+            initial_counts=initial_included_by_source,
+            final_counts=initial_included_by_source,
+            required_floors=required_floors,
+        )
+    )
+    evidence["final_included_gain"] = 0
     retried_sources = set(evidence.get("retried_sources") or [])
     if not retried_sources or int(evidence.get("measured_gain") or 0) <= 0:
         progress["agentic_executor"] = {
@@ -2171,11 +2349,28 @@ async def _run_v2_source_only_retry_pipeline(
         profile=discovery.profile,
         adapter_for_result=_result_adapter,
     )
-    final_gain = sum(
-        1
-        for result in merged_results
-        if result.tier != "dropped"
-        and _result_adapter(result) in retried_sources
+    final_included_by_source = _included_by_selected_source(
+        source_selection,
+        merged_results,
+        payload_adapters={
+            candidate.payload.id: candidate.adapter
+            for candidate in discovery.candidates
+        },
+    )
+    floor_evidence = _source_floor_evidence(
+        initial_counts=initial_included_by_source,
+        final_counts=final_included_by_source,
+        required_floors=required_floors,
+    )
+    net_gain_by_source = dict(
+        floor_evidence["net_included_gain_by_source"]
+    )
+    final_gain = max(
+        0,
+        sum(
+            int(net_gain_by_source.get(source, 0))
+            for source in retried_sources
+        ),
     )
     retry_intermediates = {
         key: list(value)
@@ -2193,8 +2388,51 @@ async def _run_v2_source_only_retry_pipeline(
         ]
         for key in set(initial_intermediates) | set(retry_intermediates)
     }
+    reused_sources = sorted(evidence.get("reused_sources") or [])
+    payload_adapters = {
+        candidate.payload.id: candidate.adapter
+        for candidate in discovery.candidates
+    }
+    final_fetched = [*successful_fetched, *retry_fetched]
+    reused_artifacts = {
+        **dict(evidence.get("reused_artifacts") or {}),
+        "fetch": _source_stage_reuse_records(
+            sources=reused_sources,
+            before=fetched_articles,
+            after=final_fetched,
+            payload_adapters=payload_adapters,
+        ),
+        "enrichment": _source_stage_reuse_records(
+            sources=reused_sources,
+            before=initial_intermediates.get("enriched", []),
+            after=progress["_intermediates"].get("enriched", []),
+            payload_adapters=payload_adapters,
+        ),
+        "audit": _source_stage_reuse_records(
+            sources=reused_sources,
+            before=initial_intermediates.get("after_audit", []),
+            after=progress["_intermediates"].get("after_audit", []),
+            payload_adapters=payload_adapters,
+        ),
+    }
+    all_reuse_records = [
+        record
+        for records in reused_artifacts.values()
+        if isinstance(records, list)
+        for record in records
+        if isinstance(record, dict)
+    ]
     evidence.update(
         {
+            **floor_evidence,
+            "reused_artifacts": reused_artifacts,
+            "source_artifact_reuse_observed": (
+                bool(all_reuse_records)
+                and all(
+                    record.get("byte_for_byte") is True
+                    for record in all_reuse_records
+                )
+            ),
             "final_included_gain": final_gain,
             "stop_reason": (
                 "retry_completed"
@@ -2234,7 +2472,7 @@ async def _run_v2_source_only_retry_pipeline(
         discovery,
         discovery.profile,
         discovery.payloads(),
-        [*successful_fetched, *retry_fetched],
+        final_fetched,
         merged_results,
         [*source_window_issues, *retry_window_issues],
         [

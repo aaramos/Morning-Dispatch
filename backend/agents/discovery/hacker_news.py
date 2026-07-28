@@ -198,6 +198,7 @@ class HackerNewsSourceAdapter:
                         original_url=hit.url,
                         published_at=hit.published_at,
                         metadata={
+                            "hn_object_id": hit.object_id,
                             "link_quality_score": score,
                             "search_provider": "hacker_news_algolia",
                             "points": hit.points,

@@ -41,7 +41,7 @@ class SourceArtifactCache:
     def store_source_results(self, source: str, candidates: List[Dict[str, Any]], status: str = "success") -> None:
         self._source_candidates[source] = copy.deepcopy(candidates)
         self._source_status[source] = status
-        self._fingerprints[source] = _artifact_fingerprint(candidates)
+        self._fingerprints[source] = artifact_fingerprint(candidates)
 
     def get_source_results(self, source: str) -> List[Dict[str, Any]]:
         return copy.deepcopy(self._source_candidates.get(source, []))
@@ -67,7 +67,7 @@ class SourceArtifactCache:
         """Return persisted-safe proof that a source artifact was unchanged."""
         cached_candidates = self.get_source_results(source)
         before = self.fingerprint(source)
-        after = _artifact_fingerprint(observed_candidates)
+        after = artifact_fingerprint(observed_candidates)
         return {
             "source": source,
             "artifact_count": len(cached_candidates),
@@ -204,11 +204,28 @@ def plan_source_only_retry(
     )
 
 
-def _artifact_fingerprint(candidates: List[Dict[str, Any]]) -> str:
+def artifact_fingerprint(artifacts: List[Dict[str, Any]]) -> str:
     payload = json.dumps(
-        candidates,
+        artifacts,
         sort_keys=True,
         separators=(",", ":"),
         default=str,
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def artifact_reuse_record(
+    source: str,
+    before: List[Dict[str, Any]],
+    after: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Build canonical before/after proof for one source-local stage."""
+    before_sha256 = artifact_fingerprint(before)
+    after_sha256 = artifact_fingerprint(after)
+    return {
+        "source": source,
+        "artifact_count": len(before),
+        "before_sha256": before_sha256,
+        "after_sha256": after_sha256,
+        "byte_for_byte": before_sha256 == after_sha256,
+    }

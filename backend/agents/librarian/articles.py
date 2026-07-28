@@ -450,6 +450,7 @@ def _sanitized_hacker_news_metadata(
         "adaptive_query_attempt_id",
         "canonical_url",
         "comment_text",
+        "hn_object_id",
         "hn_url",
         "link_quality_score",
         "link_text",

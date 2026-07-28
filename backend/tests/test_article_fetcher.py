@@ -509,6 +509,7 @@ def _hacker_news_payload(
             "title": title,
             "points": 240,
             "num_comments": 81,
+            "hn_object_id": "42",
             "hn_url": "https://news.ycombinator.com/item?id=42",
             "search_provider": "hacker_news_algolia",
             "adaptive_query_attempt_id": "attempt-hn-1",
@@ -550,6 +551,7 @@ def test_hacker_news_success_uses_linked_article_and_preserves_provenance(
     assert result.metadata["adapter"] == "hacker_news"
     assert result.metadata["hacker_news_ingestion"] == "linked_article"
     assert result.metadata["points"] == 240
+    assert result.metadata["hn_object_id"] == "42"
     assert result.metadata["adaptive_query_attempt_id"] == "attempt-hn-1"
 
 

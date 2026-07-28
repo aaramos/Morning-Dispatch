@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from backend.agents.discovery.types import DiscoveryResult, TopicProfile
-from backend.agents.librarian.articles import ArticleFetchResult
+from backend.agents.librarian.articles import (
+    ArticleFetchResult,
+    canonicalize_url,
+)
 from backend.app.services import brief_settings
 from backend.app.services.pipeline_budget import PipelineBudgetTracker
 from backend.app.services.source_retry import (
@@ -76,22 +79,16 @@ async def execute_v2_source_retry(
 ) -> V2DiscoveryExecution:
     """Retry only starved required/preferred lanes and preserve other artifacts."""
     priorities = classify_source_lanes(profile, source_selection)
-    raw_limits = (
+    limits = (
         profile.content_limits
         if isinstance(profile.content_limits, dict)
         else {}
     )
-    raw_floors = raw_limits.get("min_items")
-    raw_floors = raw_floors if isinstance(raw_floors, dict) else {}
-    floors: dict[str, int] = {}
-    for source, enabled in source_selection.items():
-        if not enabled:
-            continue
-        try:
-            floor = int(raw_floors.get(source, 0))
-        except (TypeError, ValueError):
-            floor = 0
-        floors[source] = max(0, floor)
+    floors = {
+        source: brief_settings.source_min_items(source, limits)
+        for source, enabled in source_selection.items()
+        if enabled
+    }
     statuses = {
         status.name: (status.status, int(status.candidate_count))
         for status in initial.statuses
@@ -200,14 +197,16 @@ async def execute_v2_source_retry(
         retry_sources=retry_sources,
     )
     before_identities = {
-        _candidate_identity(candidate)
+        identity
         for candidate in initial.candidates
         if candidate.adapter in retry_sources
+        if (identity := _candidate_identity(candidate)) is not None
     }
     after_identities = {
-        _candidate_identity(candidate)
+        identity
         for candidate in retried.candidates
         if candidate.adapter in retry_sources
+        if (identity := _candidate_identity(candidate)) is not None
     }
     after = len(after_identities)
     gain = len(after_identities - before_identities)
@@ -497,13 +496,33 @@ def _source_names(value: Any) -> set[str]:
     }
 
 
-def _candidate_identity(candidate: Any) -> str:
+def _candidate_identity(candidate: Any) -> str | None:
     payload = getattr(candidate, "payload", None)
-    return str(
-        getattr(payload, "id", None)
+    metadata = getattr(payload, "metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    adapter = str(getattr(candidate, "adapter", "") or "").strip()
+    source_type = str(
+        getattr(payload, "source_type", "") or ""
+    ).strip()
+    hacker_news_object_id = str(
+        metadata.get("hn_object_id") or ""
+    ).strip()
+    if adapter == "hacker_news" and hacker_news_object_id:
+        return (
+            f"adapter:{adapter}|source_type:{source_type}"
+            f"|hn_object_id:{hacker_news_object_id}"
+        )
+    url = str(
+        metadata.get("canonical_url")
         or getattr(payload, "original_url", None)
-        or repr(candidate)
-    )
+        or ""
+    ).strip()
+    if url:
+        return (
+            f"adapter:{adapter}|source_type:{source_type}"
+            f"|url:{canonicalize_url(url)}"
+        )
+    return None
 
 
 def _drop_for_global_target(

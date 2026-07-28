@@ -250,6 +250,16 @@ def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
     }
     assert executor["full_pipeline_retries"] == 0
     assert executor["measured_gain"] == 1
+    assert executor["initial_included_by_source"]["web_search"] == 1
+    assert executor["initial_included_by_source"]["reddit"] == 0
+    assert executor["required_floors"]["web_search"] == 1
+    assert executor["required_floors"]["reddit"] == 1
+    assert executor["final_included_by_source"]["web_search"] == 1
+    assert executor["final_included_by_source"]["reddit"] == 1
+    assert executor["net_included_gain_by_source"]["web_search"] == 0
+    assert executor["net_included_gain_by_source"]["reddit"] == 1
+    assert executor["final_included_gain"] == 1
+    assert executor["required_floors_satisfied"] is True
     assert executor["reused_artifact_counts"] == {
         "discovery": 1,
         "fetch": 1,
@@ -268,6 +278,291 @@ def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
     persisted_executor = persisted["progress"]["agentic_executor"]
     assert persisted_executor["reused_artifacts"] == executor["reused_artifacts"]
     assert persisted_executor["reused_artifact_counts"]["discovery"] == 1
+
+
+def test_production_v2_retries_only_hacker_news_floor_deficit(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    drill_source_selection = {
+        "gmail": False,
+        "podcasts": False,
+        "web_search": False,
+        "foreign_media": False,
+        "youtube": False,
+        "collections": False,
+        "markets": False,
+        "reddit": False,
+        "google_news": True,
+        "academic": False,
+        "regulatory": False,
+        "hacker_news": True,
+    }
+    topic = database.upsert_topic_profile(
+        {
+            "statement": (
+                "Current open-source AI agent framework releases and evaluations"
+            ),
+            "scope": (
+                "Current open-source AI agent framework releases and evaluations"
+            ),
+            "source_queries": {
+                "google_news": [
+                    "Current open-source AI agent framework releases and evaluations"
+                ],
+                "hacker_news": [
+                    "autonomous pull request remediation benchmark failures"
+                ],
+            },
+            "source_selection": drill_source_selection,
+            "content_limits": {
+                "target_items": 3,
+                "min_items": {"hacker_news": 2},
+            },
+        }
+    )
+    discovery_calls: list[dict[str, bool]] = []
+    fetch_calls: list[list[str]] = []
+    core_calls: list[list[str]] = []
+    rendered_results: list[ArticleFetchResult] = []
+
+    google_payload = NormalizedPayload(
+        id="google-1",
+        source_type="gmail_link",
+        source_name="Google News",
+        original_url="https://news.example/google-story",
+        published_at=datetime.now(UTC).isoformat(),
+        raw_text="Google coverage of a current open-source agent release.",
+        metadata={
+            "title": "Current agent framework release",
+            "search_provider": "google_news_rss",
+        },
+    )
+    initial_hn_payload = NormalizedPayload(
+        id="hn-initial-random-id",
+        source_type="hacker_news_story",
+        source_name="Hacker News",
+        original_url="https://framework.example/release-one",
+        published_at=datetime.now(UTC).isoformat(),
+        raw_text="Hacker News discussion of the first framework release.",
+        metadata={
+            "title": "Agent framework release one",
+            "hn_object_id": "hn-item-one",
+        },
+    )
+    retried_same_hn_payload = replace(
+        initial_hn_payload,
+        id="hn-retry-different-random-id",
+    )
+    retried_new_hn_payload = NormalizedPayload(
+        id="hn-retry-new",
+        source_type="hacker_news_story",
+        source_name="Hacker News",
+        original_url="https://framework.example/release-two",
+        published_at=datetime.now(UTC).isoformat(),
+        raw_text="Hacker News discussion of a second framework release.",
+        metadata={
+            "title": "Agent framework release two",
+            "hn_object_id": "hn-item-two",
+        },
+    )
+    google_candidate = Candidate(
+        adapter="google_news",
+        payload=google_payload,
+        score=0.9,
+    )
+    initial_hn_candidate = Candidate(
+        adapter="hacker_news",
+        payload=initial_hn_payload,
+        score=0.9,
+    )
+    retried_same_hn_candidate = Candidate(
+        adapter="hacker_news",
+        payload=retried_same_hn_payload,
+        score=0.9,
+    )
+    retried_new_hn_candidate = Candidate(
+        adapter="hacker_news",
+        payload=retried_new_hn_payload,
+        score=0.9,
+    )
+
+    async def fake_discovery(
+        self,
+        profile,
+        *,
+        source_selection,
+        **kwargs,
+    ):
+        del self
+        discovery_calls.append(dict(source_selection))
+        assert kwargs["adaptive_search"] is True
+        if len(discovery_calls) == 1:
+            return DiscoveryResult(
+                profile=profile,
+                candidates=(google_candidate, initial_hn_candidate),
+                statuses=(
+                    AdapterStatus(
+                        name="google_news",
+                        status="completed",
+                        candidate_count=1,
+                    ),
+                    AdapterStatus(
+                        name="hacker_news",
+                        status="partial",
+                        candidate_count=1,
+                    ),
+                ),
+            )
+        return DiscoveryResult(
+            profile=profile,
+            candidates=(
+                retried_same_hn_candidate,
+                retried_new_hn_candidate,
+            ),
+            statuses=(
+                AdapterStatus(
+                    name="hacker_news",
+                    status="completed",
+                    candidate_count=2,
+                ),
+            ),
+        )
+
+    async def fake_fetch(payloads, **_kwargs):
+        payload_list = list(payloads)
+        fetch_calls.append([payload.id for payload in payload_list])
+        return [_article(payload) for payload in payload_list]
+
+    async def fake_dates(_profile, results, **_kwargs):
+        return results, {}
+
+    async def fake_core(*, fetched_articles, progress, **_kwargs):
+        core_calls.append([result.payload.id for result in fetched_articles])
+        progress["_intermediates"] = {
+            "enriched": list(fetched_articles),
+            "ranked": list(fetched_articles),
+            "after_audit": list(fetched_articles),
+            "after_editorial": list(fetched_articles),
+            "after_critic": list(fetched_articles),
+        }
+        return list(fetched_articles)
+
+    async def no_report(**_kwargs):
+        return None
+
+    def fake_render(
+        _title,
+        _snapshot,
+        _payloads,
+        article_results,
+        *_args,
+        **_kwargs,
+    ):
+        rendered_results.extend(article_results)
+        return "<html>HN floor retry</html>"
+
+    monkeypatch.setattr(DiscoveryRunner, "run", fake_discovery)
+    monkeypatch.setattr(explore, "fetch_articles_for_payloads", fake_fetch)
+    monkeypatch.setattr(
+        explore,
+        "_adjudicate_dates_before_source_window_filter",
+        fake_dates,
+    )
+    monkeypatch.setattr(explore, "_run_digest_core", fake_core)
+    monkeypatch.setattr(
+        explore,
+        "_build_reporting_log_with_timeout",
+        no_report,
+    )
+    monkeypatch.setattr(
+        database,
+        "render_ingested_issue",
+        fake_render,
+    )
+
+    result = asyncio.run(
+        explore.run_scheduled(
+            topic["topic_id"],
+            source_selection=drill_source_selection,
+            research_version=2,
+        )
+    )
+
+    assert result is not None
+    assert len(discovery_calls) == 2
+    assert discovery_calls[1]["hacker_news"] is True
+    assert discovery_calls[1]["google_news"] is False
+    assert fetch_calls == [
+        ["google-1", "hn-initial-random-id"],
+        ["hn-retry-different-random-id", "hn-retry-new"],
+    ]
+    assert core_calls == fetch_calls
+
+    executor = result["exploration"]["progress"]["agentic_executor"]
+    assert executor["retry_scope"] == "source_only"
+    assert executor["retried_sources"] == ["hacker_news"]
+    assert executor["reused_sources"] == ["google_news"]
+    assert executor["full_pipeline_retries"] == 0
+    assert executor["measured_gain"] == 1
+    assert executor["initial_included_by_source"]["google_news"] == 1
+    assert executor["initial_included_by_source"]["hacker_news"] == 1
+    assert executor["required_floors"] == {
+        "google_news": 1,
+        "hacker_news": 2,
+    }
+    assert executor["effective_source_floors"] == {
+        "google_news": 1,
+        "hacker_news": 2,
+    }
+    assert executor["initial_floor_deficits"] == {
+        "google_news": 0,
+        "hacker_news": 1,
+    }
+    assert executor["final_included_by_source"]["google_news"] == 1
+    assert executor["final_included_by_source"]["hacker_news"] == 2
+    assert executor["net_included_gain_by_source"]["google_news"] == 0
+    assert executor["net_included_gain_by_source"]["hacker_news"] == 1
+    assert executor["final_floor_deficits"] == {
+        "google_news": 0,
+        "hacker_news": 0,
+    }
+    assert executor["recovered_sources"] == ["hacker_news"]
+    assert executor["final_included_gain"] == 1
+    assert executor["required_floors_satisfied"] is True
+    assert executor["stop_reason"] == "retry_completed"
+    assert executor["attempt_two_source_scope"] == {
+        "enabled_sources": ["hacker_news"],
+        "excluded_reused_sources": ["google_news"],
+        "disjoint_from_reused_sources": True,
+    }
+    assert executor["reused_artifacts"]["discovery"][0]["source"] == (
+        "google_news"
+    )
+    assert (
+        executor["reused_artifacts"]["discovery"][0]["byte_for_byte"]
+        is True
+    )
+    for stage in ("fetch", "enrichment", "audit"):
+        records = executor["reused_artifacts"][stage]
+        assert len(records) == 1
+        assert records[0]["source"] == "google_news"
+        assert records[0]["artifact_count"] == 1
+        assert records[0]["before_sha256"] == records[0]["after_sha256"]
+        assert records[0]["byte_for_byte"] is True
+    assert sum(
+        item.tier != "dropped"
+        and item.payload.source_type == "hacker_news_story"
+        for item in rendered_results
+    ) == 2
+    assert sum(
+        item.tier != "dropped"
+        and item.payload.metadata.get("search_provider")
+        == "google_news_rss"
+        for item in rendered_results
+    ) == 1
 
 
 def test_v2_retry_eligibility_includes_zero_candidate_failed_lanes() -> None:
@@ -483,6 +778,7 @@ def test_executor_skips_optional_starvation_and_stops_after_no_gain() -> None:
                 "reddit": True,
             },
             "pipeline_limits": {"optional_sources": ["reddit"]},
+            "content_limits": {"min_items": {"reddit": 0}},
         }
     )
     web = _candidate("web_search", 1)
