@@ -32,7 +32,25 @@ REPORT_FILENAMES = {
 DEFAULT_MAX_EVIDENCE_AGE_HOURS = 24.0
 MIN_COMPLETED_V2_LIVE_BUILDS = 20
 MIN_PAIRED_QUALITY_COMPARISONS = 3
-COMPLETED_ADAPTER_STATUSES = {"completed"}
+MIN_SOURCE_OPERATIONAL_HEALTH_PCT = 90.0
+MIN_PRODUCTIVE_SOURCE_SCENARIOS = 3
+TERMINAL_ADAPTER_STATUSES = {"completed", "partial", "failed", "timed_out"}
+PRODUCTIVE_ADAPTER_STATUSES = {"completed", "partial"}
+HEALTHY_PARTIAL_REASON_CODES = {
+    "bounded_exhaustion",
+    "productive",
+    "zero_yield",
+}
+PAIR_BINDING_FIELDS = (
+    "scenario_id",
+    "sample_id",
+    "statement_sha256",
+    "target_items",
+    "candidate_limit",
+    "lookback_hours",
+    "constraint_profile_sha256",
+    "git_revision",
+)
 
 
 def _number(
@@ -455,14 +473,6 @@ def _validate_live_source_evidence(
                 "Gate 6: live-sources V2 build used a full-pipeline retry"
             )
             continue
-        if (
-            int(build.get("source_only_retries") or 0) > 0
-            and build.get("source_artifact_reuse_observed") is not True
-        ):
-            failures.append(
-                f"Gate 6: live-sources build {index} retried without artifact reuse evidence"
-            )
-            continue
         normalized.append(build)
     if completed_versions != {1, 2}:
         failures.append("Gate 12: live-sources must contain completed V1 and V2 builds")
@@ -503,6 +513,272 @@ def _quality_pair_id(build: Mapping[str, Any]) -> str | None:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
+
+
+def _canonical_configured_sources(
+    report: Mapping[str, Any],
+    failures: list[str],
+) -> list[str]:
+    raw = report.get("configured_sources")
+    if (
+        not isinstance(raw, list)
+        or not raw
+        or any(not isinstance(source, str) or not source.strip() for source in raw)
+    ):
+        failures.append(
+            "Gate 12: live-sources requires a canonical nonempty "
+            "configured_sources list"
+        )
+        return []
+    configured = [source.strip() for source in raw]
+    if len(set(configured)) != len(configured):
+        failures.append(
+            "Gate 12: live-sources configured_sources contains duplicates"
+        )
+        return []
+    return configured
+
+
+def _configured_adapter_observations(
+    build: Mapping[str, Any],
+    *,
+    build_index: int,
+    configured: list[str],
+    failures: list[str],
+) -> dict[str, dict[str, Any]]:
+    coverage = build.get("source_coverage")
+    if not isinstance(coverage, dict):
+        failures.append(
+            f"Gate 12: live-sources V2 build {build_index} lacks source_coverage"
+        )
+        return {}
+    requested = coverage.get("requested_sources")
+    if requested != configured:
+        failures.append(
+            "Gate 12: live-sources V2 build "
+            f"{build_index} requested_sources does not exactly match "
+            "configured_sources"
+        )
+
+    adapters = build.get("adapters")
+    if not isinstance(adapters, list):
+        failures.append(
+            f"Gate 12: live-sources V2 build {build_index} lacks adapter observations"
+        )
+        return {}
+    observations: dict[str, list[dict[str, Any]]] = {
+        source: [] for source in configured
+    }
+    for adapter in adapters:
+        if not isinstance(adapter, dict):
+            continue
+        source = adapter.get("source")
+        if isinstance(source, str) and source in observations:
+            observations[source].append(adapter)
+
+    valid: dict[str, dict[str, Any]] = {}
+    for source, records in observations.items():
+        if len(records) != 1:
+            failures.append(
+                "Gate 12: live-sources V2 build "
+                f"{build_index} must contain exactly one configured adapter "
+                f"observation for {source}, got {len(records)}"
+            )
+            continue
+        record = records[0]
+        status = record.get("status")
+        if status not in TERMINAL_ADAPTER_STATUSES:
+            failures.append(
+                "Gate 12: live-sources V2 build "
+                f"{build_index} configured adapter {source} has nonterminal "
+                f"or skipped status {status!r}"
+            )
+            continue
+        candidate_count = record.get("candidate_count")
+        if (
+            isinstance(candidate_count, bool)
+            or not isinstance(candidate_count, int)
+            or candidate_count < 0
+        ):
+            failures.append(
+                "Gate 12: live-sources V2 build "
+                f"{build_index} configured adapter {source} has malformed "
+                "candidate_count"
+            )
+            continue
+        reason_code = record.get("reason_code")
+        if not isinstance(reason_code, str) or not reason_code.strip():
+            failures.append(
+                "Gate 12: live-sources V2 build "
+                f"{build_index} configured adapter {source} lacks reason_code"
+            )
+            continue
+        valid[source] = record
+    return valid
+
+
+def _adapter_is_productive(adapter: Mapping[str, Any]) -> bool:
+    return (
+        adapter.get("status") in PRODUCTIVE_ADAPTER_STATUSES
+        and isinstance(adapter.get("candidate_count"), int)
+        and not isinstance(adapter.get("candidate_count"), bool)
+        and int(adapter["candidate_count"]) > 0
+    )
+
+
+def _adapter_is_operationally_healthy(adapter: Mapping[str, Any]) -> bool:
+    status = adapter.get("status")
+    if status == "completed":
+        return True
+    return (
+        status == "partial"
+        and adapter.get("reason_code") in HEALTHY_PARTIAL_REASON_CODES
+    )
+
+
+def _build_has_qualifying_output(build: Mapping[str, Any]) -> bool:
+    included = _finite_value(build.get("included_articles"))
+    model_calls = _finite_value(build.get("build_model_call_count"))
+    return (
+        build.get("status") == "success"
+        and build.get("production_orchestration") is True
+        and build.get("qualifying_output") is True
+        and included is not None
+        and included > 0
+        and model_calls is not None
+        and model_calls > 0
+    )
+
+
+def _valid_fingerprint(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value.casefold())
+    )
+
+
+def _validate_source_retry_record(
+    record: Mapping[str, Any],
+    *,
+    build_index: int,
+    configured: set[str],
+    required_recovery: object,
+    required_sources: set[str],
+    failures: list[str],
+) -> tuple[bool, bool, bool]:
+    """Return (valid_reuse_proof, required_source_recovery, reuse_applicable)."""
+    label = f"Gate 6: live-sources V2 build {build_index} source-only retry"
+    def source_set(field: str, *, allow_empty: bool) -> set[str] | None:
+        raw = record.get(field)
+        if (
+            not isinstance(raw, list)
+            or (not allow_empty and not raw)
+            or any(not isinstance(source, str) or not source for source in raw)
+            or len(set(raw)) != len(raw)
+        ):
+            failures.append(f"{label} has malformed {field}")
+            return None
+        sources = set(raw)
+        if not sources <= configured:
+            failures.append(f"{label} has unconfigured source(s) in {field}")
+        return sources
+
+    retried = source_set("retried_sources", allow_empty=False)
+    reused = source_set("reused_sources", allow_empty=True)
+    if retried is None or reused is None:
+        return False, False, False
+    if retried & reused:
+        failures.append(f"{label} retried_sources and reused_sources overlap")
+    attempt_scope = record.get("attempt_two_source_scope")
+    if not isinstance(attempt_scope, dict):
+        failures.append(f"{label} lacks attempt_two_source_scope")
+        attempt_two: set[str] | None = None
+        excluded_reused: set[str] | None = None
+    else:
+        raw_enabled = attempt_scope.get("enabled_sources")
+        raw_excluded = attempt_scope.get("excluded_reused_sources")
+        attempt_two = (
+            set(raw_enabled)
+            if isinstance(raw_enabled, list)
+            and all(isinstance(source, str) for source in raw_enabled)
+            else None
+        )
+        excluded_reused = (
+            set(raw_excluded)
+            if isinstance(raw_excluded, list)
+            and all(isinstance(source, str) for source in raw_excluded)
+            else None
+        )
+    if (
+        attempt_two != retried
+        or excluded_reused != reused
+        or not isinstance(attempt_scope, dict)
+        or attempt_scope.get("disjoint_from_reused_sources") is not True
+    ):
+        failures.append(
+            f"{label} attempt-two activity is not limited to retried_sources"
+        )
+
+    if not isinstance(required_recovery, bool):
+        failures.append(f"{label} lacks required_source_recovery evidence")
+        required_recovery = False
+    if (
+        required_recovery
+        and not retried <= required_sources
+    ):
+        failures.append(
+            f"{label} marks recovery required without binding all retried sources"
+        )
+
+    raw_artifacts = record.get("reused_artifacts")
+    artifact_groups = raw_artifacts if isinstance(raw_artifacts, dict) else {}
+    artifacts = [
+        artifact
+        for group in artifact_groups.values()
+        if isinstance(group, list)
+        for artifact in group
+        if isinstance(artifact, dict)
+    ]
+    if reused:
+        proof_sources: set[str] = set()
+        for artifact in artifacts:
+            source = artifact.get("source")
+            if not isinstance(source, str) or source not in reused:
+                failures.append(f"{label} has artifact proof for an unexpected source")
+                continue
+            before = artifact.get("before_sha256")
+            after = artifact.get("after_sha256")
+            artifact_count = artifact.get("artifact_count")
+            if (
+                not _valid_fingerprint(before)
+                or not _valid_fingerprint(after)
+                or before != after
+                or artifact.get("byte_for_byte") is not True
+                or isinstance(artifact_count, bool)
+                or not isinstance(artifact_count, int)
+                or artifact_count <= 0
+            ):
+                failures.append(
+                    f"{label} has invalid byte-for-byte proof for {source}"
+                )
+                continue
+            proof_sources.add(source)
+        if proof_sources != reused:
+            failures.append(
+                f"{label} lacks matching before/after fingerprints for every reused source"
+            )
+            return False, bool(required_recovery), True
+        return True, bool(required_recovery), True
+
+    reason = record.get("stop_reason")
+    if not isinstance(reason, str) or not reason.strip():
+        failures.append(
+            f"{label} cannot establish why artifact reuse was not applicable"
+        )
+    if artifacts:
+        failures.append(f"{label} has artifact proofs while reuse is not applicable")
+    return False, bool(required_recovery), False
 
 
 def _live_v2_gate_metrics(
@@ -562,8 +838,7 @@ def _live_v2_gate_metrics(
     completed_v2 = [
         build
         for build in attempted_v2
-        if build.get("status") == "success"
-        and build.get("production_orchestration") is True
+        if _build_has_qualifying_output(build)
     ]
     if len(completed_v2) < MIN_COMPLETED_V2_LIVE_BUILDS:
         failures.append(
@@ -572,43 +847,8 @@ def _live_v2_gate_metrics(
             f"got {len(completed_v2)}"
         )
 
-    configured_sources = report.get("configured_sources")
-    declared_source_lists: list[list[str]] = []
-    if isinstance(configured_sources, list):
-        declared_source_lists.append(configured_sources)
-    for build in completed_v2:
-        coverage = build.get("source_coverage")
-        if isinstance(coverage, dict) and isinstance(
-            coverage.get("requested_sources"),
-            list,
-        ):
-            declared_source_lists.append(coverage["requested_sources"])
-    valid_source_lists = [
-        [source.strip() for source in sources]
-        for sources in declared_source_lists
-        if sources
-        and all(isinstance(source, str) and source.strip() for source in sources)
-    ]
-    if not valid_source_lists:
-        failures.append(
-            "Gate 12: live-sources must declare configured source identities "
-            "in configured_sources or per-build source_coverage"
-        )
-        configured: set[str] = set()
-    else:
-        configured = set(valid_source_lists[0])
-        if len(configured) != len(valid_source_lists[0]):
-            failures.append(
-                "Gate 12: live-sources configured source list contains duplicates"
-            )
-        if any(set(sources) != configured for sources in valid_source_lists[1:]):
-            failures.append(
-                "Gate 12: live-sources configured source identities are inconsistent"
-            )
-        if len(valid_source_lists) != len(declared_source_lists):
-            failures.append(
-                "Gate 12: live-sources contains a malformed configured source list"
-            )
+    configured_sources = _canonical_configured_sources(report, failures)
+    configured = set(configured_sources)
     summary = report.get("summary")
     if isinstance(summary, dict) and configured:
         requested = summary.get("adapters_requested")
@@ -620,56 +860,179 @@ def _live_v2_gate_metrics(
             failures.append(
                 "Gate 12: adapters_requested does not match configured_sources"
             )
-    for index, build in enumerate(completed_v2):
-        completed_sources = {
-            str(adapter.get("source")).strip()
-            for adapter in (
-                build.get("adapters")
-                if isinstance(build.get("adapters"), list)
-                else []
-            )
-            if isinstance(adapter, dict)
-            and adapter.get("status") in COMPLETED_ADAPTER_STATUSES
-            and isinstance(adapter.get("source"), str)
-            and str(adapter["source"]).strip()
+
+    source_health_counts = {source: 0 for source in configured_sources}
+    source_productive_scenarios = {
+        source: set() for source in configured_sources
+    }
+    for index, build in enumerate(attempted_v2):
+        observations = _configured_adapter_observations(
+            build,
+            build_index=index,
+            configured=configured_sources,
+            failures=failures,
+        )
+        productive_sources = {
+            source
+            for source, adapter in observations.items()
+            if _adapter_is_productive(adapter)
         }
-        missing = sorted(configured - completed_sources)
-        if missing:
+        if not productive_sources:
             failures.append(
-                "Gate 12: completed V2 build "
-                f"{index} did not complete configured source(s): {', '.join(missing)}"
+                f"Gate 12: live-sources V2 build {index} has no productive "
+                "configured source"
+            )
+        scenario_id = build.get("scenario_id")
+        if not isinstance(scenario_id, str) or not scenario_id:
+            failures.append(
+                f"Gate 12: live-sources V2 build {index} lacks scenario_id"
+            )
+            scenario_id = ""
+        for source, adapter in observations.items():
+            if _adapter_is_operationally_healthy(adapter):
+                source_health_counts[source] += 1
+            if source in productive_sources and scenario_id:
+                source_productive_scenarios[source].add(scenario_id)
+
+    source_health_rates: dict[str, float] = {}
+    for source in configured_sources:
+        rate = (
+            100.0 * source_health_counts[source] / len(attempted_v2)
+            if attempted_v2
+            else 0.0
+        )
+        source_health_rates[source] = rate
+        if rate < MIN_SOURCE_OPERATIONAL_HEALTH_PCT:
+            failures.append(
+                f"Gate 12: configured source {source} operational health is "
+                f"{rate:g}%, below {MIN_SOURCE_OPERATIONAL_HEALTH_PCT:g}%"
+            )
+        productive_scenarios = len(source_productive_scenarios[source])
+        if productive_scenarios < MIN_PRODUCTIVE_SOURCE_SCENARIOS:
+            failures.append(
+                f"Gate 12: configured source {source} was productive in "
+                f"{productive_scenarios} distinct scenario(s), fewer than "
+                f"{MIN_PRODUCTIVE_SOURCE_SCENARIOS}"
             )
 
     completed_v1 = [
         build
         for build in readable
         if build.get("research_version") == 1
-        and build.get("status") == "success"
-        and build.get("production_orchestration") is True
+        and _build_has_qualifying_output(build)
     ]
-    pairing_supported = any(
-        _quality_pair_id(build) is not None
-        for build in [*completed_v1, *completed_v2]
-    )
-    paired_comparisons = 0
+    for index, build in enumerate(readable):
+        if any(key in build for key in ("comparison_id", "quality_pair_id")):
+            failures.append(
+                f"Gate 12: live-sources build {index} uses a noncanonical pair field"
+            )
     pair_builds: dict[str, list[dict[str, Any]]] = {}
     for build in [*completed_v1, *completed_v2]:
-        pair_id = _quality_pair_id(build)
-        if pair_id is not None:
+        pair_id = build.get("pair_id")
+        if isinstance(pair_id, str) and pair_id.strip():
             pair_builds.setdefault(pair_id, []).append(build)
-    paired_comparisons = sum(
-        len(pair) == 2
-        and {int(build["research_version"]) for build in pair} == {1, 2}
-        and len({str(build.get("scenario_id")) for build in pair}) == 1
-        and len({str(build.get("sample_id")) for build in pair}) == 1
-        and all(_finite_value(build.get("quality_score")) is not None for build in pair)
-        for pair in pair_builds.values()
-    )
-    if paired_comparisons < MIN_PAIRED_QUALITY_COMPARISONS:
+    if len(pair_builds) != MIN_PAIRED_QUALITY_COMPARISONS:
         failures.append(
-            "Gate 12: live-sources requires at least "
-            f"{MIN_PAIRED_QUALITY_COMPARISONS} paired V1/V2 quality "
-            f"comparisons, got {paired_comparisons}"
+            "Gate 12: live-sources requires exactly "
+            f"{MIN_PAIRED_QUALITY_COMPARISONS} canonical pair_id values, "
+            f"got {len(pair_builds)}"
+        )
+    paired_v1_scores: list[float] = []
+    paired_v2_scores: list[float] = []
+    paired_comparisons = 0
+    for pair_id, pair in pair_builds.items():
+        versions = {build.get("research_version") for build in pair}
+        if len(pair) != 2 or versions != {1, 2}:
+            failures.append(
+                f"Gate 12: canonical pair {pair_id} must contain exactly one V1 and one V2"
+            )
+            continue
+        by_version = {int(build["research_version"]): build for build in pair}
+        v1 = by_version[1]
+        v2 = by_version[2]
+        if not _build_has_qualifying_output(v1) or not _build_has_qualifying_output(v2):
+            failures.append(
+                f"Gate 12: canonical pair {pair_id} contains a nonqualifying output"
+            )
+            continue
+        missing_binding = [
+            field
+            for field in PAIR_BINDING_FIELDS
+            if field not in v1 or field not in v2
+        ]
+        if missing_binding:
+            failures.append(
+                f"Gate 12: canonical pair {pair_id} lacks binding field(s): "
+                + ", ".join(missing_binding)
+            )
+            continue
+        if (
+            not _valid_fingerprint(v1["statement_sha256"])
+            or not _valid_fingerprint(v2["statement_sha256"])
+            or not _valid_fingerprint(v1["constraint_profile_sha256"])
+            or not _valid_fingerprint(v2["constraint_profile_sha256"])
+            or any(
+                isinstance(v1[field], bool)
+                or not isinstance(v1[field], int)
+                or int(v1[field]) <= 0
+                or isinstance(v2[field], bool)
+                or not isinstance(v2[field], int)
+                or int(v2[field]) <= 0
+                for field in ("target_items", "candidate_limit", "lookback_hours")
+            )
+        ):
+            failures.append(
+                f"Gate 12: canonical pair {pair_id} has malformed binding values"
+            )
+            continue
+        if any(v1[field] != v2[field] for field in PAIR_BINDING_FIELDS):
+            failures.append(
+                f"Gate 12: canonical pair {pair_id} has mismatched build parameters"
+            )
+            continue
+        v1_coverage = v1.get("source_coverage")
+        v2_coverage = v2.get("source_coverage")
+        if (
+            not isinstance(v1_coverage, dict)
+            or not isinstance(v2_coverage, dict)
+            or v1_coverage.get("requested_sources") != configured_sources
+            or v2_coverage.get("requested_sources") != configured_sources
+        ):
+            failures.append(
+                f"Gate 12: canonical pair {pair_id} is not bound to configured_sources"
+            )
+            continue
+        v1_score = _finite_value(v1.get("quality_score"))
+        v2_score = _finite_value(v2.get("quality_score"))
+        if v1_score is None or v2_score is None:
+            failures.append(
+                f"Gate 12: canonical pair {pair_id} lacks quality measurements"
+            )
+            continue
+        paired_comparisons += 1
+        paired_v1_scores.append(v1_score)
+        paired_v2_scores.append(v2_score)
+    if paired_comparisons != MIN_PAIRED_QUALITY_COMPARISONS:
+        failures.append(
+            "Gate 12: live-sources requires exactly "
+            f"{MIN_PAIRED_QUALITY_COMPARISONS} valid paired V1/V2 comparisons, "
+            f"got {paired_comparisons}"
+        )
+    paired_v1_quality = (
+        statistics.mean(paired_v1_scores) if paired_v1_scores else None
+    )
+    paired_v2_quality = (
+        statistics.mean(paired_v2_scores) if paired_v2_scores else None
+    )
+    if (
+        paired_v1_quality is not None
+        and paired_v2_quality is not None
+        and paired_v2_quality < paired_v1_quality
+    ):
+        failures.append(
+            "Gate 12: paired V2 quality "
+            f"{paired_v2_quality:g} is below paired V1 quality "
+            f"{paired_v1_quality:g}"
         )
 
     def finite_values(key: str) -> list[float]:
@@ -699,23 +1062,107 @@ def _live_v2_gate_metrics(
         failures.append(
             "Gate 12: a completed V2 build lacks a source-only retry count"
         )
-    source_retry_builds = [
-        build
-        for build in completed_v2
-        if (_finite_value(build.get("source_only_retries")) or 0) > 0
-    ]
-    reused_source_retry_builds = [
-        build
-        for build in source_retry_builds
-        if build.get("source_artifact_reuse_observed") is True
-    ]
+    structured_source_retry_count = 0
+    structured_reuse_applicable_count = 0
+    structured_reuse_count = 0
+    mandatory_required_reuse_count = 0
+    for index, build in enumerate(completed_v2):
+        revisions = build.get("query_revisions")
+        if not isinstance(revisions, list):
+            failures.append(
+                f"Gate 6: live-sources V2 build {index} lacks structured retry evidence"
+            )
+            continue
+        full_retries = [
+            revision
+            for revision in revisions
+            if isinstance(revision, dict)
+            and revision.get("retry_scope") == "full_pipeline"
+        ]
+        source_retry_evidence = build.get("source_retry_evidence")
+        if not isinstance(source_retry_evidence, dict):
+            failures.append(
+                f"Gate 6: live-sources V2 build {index} lacks "
+                "source_retry_evidence"
+            )
+            source_retry_evidence = {}
+        source_retries = (
+            [source_retry_evidence]
+            if source_retry_evidence.get("retry_scope") == "source_only"
+            else []
+        )
+        scalar_source_retries = _finite_value(build.get("source_only_retries"))
+        scalar_full_retries = _finite_value(build.get("full_pipeline_retries"))
+        if (
+            scalar_source_retries is None
+            or not scalar_source_retries.is_integer()
+            or scalar_source_retries < 0
+            or int(scalar_source_retries) != len(source_retries)
+        ):
+            failures.append(
+                f"Gate 6: live-sources V2 build {index} source-only retry "
+                "count does not match structured evidence"
+            )
+        if (
+            scalar_full_retries is None
+            or not scalar_full_retries.is_integer()
+            or scalar_full_retries < 0
+            or int(scalar_full_retries) != len(full_retries)
+        ):
+            failures.append(
+                f"Gate 6: live-sources V2 build {index} full-pipeline retry "
+                "count does not match structured evidence"
+            )
+        if full_retries:
+            failures.append(
+                f"Gate 6: live-sources V2 build {index} contains a "
+                "structured full-pipeline retry"
+            )
+        for retry in source_retries:
+            structured_source_retry_count += 1
+            required_sources = {
+                str(adapter.get("source"))
+                for adapter in (
+                    build.get("adapters")
+                    if isinstance(build.get("adapters"), list)
+                    else []
+                )
+                if isinstance(adapter, dict)
+                and adapter.get("lane_priority") == "required"
+                and isinstance(adapter.get("source"), str)
+            }
+            (
+                reuse_proved,
+                required_recovery,
+                reuse_applicable,
+            ) = _validate_source_retry_record(
+                retry,
+                build_index=index,
+                configured=configured,
+                required_recovery=build.get("required_source_recovery"),
+                required_sources=required_sources,
+                failures=failures,
+            )
+            if (
+                required_recovery
+                and build.get("required_source_recovery_succeeded") is not True
+            ):
+                failures.append(
+                    f"Gate 6: live-sources V2 build {index} required-source "
+                    "recovery did not succeed"
+                )
+            if reuse_proved:
+                structured_reuse_count += 1
+            if reuse_applicable:
+                structured_reuse_applicable_count += 1
+            if reuse_proved and required_recovery:
+                mandatory_required_reuse_count += 1
+    if mandatory_required_reuse_count < 1:
+        failures.append(
+            "Gate 6: at least one completed V2 build must prove a required-source "
+            "recovery with byte-for-byte artifact reuse"
+        )
 
-    v1_scores = [
-        score
-        for build in completed_v1
-        if (score := _finite_value(build.get("quality_score"))) is not None
-    ]
-    v2_scores = finite_values("quality_score")
     primary_payloads = finite_values("max_primary_endpoint_bytes")
     admin_payload = report.get("admin_payload")
     admin_bytes = (
@@ -734,10 +1181,12 @@ def _live_v2_gate_metrics(
             else None
         ),
         "v2_full_pipeline_retry_count": sum(full_retry_values),
-        "source_only_retry_count": sum(source_retry_values),
+        "source_only_retry_count": structured_source_retry_count,
         "source_artifact_reuse_rate_pct": (
-            100.0 * len(reused_source_retry_builds) / len(source_retry_builds)
-            if source_retry_builds
+            100.0
+            * structured_reuse_count
+            / structured_reuse_applicable_count
+            if structured_reuse_applicable_count
             else None
         ),
         "median_total_model_calls_per_completed_brief": (
@@ -764,15 +1213,16 @@ def _live_v2_gate_metrics(
             max(primary_payloads) if primary_payloads else None
         ),
         "max_admin_payload_bytes": admin_bytes,
-        "v1_quality_score": (
-            statistics.mean(v1_scores) if v1_scores else None
-        ),
-        "v2_quality_score": (
-            statistics.mean(v2_scores) if v2_scores else None
-        ),
+        "v1_quality_score": paired_v1_quality,
+        "v2_quality_score": paired_v2_quality,
         "paired_quality_comparisons": paired_comparisons,
-        "pairing_supported": pairing_supported,
+        "pairing_supported": paired_comparisons > 0,
         "configured_source_count": len(configured),
+        "configured_source_health_pct": source_health_rates,
+        "configured_source_productive_scenarios": {
+            source: len(scenarios)
+            for source, scenarios in source_productive_scenarios.items()
+        },
     }
 
 

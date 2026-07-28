@@ -6,6 +6,8 @@ import copy
 import json
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from scripts import release_gate_v2 as release_gate
 from scripts.benchmark_agentic_v2 import REPORT_VERSION, summarize_live_source_evidence
 from scripts.release_gate_v2 import check_release_gates
@@ -139,8 +141,19 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
                     "status": "completed",
                     "candidate_count": 8,
                     "elapsed_ms": 300,
+                    "reason_code": "productive",
+                    "lane_priority": "required",
+                },
+                {
+                    "source": "google_news",
+                    "status": "completed",
+                    "candidate_count": 8,
+                    "elapsed_ms": 500,
+                    "reason_code": "productive",
+                    "lane_priority": "preferred",
                 }
             ],
+            "query_revisions": [],
         },
         {
             "research_version": 2,
@@ -183,14 +196,61 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
                     "status": "completed",
                     "candidate_count": 9,
                     "elapsed_ms": 250,
+                    "reason_code": "productive",
+                    "lane_priority": "required",
+                },
+                {
+                    "source": "google_news",
+                    "status": "completed",
+                    "candidate_count": 9,
+                    "elapsed_ms": 450,
+                    "reason_code": "productive",
+                    "lane_priority": "preferred",
                 }
             ],
+            "query_revisions": [],
         },
     ]
     builds[0]["pair_id"] = "pair-0"
     builds[1]["pair_id"] = "pair-0"
     builds[1]["source_only_retries"] = 1
     builds[1]["source_artifact_reuse_observed"] = True
+    builds[1]["required_source_recovery"] = True
+    builds[1]["required_source_recovery_succeeded"] = True
+    fingerprint = "a" * 64
+    builds[1]["query_revisions"] = [
+        {
+            "retry_scope": "source_only",
+            "retry_attempt": 2,
+            "retried_sources": ["hacker_news"],
+            "reused_sources": ["google_news"],
+            "source_artifact_reuse_observed": True,
+            "reused_artifact_counts": {"discovery": 8},
+            "reused_artifacts": {
+                "discovery": [
+                    {
+                        "source": "google_news",
+                        "artifact_count": 8,
+                        "before_sha256": fingerprint,
+                        "after_sha256": fingerprint,
+                        "byte_for_byte": True,
+                    }
+                ]
+            },
+        }
+    ]
+    builds[1]["source_retry_evidence"] = {
+        "retry_scope": "source_only",
+        "retried_sources": ["hacker_news"],
+        "reused_sources": ["google_news"],
+        "attempt_two_source_scope": {
+            "enabled_sources": ["hacker_news"],
+            "excluded_reused_sources": ["google_news"],
+            "disjoint_from_reused_sources": True,
+        },
+        "stop_reason": "retry_completed",
+        "reused_artifacts": builds[1]["query_revisions"][0]["reused_artifacts"],
+    }
     v1_template = copy.deepcopy(builds[0])
     v2_template = copy.deepcopy(builds[1])
     paired_v1 = []
@@ -203,6 +263,17 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
         build = copy.deepcopy(v2_template)
         build["source_only_retries"] = 0
         build["source_artifact_reuse_observed"] = False
+        build["required_source_recovery"] = False
+        build["required_source_recovery_succeeded"] = False
+        build["query_revisions"] = []
+        build["source_retry_evidence"] = {
+            "retry_scope": "none",
+            "retried_sources": [],
+            "reused_sources": [],
+            "attempt_two_source_scope": {},
+            "stop_reason": "not_run",
+            "reused_artifacts": {},
+        }
         if build_index < 3:
             build["pair_id"] = f"pair-{build_index}"
         else:
@@ -228,11 +299,24 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
                 "evidence_kind": "live-production",
                 "git_dirty": False,
                 "git_revision": "revision-under-test",
+                "statement_sha256": (
+                    f"{build_index:064x}"[-64:]
+                    if not isinstance(pair_id, str)
+                    else f"{int(pair_id.rsplit('-', 1)[1]):064x}"[-64:]
+                ),
+                "target_items": 6,
+                "candidate_limit": 20,
+                "lookback_hours": 8760,
+                "constraint_profile_sha256": "b" * 64,
                 "source_coverage": {
-                    "requested_sources": ["hacker_news"],
-                    "completed_sources": ["hacker_news"],
-                    "requested_count": 1,
-                    "completed_count": 1,
+                    "requested_sources": ["hacker_news", "google_news"],
+                    "completed_sources": ["hacker_news", "google_news"],
+                    "partial_sources": [],
+                    "failed_sources": [],
+                    "missing_sources": [],
+                    "uncompleted_sources": [],
+                    "requested_count": 2,
+                    "completed_count": 2,
                     "uncompleted_count": 0,
                 },
             }
@@ -246,11 +330,11 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
     sources = {
         "benchmark_version": REPORT_VERSION,
         "mode": "live-sources",
-        "configured_sources": ["hacker_news"],
+        "configured_sources": ["hacker_news", "google_news"],
         "summary": summarize_live_source_evidence(
             builds,
             admin,
-            adapters_requested=1,
+            adapters_requested=2,
         ),
         "builds": builds,
         "admin_payload": admin,
@@ -272,6 +356,15 @@ def _write_reports(directory, reports: dict[str, dict]) -> None:
     for mode, payload in reports.items():
         path = directory / release_gate.REPORT_FILENAMES[mode]
         path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _refresh_live_summary(reports: dict[str, dict]) -> None:
+    sources = reports["live-sources"]
+    sources["summary"] = summarize_live_source_evidence(
+        sources["builds"],
+        sources["admin_payload"],
+        adapters_requested=len(sources["configured_sources"]),
+    )
 
 
 def test_release_gates_passing_metrics():
@@ -319,7 +412,7 @@ def test_gate7_rejects_high_total_calls_from_completed_v2_build():
     sources["summary"] = summarize_live_source_evidence(
         sources["builds"],
         sources["admin_payload"],
-        adapters_requested=1,
+        adapters_requested=2,
     )
 
     passed, failures = check_release_gates(reports)
@@ -354,7 +447,7 @@ def test_gate7_requires_twenty_v2_and_three_paired_quality_builds():
 
     assert passed is False
     assert any("at least 20 completed V2" in item for item in failures)
-    assert any("at least 3 paired V1/V2" in item for item in failures)
+    assert any("exactly 3 valid paired V1/V2" in item for item in failures)
 
 
 def test_load_reports_from_configurable_evidence_dir(monkeypatch, tmp_path):
@@ -452,7 +545,7 @@ def test_live_source_v2_retry_contract_is_fail_closed(monkeypatch, tmp_path):
     report["summary"] = summarize_live_source_evidence(
         report["builds"],
         report["admin_payload"],
-        adapters_requested=1,
+        adapters_requested=2,
     )
     _write_reports(tmp_path, {"live-sources": report})
     monkeypatch.setattr(release_gate, "_git_revision", lambda: "revision-under-test")
@@ -498,13 +591,13 @@ def test_live_source_pair_metadata_cannot_be_omitted_to_bypass_quality_sample():
     sources["summary"] = summarize_live_source_evidence(
         sources["builds"],
         sources["admin_payload"],
-        adapters_requested=1,
+        adapters_requested=2,
     )
 
     passed, failures = check_release_gates(reports)
 
     assert passed is False
-    assert any("paired V1/V2 quality comparisons" in item for item in failures)
+    assert any("exactly 3 canonical pair_id" in item for item in failures)
 
 
 def test_zero_work_v2_build_cannot_count_as_completed_qualification_evidence():
@@ -519,7 +612,7 @@ def test_zero_work_v2_build_cannot_count_as_completed_qualification_evidence():
     sources["summary"] = summarize_live_source_evidence(
         sources["builds"],
         sources["admin_payload"],
-        adapters_requested=1,
+        adapters_requested=2,
     )
 
     passed, failures = check_release_gates(reports)
@@ -565,12 +658,21 @@ def test_v2_source_only_retry_with_reuse_is_mandatory():
         if build["research_version"] == 2:
             build["source_only_retries"] = 0
             build["source_artifact_reuse_observed"] = False
+            build["query_revisions"] = []
+            build["source_retry_evidence"] = {
+                "retry_scope": "none",
+                "retried_sources": [],
+                "reused_sources": [],
+                "attempt_two_source_scope": {},
+                "stop_reason": "not_run",
+                "reused_artifacts": {},
+            }
 
     passed, failures = check_release_gates(reports)
 
     assert passed is False
     assert any(
-        "must exercise a source-only retry with artifact reuse" in item
+        "must prove a required-source recovery" in item
         for item in failures
     )
 
@@ -588,7 +690,7 @@ def test_summary_cannot_hide_slow_v2_build_population():
     assert any("median build duration is 300" in item for item in failures)
 
 
-def test_configured_source_must_complete_in_every_v2_build():
+def test_configured_source_must_be_canonically_requested_and_observed():
     reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
     reports["live-sources"]["configured_sources"] = [
         "hacker_news",
@@ -600,9 +702,248 @@ def test_configured_source_must_complete_in_every_v2_build():
 
     assert passed is False
     assert any(
-        "did not complete configured source(s): arxiv" in item
+        "requested_sources does not exactly match configured_sources" in item
+        or "exactly one configured adapter observation for arxiv" in item
         for item in failures
     )
+
+
+def test_top_level_configured_sources_is_mandatory():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    reports["live-sources"].pop("configured_sources")
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("canonical nonempty configured_sources" in item for item in failures)
+
+
+def test_positive_yield_partial_source_is_valid_per_build_coverage():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    v2 = next(
+        build
+        for build in reports["live-sources"]["builds"]
+        if build["research_version"] == 2 and build.get("pair_id") is None
+    )
+    google_news = next(
+        adapter
+        for adapter in v2["adapters"]
+        if adapter["source"] == "google_news"
+    )
+    google_news.update(
+        {
+            "status": "partial",
+            "candidate_count": 5,
+            "reason_code": "bounded_exhaustion",
+        }
+    )
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is True
+    assert failures == []
+
+
+def test_qualifying_v2_build_requires_a_productive_configured_source():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    v2 = next(
+        build
+        for build in reports["live-sources"]["builds"]
+        if build["research_version"] == 2 and build.get("pair_id") is None
+    )
+    for adapter in v2["adapters"]:
+        adapter.update(
+            {
+                "status": "partial",
+                "candidate_count": 0,
+                "reason_code": "zero_yield",
+            }
+        )
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("has no productive configured source" in item for item in failures)
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "skipped"])
+def test_configured_adapter_observations_fail_closed(mutation: str):
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    v2 = next(
+        build
+        for build in reports["live-sources"]["builds"]
+        if build["research_version"] == 2 and build.get("pair_id") is None
+    )
+    google_news = next(
+        adapter
+        for adapter in v2["adapters"]
+        if adapter["source"] == "google_news"
+    )
+    if mutation == "missing":
+        v2["adapters"].remove(google_news)
+    elif mutation == "duplicate":
+        v2["adapters"].append(copy.deepcopy(google_news))
+    else:
+        google_news.update(
+            {
+                "status": "skipped",
+                "candidate_count": 0,
+                "reason_code": "not_selected",
+            }
+        )
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any(
+        "exactly one configured adapter observation for google_news" in item
+        or "nonterminal or skipped status" in item
+        for item in failures
+    )
+
+
+def test_configured_source_uses_aggregate_health_and_scenario_gates():
+    unhealthy = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    v2_builds = [
+        build
+        for build in unhealthy["live-sources"]["builds"]
+        if build["research_version"] == 2
+    ]
+    for build in v2_builds[:3]:
+        google_news = next(
+            adapter
+            for adapter in build["adapters"]
+            if adapter["source"] == "google_news"
+        )
+        google_news.update(
+            {
+                "status": "failed",
+                "candidate_count": 0,
+                "reason_code": "source_error",
+            }
+        )
+
+    passed, failures = check_release_gates(unhealthy)
+
+    assert passed is False
+    assert any(
+        "configured source google_news operational health is 85%" in item
+        for item in failures
+    )
+
+    sparse = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    v2_builds = [
+        build
+        for build in sparse["live-sources"]["builds"]
+        if build["research_version"] == 2
+    ]
+    for index, build in enumerate(v2_builds):
+        google_news = next(
+            adapter
+            for adapter in build["adapters"]
+            if adapter["source"] == "google_news"
+        )
+        google_news.update(
+            {
+                "status": "partial",
+                "candidate_count": 1 if index < 2 else 0,
+                "reason_code": "bounded_exhaustion",
+            }
+        )
+
+    passed, failures = check_release_gates(sparse)
+
+    assert passed is False
+    assert any(
+        "configured source google_news was productive in 2 distinct scenario(s)"
+        in item
+        for item in failures
+    )
+
+
+def test_canonical_pair_binds_parameters_and_uses_only_paired_quality():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    pair_zero_v2 = next(
+        build
+        for build in reports["live-sources"]["builds"]
+        if build.get("pair_id") == "pair-0"
+        and build["research_version"] == 2
+    )
+    pair_zero_v2["target_items"] = 99
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("pair pair-0 has mismatched build parameters" in item for item in failures)
+
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    for build in reports["live-sources"]["builds"]:
+        if build["research_version"] == 2:
+            build["quality_score"] = (
+                0.1 if isinstance(build.get("pair_id"), str) else 1.0
+            )
+    _refresh_live_summary(reports)
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("paired V2 quality" in item for item in failures)
+
+
+def test_retry_requires_structured_disjoint_fingerprint_proof():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    retry = reports["live-sources"]["builds"][1]["source_retry_evidence"]
+    retry["attempt_two_source_scope"]["enabled_sources"] = ["google_news"]
+    retry["reused_sources"].append("hacker_news")
+    retry["reused_artifacts"]["discovery"][0]["after_sha256"] = "c" * 64
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any(
+        "attempt-two activity is not limited to retried_sources" in item
+        for item in failures
+    )
+    assert any("retried_sources and reused_sources overlap" in item for item in failures)
+    assert any("invalid byte-for-byte proof" in item for item in failures)
+
+
+def test_retry_not_applicable_is_excluded_but_incidental_retry_cannot_qualify():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    unpaired = next(
+        build
+        for build in reports["live-sources"]["builds"]
+        if build["research_version"] == 2 and build.get("pair_id") is None
+    )
+    unpaired["source_only_retries"] = 1
+    unpaired["source_artifact_reuse_observed"] = False
+    unpaired["required_source_recovery"] = False
+    unpaired["required_source_recovery_succeeded"] = False
+    unpaired["source_retry_evidence"] = {
+        "retry_scope": "source_only",
+        "retried_sources": ["hacker_news", "google_news"],
+        "reused_sources": [],
+        "attempt_two_source_scope": {
+            "enabled_sources": ["hacker_news", "google_news"],
+            "excluded_reused_sources": [],
+            "disjoint_from_reused_sources": True,
+        },
+        "stop_reason": "all_configured_sources_retried",
+        "reused_artifacts": {},
+    }
+    _refresh_live_summary(reports)
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is True
+    assert failures == []
+
+    reports["live-sources"]["builds"][1]["required_source_recovery"] = False
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("must prove a required-source recovery" in item for item in failures)
 
 
 def test_live_inference_summary_tampering_is_rejected(monkeypatch, tmp_path):
