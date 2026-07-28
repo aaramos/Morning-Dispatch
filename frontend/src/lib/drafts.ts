@@ -12,7 +12,25 @@ const interestDraftCookieName = "morning_dispatch_interest_draft";
 const interestDraftTtlSeconds = 60 * 60;
 export const interestDraftTtlMs = interestDraftTtlSeconds * 1000;
 const activeConversationStorageKey = "morning_dispatch_active_conversation";
+const researchVersionPreferenceKey = "morning_dispatch_research_version";
 export const activeConversationTtlMs = 15 * 60 * 1000;
+
+export function loadResearchVersionPreference(): 1 | 2 | null {
+  try {
+    const value = window.localStorage.getItem(researchVersionPreferenceKey);
+    return value === "1" ? 1 : value === "2" ? 2 : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveResearchVersionPreference(version: 1 | 2): void {
+  try {
+    window.localStorage.setItem(researchVersionPreferenceKey, String(version));
+  } catch {
+    // The in-memory selection still works when storage is unavailable.
+  }
+}
 
 export type ActiveConversationSnapshot = {
   flow: Extract<FlowState, "refining" | "confirm">;

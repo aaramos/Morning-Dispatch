@@ -8,6 +8,7 @@ export function ResearchSessionPanel({
   onSubmitAnswer,
   onStartBuild,
   onClearBlocker,
+  blockerActionLabel = "Resume Session",
 }: {
   statement: string;
   uncertainty?: ResearchUncertainty | null;
@@ -15,6 +16,7 @@ export function ResearchSessionPanel({
   onSubmitAnswer: (answer: string, uncertaintyId?: string) => void;
   onStartBuild: () => void;
   onClearBlocker?: () => void;
+  blockerActionLabel?: string;
 }) {
   const [answerInput, setAnswerInput] = useState("");
 
@@ -45,7 +47,7 @@ export function ResearchSessionPanel({
               onClick={onClearBlocker}
               className="px-3 py-1.5 text-xs bg-amber-800 hover:bg-amber-700 text-amber-100 font-medium rounded transition-colors"
             >
-              Resume Session
+              {blockerActionLabel}
             </button>
           )}
         </div>

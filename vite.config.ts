@@ -7,7 +7,7 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5173,
     proxy: {
-      "/api": "http://127.0.0.1:8000"
+      "/api": process.env.MORNING_DISPATCH_API_PROXY ?? "http://127.0.0.1:8000"
     }
   },
   build: {

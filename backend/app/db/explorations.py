@@ -391,10 +391,16 @@ def reset_exploration_for_rebuild(
     *,
     source_selection: dict[str, bool],
     progress: dict[str, Any],
+    research_version: int | None = None,
 ) -> dict[str, Any] | None:
     existing = get_exploration(exploration_id)
     if existing is None or existing.get("deleted_at"):
         return None
+    next_research_version = (
+        int(research_version)
+        if research_version in {1, 2}
+        else int(existing.get("research_version") or 1)
+    )
     now = utc_now()
     with connect() as connection:
         connection.execute(
@@ -405,6 +411,7 @@ def reset_exploration_for_rebuild(
                 progress_json = ?,
                 brief_ref = NULL,
                 emailed = 0,
+                research_version = ?,
                 started_at = ?,
                 finished_at = NULL
             WHERE exploration_id = ?
@@ -412,6 +419,7 @@ def reset_exploration_for_rebuild(
             (
                 json.dumps(source_selection, sort_keys=True),
                 json.dumps(progress, sort_keys=True),
+                next_research_version,
                 now,
                 exploration_id,
             ),

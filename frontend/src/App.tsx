@@ -42,8 +42,10 @@ import {
   interestDraftTtlMs,
   loadActiveConversationDraft,
   loadInterestDraft,
+  loadResearchVersionPreference,
   saveActiveConversationDraft,
   saveInterestDraft,
+  saveResearchVersionPreference,
 } from "./lib/drafts";
 import { BrandMark } from "./components/BrandMark";
 import { BuildStartingPanel } from "./components/BuildStartingPanel";
@@ -54,6 +56,8 @@ import { ConfirmationPanel } from "./components/ConfirmationPanel";
 import { EnableSourceModal } from "./components/EnableSourceModal";
 import { ProgressPanel } from "./components/ProgressPanel";
 import { RefinementPanel } from "./components/RefinementPanel";
+import { ResearchVersionToggle } from "./components/ResearchVersionToggle";
+import type { ResearchVersion } from "./components/ResearchVersionToggle";
 import { AgentActivity } from "./components/research/AgentActivity";
 import type { ActivityItem } from "./components/research/AgentActivity";
 import { ResearchSessionPanel } from "./components/research/ResearchSessionPanel";
@@ -99,6 +103,7 @@ function DispatchApp() {
   });
   const handledInitialRefineExplorationId = useRef<string | null>(null);
   const handledInitialRefineTopicId = useRef<string | null>(null);
+  const explicitResearchVersion = useRef(loadResearchVersionPreference());
   const [sourceStatus, setSourceStatus] = useState<SourceStatusResponse | null>(null);
   const [sourceSelection, setSourceSelection] = useState<Record<SourceKey, boolean>>(
     () => restoredConversation?.sourceSelection ?? defaultSourceSelection,
@@ -117,6 +122,15 @@ function DispatchApp() {
   );
   const [agentActivity, setAgentActivity] = useState<ActivityItem[]>([]);
   const [strategyVersions, setStrategyVersions] = useState<StrategyVersionItem[]>([]);
+  const [selectedResearchVersion, setSelectedResearchVersion] = useState<ResearchVersion>(
+    () => (
+      restoredConversation?.agenticSession
+        ? 2
+        : restoredConversation?.session
+          ? 1
+          : explicitResearchVersion.current ?? 1
+    ),
+  );
   const [answer, setAnswer] = useState(() => restoredConversation?.answer ?? "");
   const [topicProfile, setTopicProfile] = useState<TopicProfileResponse | null>(
     () => restoredConversation?.topicProfile ?? null,
@@ -214,6 +228,13 @@ function DispatchApp() {
   const selectedEnabledSources = useMemo(
     () => enabledSourceSelection(sourceSelection, sourceStatus),
     [sourceSelection, sourceStatus],
+  );
+  const versionSwitchLocked = Boolean(
+    session
+    || agenticSession
+    || submittedInterest.trim()
+    || busy
+    || !["idle", "ready"].includes(flow)
   );
   const defaultControls = briefSettings?.defaults ?? defaultBriefControls;
   const activeInterest = (submittedInterest || statement).trim();
@@ -345,6 +366,18 @@ function DispatchApp() {
     setEmailOnSchedule(configured);
   }, []);
 
+  useEffect(() => {
+    const configuredVersion = adminStatus?.system?.research_version;
+    if (
+      explicitResearchVersion.current === null
+      && !session
+      && !agenticSession
+      && (configuredVersion === 1 || configuredVersion === 2)
+    ) {
+      setSelectedResearchVersion(configuredVersion);
+    }
+  }, [adminStatus?.system?.research_version, agenticSession, session]);
+
   const loadBuildState = useCallback(async (refreshStaticsOnCompletion = false) => {
     const [explorations, scheduled] = await Promise.all([
       api<Exploration[]>("/api/explore/explorations?limit=25").catch(() => []),
@@ -473,6 +506,11 @@ function DispatchApp() {
       setStatement("");
       setSubmittedInterest("");
       setSession(null);
+      setAgenticSession(null);
+      setAgenticUncertainty(null);
+      setAgenticBlocker(null);
+      setAgentActivity([]);
+      setStrategyVersions([]);
       setTopicProfile(null);
       setDraft(emptyDraft());
       setAnswer("");
@@ -899,6 +937,7 @@ function DispatchApp() {
     setExploration(null);
     try {
       await runRefinementStream({
+        research_version: selectedResearchVersion,
         statement: interest,
         source_selection: selectedEnabledSources,
         foreign_regions: foreignRegionsDraft,
@@ -939,6 +978,7 @@ function DispatchApp() {
       await runRefinementStream(
         {
           session_id: agenticSession?.session_id ?? session?.session_id ?? null,
+          research_version: selectedResearchVersion,
           uncertainty_id: agenticUncertainty?.id ?? null,
           statement: activeInterest,
           source_selection: selectedEnabledSources,
@@ -970,6 +1010,7 @@ function DispatchApp() {
     foreignRegionsDraft,
     runRefinementStream,
     selectedEnabledSources,
+    selectedResearchVersion,
     session,
     streaming,
   ]);
@@ -1017,6 +1058,7 @@ function DispatchApp() {
           statement: baseStatement,
           topic_id: topicProfile?.topic_id,
           revisit: Boolean(topicProfile?.topic_id),
+          research_version: selectedResearchVersion,
           source_selection: selectedEnabledSources,
           models: {},
         }),
@@ -1089,7 +1131,7 @@ function DispatchApp() {
       setStrategyStreamingText("");
       setStrategyPreparingProposal(false);
     }
-  }, [activeInterest, busy, defaultControls.content_limits, draftWithStickyRecency, selectedEnabledSources, session, strategyPreparingProposal, strategyStreaming, topicProfile?.statement, topicProfile?.topic_id]);
+  }, [activeInterest, busy, defaultControls.content_limits, draftWithStickyRecency, selectedEnabledSources, selectedResearchVersion, session, strategyPreparingProposal, strategyStreaming, topicProfile?.statement, topicProfile?.topic_id]);
 
   useEffect(() => {
     const canProcessStrategyQueue = !busy && !strategyStreaming && !strategyPreparingProposal;
@@ -1198,6 +1240,7 @@ function DispatchApp() {
         statement: profilePayload.statement,
         topic_id: profilePayload.topic_id ?? topicProfile?.topic_id,
         revisit: Boolean(profilePayload.topic_id ?? topicProfile?.topic_id),
+        research_version: selectedResearchVersion,
         source_selection: selectedEnabledSources,
         models: {},
       }),
@@ -1299,7 +1342,7 @@ function DispatchApp() {
           method: "POST",
           body: JSON.stringify({
             topic_profile: profilePayload,
-            refinement_session_id: session?.session_id,
+            refinement_session_id: agenticSession?.session_id ?? session?.session_id,
             source_selection: selectedEnabledSources,
             candidate_limit: profilePayload.candidate_limit,
             lookback_hours: profilePayload.lookback_hours,
@@ -1418,30 +1461,28 @@ function DispatchApp() {
       const topic = topicProfile?.topic_id === targetExploration.topic_id
         ? topicProfile
         : await api<TopicProfileResponse>(`/api/explore/topic-profiles/${targetExploration.topic_id}`);
-      const nextSession = await api<RefinementSession>("/api/explore/refinement-sessions", {
-        method: "POST",
-        body: JSON.stringify({
-          statement: topic.statement,
-          topic_id: topic.topic_id,
-          revisit: true,
-          source_selection: targetExploration.source_selection,
-          models: {},
-        }),
-      });
       clearInterestDraft();
       setRefinementTargetExplorationId(targetExploration.exploration_id);
       setTopicProfile(topic);
       setSubmittedInterest(topic.statement);
       setStatement("");
       setSourceSelection(sourceSelectionFromRecord(targetExploration.source_selection));
-      setSession(nextSession);
+      setSession(null);
+      setAgenticSession(null);
+      setAgenticUncertainty(null);
+      setAgenticBlocker(null);
       recencyOverrideRef.current = null;
-      setDraft(draftFromProfile(nextSession.profile, defaultControls.content_limits));
+      setDraft(draftFromProfile(topic.profile, defaultControls.content_limits));
       setAnswer("");
       setBriefHtml("");
-      if (nextSession.topic_profile) setTopicProfile(nextSession.topic_profile);
-      setFlow(nextSession.status === "finalized" ? "confirm" : "refining");
-      setMessage(nextSession.status === "finalized" ? "Confirm the refined setup" : "Refine the brief before rebuilding");
+      setFlow("refining");
+      await runRefinementStream({
+        research_version: selectedResearchVersion,
+        statement: topic.statement,
+        topic_id: topic.topic_id,
+        source_selection: targetExploration.source_selection,
+        models: {},
+      });
     } catch (error) {
       setFlow(targetExploration.status === "complete" ? "ready" : "idle");
       setMessage(errorMessage(error, "Could not reopen refinement"));
@@ -1449,7 +1490,7 @@ function DispatchApp() {
       setBusy(false);
       endRefinementProgress();
     }
-  }, [beginRefinementProgress, defaultControls.content_limits, endRefinementProgress, exploration, topicProfile]);
+  }, [beginRefinementProgress, defaultControls.content_limits, endRefinementProgress, exploration, runRefinementStream, selectedResearchVersion, topicProfile]);
 
   async function waitForBriefReady(explorationId: string): Promise<{ exploration: Exploration; html: string }> {
     for (let attempt = 0; attempt < 667; attempt += 1) {
@@ -1814,6 +1855,7 @@ function DispatchApp() {
         setBriefHtml("");
         setFlow("refining");
         await runRefinementStream({
+          research_version: selectedResearchVersion,
           statement: topic.statement,
           topic_id: topic.topic_id,
           source_selection: target.source_selection,
@@ -1833,7 +1875,7 @@ function DispatchApp() {
     return () => {
       cancelled = true;
     };
-  }, [initialRefineExplorationId, runRefinementStream]);
+  }, [initialRefineExplorationId, runRefinementStream, selectedResearchVersion]);
 
   useEffect(() => {
     if (!initialRefineTopicId) return;
@@ -1870,6 +1912,7 @@ function DispatchApp() {
         setBriefHtml("");
         setFlow("refining");
         await runRefinementStream({
+          research_version: selectedResearchVersion,
           statement: topic.statement,
           topic_id: topic.topic_id,
           source_selection: nextSourceSelection,
@@ -1889,7 +1932,7 @@ function DispatchApp() {
     return () => {
       cancelled = true;
     };
-  }, [initialRefineTopicId, runRefinementStream]);
+  }, [initialRefineTopicId, runRefinementStream, selectedResearchVersion]);
 
   // Retained for the legacy confirmation panel while the unified refinement UI rolls out.
   void strategyStreamingText;
@@ -1908,8 +1951,24 @@ function DispatchApp() {
             <BrandMark />
             <span>Dispatch</span>
           </a>
-          <span className="release-stamp">{releaseStamp(adminStatus)}</span>
-          <a className="icon-menu" href="/admin" aria-label="Open Admin">•••</a>
+          <div className="dispatch-header-actions">
+            <ResearchVersionToggle
+              value={selectedResearchVersion}
+              disabled={versionSwitchLocked}
+              onChange={(version) => {
+                explicitResearchVersion.current = version;
+                setSelectedResearchVersion(version);
+                saveResearchVersionPreference(version);
+                setMessage(
+                  version === 2
+                    ? "V2 Preview selected for the next conversation"
+                    : "V1 Stable selected for the next conversation",
+                );
+              }}
+            />
+            <span className="release-stamp">{releaseStamp(adminStatus)}</span>
+            <a className="icon-menu" href="/admin" aria-label="Open Admin">•••</a>
+          </div>
         </header>
 
         <section className="dispatch-body">
@@ -1932,24 +1991,41 @@ function DispatchApp() {
           ) : null}
 
           {flow === "idle" || flow === "refining" || flow === "confirm" || streaming ? (
-            agenticSession ? (
+            agenticSession || (selectedResearchVersion === 2 && agenticBlocker) ? (
               <section className="chat-redesign" data-testid="agentic-research-workspace">
                 <ResearchSessionPanel
-                  statement={agenticSession.statement}
+                  statement={agenticSession?.statement ?? activeInterest}
                   uncertainty={agenticUncertainty}
                   blocker={agenticBlocker}
                   onSubmitAnswer={(value) => void answerRefinement(false, value)}
                   onStartBuild={() => void answerRefinement(true)}
+                  blockerActionLabel={agenticSession ? "Resume Session" : "Retry V2"}
                   onClearBlocker={() => {
                     setAgenticBlocker(null);
-                    void runRefinementStream({ session_id: agenticSession.session_id });
+                    if (agenticSession) {
+                      void runRefinementStream({
+                        session_id: agenticSession.session_id,
+                        research_version: 2,
+                      });
+                      return;
+                    }
+                    void runRefinementStream({
+                      research_version: 2,
+                      statement: activeInterest,
+                      source_selection: selectedEnabledSources,
+                      foreign_regions: foreignRegionsDraft,
+                      recency_weighting: draft.recency_weighting,
+                      lookback_hours: draft.lookback_hours,
+                      source_scope_touched: draft.sourceScopeTouched === true,
+                      models: {},
+                    });
                   }}
                 />
                 <AgentActivity items={agentActivity} />
                 <StrategyHistory
                   versions={strategyVersions}
                   onRollback={(versionId) => {
-                    if (!agenticSession.topic_id) return;
+                    if (!agenticSession?.topic_id) return;
                     void api(
                       `/api/research/topics/${agenticSession.topic_id}/strategies/${versionId}/rollback`,
                       { method: "POST" },
@@ -2096,9 +2172,6 @@ function DispatchApp() {
 
 
 void ConfirmationPanel;
-
-
-
 
 
 

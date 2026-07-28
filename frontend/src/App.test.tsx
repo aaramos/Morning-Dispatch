@@ -34,6 +34,8 @@ describe("App Root Integration", () => {
   it("renders main dashboard header and exploration form", () => {
     render(<App />);
     expect(screen.getByText("Dispatch")).toBeTruthy();
+    expect(screen.getByRole("group", { name: "Research engine version" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /V1 Stable/i }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByPlaceholderText(/Describe what you're interested in/i)).toBeTruthy();
   });
 });

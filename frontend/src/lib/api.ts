@@ -81,6 +81,7 @@ export type QueryEditTarget =
 
 export type RefinementStreamBody = {
   session_id?: string | null;
+  research_version?: 1 | 2;
   statement?: string;
   source_selection?: Record<string, boolean>;
   foreign_regions?: string[];

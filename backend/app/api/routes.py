@@ -43,6 +43,22 @@ def _refinement_session_version(session_id: str | None) -> int | None:
     return None
 
 
+def _legacy_refinement_response(session: dict[str, Any]) -> dict[str, Any]:
+    """Make the canonical facade response explicitly discriminated as V1."""
+    return {**session, "research_version": 1}
+
+
+def _require_legacy_refinement_session(session_id: str) -> None:
+    version = _refinement_session_version(session_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="Refinement session not found")
+    if version == 2:
+        raise HTTPException(
+            status_code=409,
+            detail="This operation is only available for V1 refinement sessions.",
+        )
+
+
 def _purge_expired_explorations_safely() -> None:
     """Run the expired-deleted-exploration retention purge defensively.
 
@@ -148,6 +164,7 @@ class RefinementStart(BaseModel):
     statement: str = Field(min_length=1)
     topic_id: str | None = None
     revisit: bool = False
+    research_version: Literal[1, 2] | None = None
     source_selection: dict[str, bool] = Field(default_factory=dict)
     models: dict[str, Any] = Field(default_factory=dict)
 
@@ -162,6 +179,7 @@ class RefinementMessage(BaseModel):
 class RefinementStreamMessage(BaseModel):
     session_id: str | None = None
     topic_id: str | None = None
+    research_version: Literal[1, 2] | None = None
     uncertainty_id: str | None = None
     statement: str = ""
     source_selection: dict[str, bool] = Field(default_factory=dict)
@@ -284,7 +302,8 @@ def scheduled_topic_profiles() -> list[dict[str, Any]]:
 @router.post("/explore/refinement-sessions", status_code=201)
 async def start_refinement(payload: RefinementStart) -> dict[str, Any]:
     settings = get_settings()
-    if settings.research_version == 2:
+    research_version = payload.research_version or settings.research_version
+    if research_version == 2:
         try:
             return await start_research_session_service(
                 statement=payload.statement,
@@ -302,7 +321,11 @@ async def start_refinement(payload: RefinementStart) -> dict[str, Any]:
                 detail="Agentic research could not start. Check model health and try again.",
             ) from exc
     try:
-        return refinement.start_session(payload.model_dump())
+        return _legacy_refinement_response(
+            refinement.start_session(
+                payload.model_dump(exclude={"research_version"})
+            )
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -311,7 +334,11 @@ async def start_refinement(payload: RefinementStart) -> dict[str, Any]:
 async def stream_refinement(payload: RefinementStreamMessage) -> StreamingResponse:
     settings = get_settings()
     session_version = _refinement_session_version(payload.session_id)
-    research_version = session_version or settings.research_version
+    research_version = (
+        session_version
+        or payload.research_version
+        or settings.research_version
+    )
     if research_version == 2:
         async def v2_event_source() -> Any:
             try:
@@ -414,8 +441,9 @@ async def stream_refinement(payload: RefinementStreamMessage) -> StreamingRespon
 
 @router.post("/explore/refinement-sessions/{session_id}/messages")
 async def answer_refinement(session_id: str, payload: RefinementMessage) -> dict[str, Any]:
-    settings = get_settings()
-    research_version = _refinement_session_version(session_id) or settings.research_version
+    research_version = _refinement_session_version(session_id)
+    if research_version is None:
+        raise HTTPException(status_code=404, detail="Refinement session not found")
     if research_version == 2:
         try:
             if payload.just_go_now:
@@ -436,11 +464,12 @@ async def answer_refinement(session_id: str, payload: RefinementMessage) -> dict
     session = refinement.advance_session(session_id, payload.model_dump())
     if session is None:
         raise HTTPException(status_code=404, detail="Refinement session not found")
-    return session
+    return _legacy_refinement_response(session)
 
 
 @router.post("/explore/refinement-sessions/{session_id}/strategy")
 def refine_search_strategy(session_id: str, payload: StrategyRefinementMessage) -> dict[str, Any]:
+    _require_legacy_refinement_session(session_id)
     try:
         session = refinement.refine_strategy(session_id, payload.model_dump())
     except ValueError as exc:
@@ -452,6 +481,7 @@ def refine_search_strategy(session_id: str, payload: StrategyRefinementMessage) 
 
 @router.post("/explore/refinement-sessions/{session_id}/strategy/stream")
 async def stream_refine_strategy(session_id: str, payload: StrategyRefinementStreamMessage) -> StreamingResponse:
+    _require_legacy_refinement_session(session_id)
     async def event_source() -> Any:
         try:
             async for event in refinement.astream_refine_strategy(
@@ -472,6 +502,7 @@ async def stream_refine_strategy(session_id: str, payload: StrategyRefinementStr
 
 @router.post("/explore/refinement-sessions/{session_id}/strategy/review/stream")
 async def stream_review_strategy(session_id: str, payload: StrategyReviewStreamMessage) -> StreamingResponse:
+    _require_legacy_refinement_session(session_id)
     async def event_source() -> Any:
         try:
             async for event in refinement.astream_review_strategy(
@@ -492,6 +523,7 @@ async def stream_review_strategy(session_id: str, payload: StrategyReviewStreamM
 
 @router.post("/explore/refinement-sessions/{session_id}/strategy/review")
 def review_search_strategy(session_id: str, payload: StrategyReviewMessage) -> dict[str, Any]:
+    _require_legacy_refinement_session(session_id)
     try:
         session = refinement.review_strategy(session_id, payload.model_dump())
     except ValueError as exc:
@@ -503,6 +535,7 @@ def review_search_strategy(session_id: str, payload: StrategyReviewMessage) -> d
 
 @router.post("/explore/refinement-sessions/{session_id}/strategy/confirm")
 def confirm_search_strategy_refinement(session_id: str, payload: StrategyRefinementConfirm) -> dict[str, Any]:
+    _require_legacy_refinement_session(session_id)
     try:
         session = refinement.confirm_strategy_refinement(session_id, payload.model_dump())
     except ValueError as exc:
@@ -527,13 +560,18 @@ async def create_topic_profile_and_queue_build(payload: TopicProfileBuildCreate)
     candidate_limit = data.pop("candidate_limit")
     lookback_hours = data.pop("lookback_hours")
     refinement_session_id = data.pop("refinement_session_id", None)
+    session_version = _refinement_session_version(refinement_session_id)
+    if refinement_session_id and session_version is None:
+        raise HTTPException(
+            status_code=400,
+            detail="The refinement session is missing or expired; start a new refinement before building.",
+        )
     if lookback_hours is not None:
         data["lookback_hours"] = lookback_hours
     try:
         topic_profile = explore.save_topic_profile(data)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    session_version = _refinement_session_version(refinement_session_id)
     exploration = explore.start_show_now(
         str(topic_profile["topic_id"]),
         mode=mode,
@@ -863,6 +901,12 @@ def get_exploration_report(exploration_id: str) -> list[dict[str, Any]]:
 
 @router.post("/explore/explorations/{exploration_id}/rebuild", status_code=202)
 async def rebuild_exploration(exploration_id: str, payload: ExplorationRebuildCreate) -> dict[str, Any]:
+    session_version = _refinement_session_version(payload.refinement_session_id)
+    if payload.refinement_session_id and session_version is None:
+        raise HTTPException(
+            status_code=400,
+            detail="The refinement session is missing or expired; start a new refinement before rebuilding.",
+        )
     if payload.topic_profile is not None:
         existing = database.get_exploration(exploration_id)
         if existing is None:
@@ -875,16 +919,20 @@ async def rebuild_exploration(exploration_id: str, payload: ExplorationRebuildCr
             explore.save_topic_profile(profile_data)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if payload.refinement_session_id:
-            database.delete_refinement_session(payload.refinement_session_id)
     result = explore.start_rebuild(
         exploration_id,
         source_selection=payload.topic_profile.source_selection if payload.topic_profile is not None else payload.source_selection,
         candidate_limit=payload.candidate_limit,
         lookback_hours=payload.lookback_hours,
+        research_version=session_version,
     )
     if result is None:
         raise HTTPException(status_code=404, detail="Exploration not found")
+    if payload.refinement_session_id:
+        if session_version == 2:
+            update_research_session(payload.refinement_session_id, status="complete")
+        else:
+            database.delete_refinement_session(payload.refinement_session_id)
     return {"exploration": result}
 
 

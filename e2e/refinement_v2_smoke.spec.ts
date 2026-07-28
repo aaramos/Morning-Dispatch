@@ -57,6 +57,12 @@ test("uses the canonical V2 interview facade and triggers the normal build UI", 
   });
 
   await page.goto("/");
+  const stableVersion = page.getByRole("button", { name: /V1 Stable/i });
+  const previewVersion = page.getByRole("button", { name: /V2 Preview/i });
+  await expect(stableVersion).toHaveAttribute("aria-pressed", "true");
+  await previewVersion.click();
+  await expect(previewVersion).toHaveAttribute("aria-pressed", "true");
+
   const webSource = page.getByRole("button", { name: "🌐 Web" });
   // Wait for source-status hydration. Clicking while status is still null
   // toggles the default Web selection off instead of selecting it.
@@ -74,4 +80,36 @@ test("uses the canonical V2 interview facade and triggers the normal build UI", 
   expect(String(buildPayload?.refinement_session_id || "")).not.toEqual("");
   await expect(page).toHaveURL(/e2e-agentic-exploration\/brief\/html/);
   await expect(page.getByRole("heading", { name: "Agentic 0.2 E2E Brief" })).toBeVisible();
+});
+
+test("shows a retryable V2 blocker when startup fails before session creation", async ({ page }) => {
+  await page.route("**/api/explore/refinement-sessions/stream", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: 'data: {"event":"blocker","session_id":"unstarted","research_version":2,"summary":"The V2 planner could not start."}\n\n',
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /V2 Preview/i }).click();
+  await expect(page.getByRole("button", { name: /V2 Preview/i })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByRole("button", { name: "🌐 Web" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByPlaceholder("Describe what you're interested in?").fill(
+    "A V2 request that encounters an outage",
+  );
+  await page.getByRole("button", { name: "Submit" }).click();
+
+  const workspace = page.getByTestId("agentic-research-workspace");
+  await expect(workspace).toBeVisible();
+  await expect(
+    workspace.getByText("The V2 planner could not start.").first(),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry V2" })).toBeVisible();
 });

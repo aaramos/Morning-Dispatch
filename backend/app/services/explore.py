@@ -548,6 +548,7 @@ def start_rebuild(
     source_selection: dict[str, bool] | None = None,
     candidate_limit: int = 250,
     lookback_hours: int | None = None,
+    research_version: int | None = None,
 ) -> dict[str, Any] | None:
     exploration = database.get_exploration(exploration_id)
     if exploration is None or exploration.get("deleted_at"):
@@ -575,6 +576,7 @@ def start_rebuild(
         exploration_id,
         source_selection=merged_selection,
         progress=progress,
+        research_version=research_version,
     )
     if rebuilt is None:
         return None
