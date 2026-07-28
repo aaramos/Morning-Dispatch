@@ -2014,6 +2014,11 @@ async def _run_v2_source_only_retry_pipeline(
             **evidence,
             "budget": pipeline_budget.to_dict(),
         }
+        await _persist_progress_async(
+            exploration_id,
+            progress,
+            flush=True,
+        )
         return (
             discovery,
             discovery.profile,
@@ -2194,9 +2199,16 @@ async def _run_v2_source_only_retry_pipeline(
                 else "no_measured_gain"
             ),
             "reused_artifact_counts": {
+                **dict(evidence.get("reused_artifact_counts") or {}),
                 "fetch": len(successful_fetched),
-                "enrichment": len(initial_intermediates.get("enriched", [])),
-                "audit": len(initial_intermediates.get("after_audit", [])),
+                "enrichment": sum(
+                    _result_adapter(result) not in retried_sources
+                    for result in initial_intermediates.get("enriched", [])
+                ),
+                "audit": sum(
+                    _result_adapter(result) not in retried_sources
+                    for result in initial_intermediates.get("after_audit", [])
+                ),
             },
             "global_recompute": {
                 "story_clustering": final_clustering.to_dict(),
@@ -2210,6 +2222,11 @@ async def _run_v2_source_only_retry_pipeline(
         **evidence,
         "budget": pipeline_budget.to_dict(),
     }
+    await _persist_progress_async(
+        exploration_id,
+        progress,
+        flush=True,
+    )
     return (
         discovery,
         discovery.profile,

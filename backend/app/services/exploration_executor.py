@@ -195,16 +195,47 @@ async def execute_v2_source_retry(
     }
     after = len(after_identities)
     gain = len(after_identities - before_identities)
+    reused_sources = sorted(
+        source
+        for source in priorities
+        if source not in retry_sources
+        and statuses.get(source, ("missing", 0))[1] > 0
+    )
+    discovery_reuse = [
+        cache.verify_reuse(
+            source,
+            [
+                candidate.to_dict()
+                for candidate in merged.candidates
+                if candidate.adapter == source
+            ],
+        )
+        for source in reused_sources
+    ]
+    source_artifact_reuse_observed = (
+        bool(discovery_reuse)
+        and all(
+            record["byte_for_byte"] is True
+            for record in discovery_reuse
+        )
+    )
+    verified_discovery_count = (
+        sum(int(record["artifact_count"]) for record in discovery_reuse)
+        if source_artifact_reuse_observed
+        else 0
+    )
     base_evidence.update(
         {
             "retry_scope": "source_only",
             "retried_sources": list(retry_sources),
-            "reused_sources": sorted(
-                source
-                for source in priorities
-                if source not in retry_sources
-                and statuses.get(source, ("missing", 0))[1] > 0
-            ),
+            "reused_sources": reused_sources,
+            "reused_artifacts": {
+                "discovery": discovery_reuse,
+            },
+            "reused_artifact_counts": {
+                "discovery": verified_discovery_count,
+            },
+            "source_artifact_reuse_observed": source_artifact_reuse_observed,
             "retry_candidate_count": after,
             "merged_candidate_count": len(merged.candidates),
             "measured_gain": gain,

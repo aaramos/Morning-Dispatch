@@ -233,12 +233,23 @@ def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
     assert executor["reused_sources"] == ["web_search"]
     assert executor["measured_gain"] == 1
     assert executor["reused_artifact_counts"] == {
+        "discovery": 1,
         "fetch": 1,
         "enrichment": 1,
         "audit": 1,
     }
+    assert executor["reused_artifacts"]["discovery"][0]["source"] == "web_search"
+    assert executor["reused_artifacts"]["discovery"][0]["byte_for_byte"] is True
+    assert executor["source_artifact_reuse_observed"] is True
     assert executor["global_recompute"]["source_balance"] is True
     assert executor["budget"]["attempt_stage_seconds"][0]["stage"] == "discovery"
+    persisted = database.get_exploration(
+        result["exploration"]["exploration_id"]
+    )
+    assert persisted is not None
+    persisted_executor = persisted["progress"]["agentic_executor"]
+    assert persisted_executor["reused_artifacts"] == executor["reused_artifacts"]
+    assert persisted_executor["reused_artifact_counts"]["discovery"] == 1
 
 
 def test_v2_retry_eligibility_includes_zero_candidate_failed_lanes() -> None:
@@ -526,6 +537,11 @@ def test_executor_skips_optional_starvation_and_stops_after_no_gain() -> None:
     assert no_gain.evidence["stop_reason"] == "no_measured_gain"
     assert no_gain.evidence["retry_scope"] == "source_only"
     assert no_gain.discovery.candidates[0] is web
+    assert no_gain.evidence["reused_artifact_counts"] == {"discovery": 1}
+    assert no_gain.evidence["source_artifact_reuse_observed"] is True
+    assert no_gain.evidence["reused_artifacts"]["discovery"][0][
+        "byte_for_byte"
+    ] is True
 
 
 def test_executor_does_not_retry_after_aggregate_budget_exhaustion() -> None:

@@ -21,3 +21,25 @@ def test_source_only_retry_reuses_unaffected_sources():
     urls = {i["url"] for i in clustered}
     assert "http://web1.com" in urls
     assert "http://podcast1.com" in urls
+
+
+def test_source_artifact_cache_records_byte_for_byte_reuse_proof():
+    cache = SourceArtifactCache()
+    artifact = [{"url": "https://example.com/story", "title": "Story"}]
+    cache.store_source_results("google_news", artifact)
+
+    unchanged = cache.verify_reuse("google_news", list(artifact))
+    changed = cache.verify_reuse(
+        "google_news",
+        [{"url": "https://example.com/story", "title": "Changed"}],
+    )
+
+    assert unchanged == {
+        "source": "google_news",
+        "artifact_count": 1,
+        "before_sha256": unchanged["before_sha256"],
+        "after_sha256": unchanged["before_sha256"],
+        "byte_for_byte": True,
+    }
+    assert changed["before_sha256"] != changed["after_sha256"]
+    assert changed["byte_for_byte"] is False

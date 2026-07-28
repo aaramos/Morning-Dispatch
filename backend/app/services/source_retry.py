@@ -58,6 +58,23 @@ class SourceArtifactCache:
             if (fingerprint := self.fingerprint(source)) is not None
         }
 
+    def verify_reuse(
+        self,
+        source: str,
+        observed_candidates: List[Dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Return persisted-safe proof that a source artifact was unchanged."""
+        cached_candidates = self.get_source_results(source)
+        before = self.fingerprint(source)
+        after = _artifact_fingerprint(observed_candidates)
+        return {
+            "source": source,
+            "artifact_count": len(cached_candidates),
+            "before_sha256": before,
+            "after_sha256": after,
+            "byte_for_byte": before is not None and before == after,
+        }
+
     def execute_source_retry(
         self,
         failed_sources: List[str],
