@@ -153,6 +153,7 @@ CREATE TABLE IF NOT EXISTS inference_metrics (
     'success',
     'timeout',
     'parse_error',
+    'schema_error',
     'empty_output',
     'truncated',
     'rate_limited',

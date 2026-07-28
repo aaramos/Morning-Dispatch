@@ -22,6 +22,7 @@ INFERENCE_METRIC_STATUSES = (
     "success",
     "timeout",
     "parse_error",
+    "schema_error",
     "empty_output",
     "truncated",
     "rate_limited",
@@ -815,9 +816,15 @@ def _ensure_inference_metric_status_values(connection: sqlite3.Connection) -> No
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'inference_metrics'"
     ).fetchone()
     table_sql = str(row["sql"] if row else "")
-    if "model_capacity" in table_sql:
+    if all(f"'{status}'" in table_sql for status in INFERENCE_METRIC_STATUSES):
         return
 
+    existing_columns = {
+        str(column["name"])
+        for column in connection.execute(
+            "PRAGMA table_info(inference_metrics)"
+        ).fetchall()
+    }
     columns = [
         "id",
         "run_id",
@@ -827,6 +834,7 @@ def _ensure_inference_metric_status_values(connection: sqlite3.Connection) -> No
         "model_tag",
         "quantization",
         "backend",
+        *(["route_name"] if "route_name" in existing_columns else []),
         "mode",
         "queue_wait_ms",
         "ttft_ms",
@@ -886,6 +894,18 @@ def _ensure_inference_metric_status_values(connection: sqlite3.Connection) -> No
         """
     )
     connection.execute("DROP TABLE inference_metrics_legacy")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inference_metrics_run_id "
+        "ON inference_metrics(run_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inference_metrics_article_id "
+        "ON inference_metrics(article_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inference_metrics_model_ts "
+        "ON inference_metrics(model, ts)"
+    )
 
 def _ensure_inference_metric_route_name_column(connection: sqlite3.Connection) -> None:
     columns = {

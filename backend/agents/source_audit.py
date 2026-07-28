@@ -33,7 +33,7 @@ AUDIT_CHUNK_SIZE = 20
 # candidate. Keep those envelopes smaller than the legacy best-effort chunks so
 # one malformed long response cannot block an otherwise healthy multi-source
 # build.
-REQUIRED_AUDIT_CHUNK_SIZE = 8
+REQUIRED_AUDIT_CHUNK_SIZE = 4
 URL_DATE_RE = re.compile(r"/(20\d{2})[/-](0?[1-9]|1[0-2])(?:[/-](0?[1-9]|[12]\d|3[01]))?")
 SYNDICATED_AGGREGATOR_DOMAINS = {
     "finance.yahoo.com",
@@ -289,13 +289,17 @@ async def _complete_audit(
     required_inference: bool = False,
     repair_error: ModelClientError | None = None,
 ) -> tuple[dict[str, Any], int]:
+    response_indexes = (
+        list(range(len(candidates))) if required_inference else list(candidates)
+    )
     prompt = _audit_prompt(
         profile,
         result_list,
         candidates,
         lookback_hours,
         compact=compact,
-        repair_issue=_audit_repair_issue(repair_error, candidates),
+        repair_issue=_audit_repair_issue(repair_error, response_indexes),
+        response_indexes=response_indexes,
     )
     system_prompt = load_prompt("source_audit")
     if low_yield:
@@ -327,7 +331,7 @@ async def _complete_audit(
                 max_tokens=max_tokens,
             )
             validation_issue = (
-                _required_audit_payload_issue(payload, candidates)
+                _required_audit_payload_issue(payload, response_indexes)
                 if required_inference
                 else None
             )
@@ -356,15 +360,19 @@ async def _complete_audit(
                 system_prompt=system_prompt,
                 prompt=prompt,
             )
+            if required_inference:
+                payload = _map_audit_payload_indexes(payload, candidates)
             return payload, _elapsed_ms(started_at)
         payload = await client.complete_json(system=system_prompt, prompt=prompt, max_tokens=max_tokens)
         validation_issue = (
-            _required_audit_payload_issue(payload, candidates)
+            _required_audit_payload_issue(payload, response_indexes)
             if required_inference
             else None
         )
         if validation_issue is not None:
             raise _AuditPayloadError(validation_issue)
+        if required_inference:
+            payload = _map_audit_payload_indexes(payload, candidates)
         return payload, _elapsed_ms(started_at)
     except TimeoutError as exc:
         timeout_error = ModelClientError(
@@ -383,16 +391,20 @@ async def _complete_audit(
         )
         raise timeout_error from exc
     except ModelClientError as exc:
-        _record_audit_error(
-            exc,
-            client=client,
-            inference_run_id=inference_run_id,
-            article_id=article_id,
-            prompt=prompt,
-            started_at=started_at,
-            system_prompt=system_prompt,
-            fallback_triggered=not required_inference,
-        )
+        # Parsed schema failures were already recorded with the real response
+        # metrics and bounded shape diagnostics. Recording again here would make
+        # one physical request count as two model calls.
+        if not isinstance(exc, _AuditPayloadError):
+            _record_audit_error(
+                exc,
+                client=client,
+                inference_run_id=inference_run_id,
+                article_id=article_id,
+                prompt=prompt,
+                started_at=started_at,
+                system_prompt=system_prompt,
+                fallback_triggered=not required_inference,
+            )
         raise
 
 
@@ -444,9 +456,8 @@ def _required_audit_payload_issue(
         if not isinstance(item, dict):
             invalid_entry_count += 1
             continue
-        try:
-            index = int(item.get("index"))
-        except (TypeError, ValueError):
+        index = item.get("index")
+        if isinstance(index, bool) or not isinstance(index, int):
             invalid_entry_count += 1
             continue
         decision = str(item.get("decision") or "").strip().casefold()
@@ -478,6 +489,34 @@ def _required_audit_payload_issue(
         "invalid_entry_count": invalid_entry_count,
         "invalid_decision_count": invalid_decision_count,
     }
+
+
+def _map_audit_payload_indexes(
+    payload: dict[str, Any],
+    candidate_indexes: list[int],
+) -> dict[str, Any]:
+    """Map chunk-local audit IDs back to result-list indexes after validation."""
+    decisions = payload.get("decisions")
+    if not isinstance(decisions, list):
+        return payload
+    mapped: list[dict[str, Any]] = []
+    for item in decisions:
+        if not isinstance(item, dict):
+            continue
+        local_index = item.get("index")
+        if (
+            isinstance(local_index, bool)
+            or not isinstance(local_index, int)
+            or not (0 <= local_index < len(candidate_indexes))
+        ):
+            continue
+        mapped.append(
+            {
+                **item,
+                "index": candidate_indexes[local_index],
+            }
+        )
+    return {**payload, "decisions": mapped}
 
 
 def _audit_repair_issue(
@@ -779,6 +818,7 @@ def _audit_prompt(
     *,
     compact: bool = False,
     repair_issue: dict[str, Any] | None = None,
+    response_indexes: list[int] | None = None,
 ) -> str:
     if lookback_hours is not None:
         cutoff = datetime.now(UTC) - timedelta(hours=max(1, int(lookback_hours)))
@@ -801,7 +841,43 @@ def _audit_prompt(
             ),
         }
     profile_record = _profile_record(profile)
-    records = [_article_record(index, results[index], compact=compact) for index in indexes]
+    audit_indexes = list(response_indexes) if response_indexes is not None else list(indexes)
+    if len(audit_indexes) != len(indexes):
+        raise ValueError("Source audit response index count must match candidates")
+    records = [
+        _article_record(audit_index, results[result_index], compact=compact)
+        for result_index, audit_index in zip(indexes, audit_indexes, strict=True)
+    ]
+    if compact:
+        instructions = (
+            "Judge freshness, topic fit, originality, and source quality from only "
+            "the supplied fields. Use explicit date evidence only. Return compact "
+            "JSON with one decision per audit index. Keep each reason under 120 "
+            "characters and omit optional fields when empty or false."
+        )
+    else:
+        instructions = (
+            "Make judgment calls about freshness, topic fit, originality, and source quality. "
+            "For broad landscape or learning briefs, do not collapse the issue to only a few articles: "
+            "when the candidate pool is below the desired item count, prefer include_as_context for useful "
+            "but overlapping background and exclude only stale, off-topic, inaccessible, or clearly promotional items. "
+            "Treat provider dates as weak evidence when URL paths, snippets, or article text imply an older date. "
+            "When published_at is null/empty, infer the publication date from the dateline, body text, "
+            "url_date_hint, metadata_dates, or snippet and report it in resolved_published_date as ISO YYYY-MM-DD. "
+            "When the only date evidence is relative phrasing (e.g. 'submitted 3 days ago', '5 hours ago', "
+            "'last week', 'yesterday') — common on Reddit and forum listings — compute the absolute date by "
+            "subtracting it from current_date and report that ISO date in resolved_published_date. "
+            "Also report resolved_published_date when published_at IS set but the article text, dateline, "
+            "url_date_hint, or snippet shows a credibly OLDER date that conflicts with it — in that case set "
+            "date_conflict to true and explain the evidence in date_conflict_reason. Prefer the older, "
+            "evidence-backed date over an optimistic provider/search date. "
+            "Never invent or guess dates: only fill resolved_published_date from explicit evidence in the "
+            "supplied fields, and leave it an empty string (with date_conflict false) when you are not confident. "
+            "Treat MSN/Yahoo-like instructions as a request to avoid syndicated aggregator reposts, even on adjacent domains. "
+            "Translated foreign-media items are allowed; judge them on the translated summary and provenance quality, "
+            "but do not reject an item solely because it was translated. "
+            "Return JSON only."
+        )
     request = {
             "task": "Audit candidate sources before ranking a Morning Dispatch brief.",
             "user_request": profile_record["statement"],
@@ -811,32 +887,11 @@ def _audit_prompt(
             "source_scope": source_scope,
             "coverage_goal": _coverage_goal(profile),
             "exclusions": profile_record["exclusions"],
-            "instructions": (
-                "Make judgment calls about freshness, topic fit, originality, and source quality. "
-                "For broad landscape or learning briefs, do not collapse the issue to only a few articles: "
-                "when the candidate pool is below the desired item count, prefer include_as_context for useful "
-                "but overlapping background and exclude only stale, off-topic, inaccessible, or clearly promotional items. "
-                "Treat provider dates as weak evidence when URL paths, snippets, or article text imply an older date. "
-                "When published_at is null/empty, infer the publication date from the dateline, body text, "
-                "url_date_hint, metadata_dates, or snippet and report it in resolved_published_date as ISO YYYY-MM-DD. "
-                "When the only date evidence is relative phrasing (e.g. 'submitted 3 days ago', '5 hours ago', "
-                "'last week', 'yesterday') — common on Reddit and forum listings — compute the absolute date by "
-                "subtracting it from current_date and report that ISO date in resolved_published_date. "
-                "Also report resolved_published_date when published_at IS set but the article text, dateline, "
-                "url_date_hint, or snippet shows a credibly OLDER date that conflicts with it — in that case set "
-                "date_conflict to true and explain the evidence in date_conflict_reason. Prefer the older, "
-                "evidence-backed date over an optimistic provider/search date. "
-                "Never invent or guess dates: only fill resolved_published_date from explicit evidence in the "
-                "supplied fields, and leave it an empty string (with date_conflict false) when you are not confident. "
-                "Treat MSN/Yahoo-like instructions as a request to avoid syndicated aggregator reposts, even on adjacent domains. "
-                "Translated foreign-media items are allowed; judge them on the translated summary and provenance quality, "
-                "but do not reject an item solely because it was translated. "
-                "Return JSON only."
-            ),
+            "instructions": instructions,
             "allowed_decisions": ["include", "exclude", "include_as_context"],
             "decision_contract": {
-                "expected_count": len(indexes),
-                "expected_indexes": list(indexes),
+                "expected_count": len(audit_indexes),
+                "expected_indexes": audit_indexes,
                 "instruction": (
                     "Return exactly one decision for every expected index, with no "
                     "missing, duplicate, or additional indexes."
@@ -848,15 +903,15 @@ def _audit_prompt(
                     {
                         "index": "integer article index",
                         "decision": "include|exclude|include_as_context",
-                        "confidence": "0.0-1.0",
-                        "constraint_failures": ["recency|source_quality|topic_fit|duplicate|thin_content"],
-                        "resolved_published_date": "ISO YYYY-MM-DD from explicit evidence (dateline/text/url/snippet); empty if unknown",
-                        "date_conflict": "true only when published_at is set but evidence shows a credibly older date",
-                        "date_conflict_reason": "short note on the date evidence when date_conflict is true; else empty",
-                        "reason": "short, user-readable reason",
+                        "reason": "required; <=120 characters",
+                        "confidence": "optional number 0.0-1.0",
+                        "constraint_failures": "optional array using recency|source_quality|topic_fit|duplicate|thin_content",
+                        "resolved_published_date": "optional ISO YYYY-MM-DD from explicit evidence",
+                        "date_conflict": "optional true only for a credibly older conflicting date",
+                        "date_conflict_reason": "optional; <=120 characters when date_conflict is true",
                     }
                 ],
-                "summary": "short audit summary",
+                "summary": "optional; <=160 characters",
             },
         }
     if repair_issue is not None:
@@ -978,8 +1033,21 @@ def _article_record(index: int, result: ArticleFetchResult, *, compact: bool = F
     metadata = dict(result.payload.metadata or {})
     result_metadata = dict(result.metadata or {})
     url = result.final_url or result.original_url or result.payload.original_url or ""
-    summary_limit = 320 if compact else 500
-    text_limit = 220 if compact else 420
+    if compact:
+        return {
+            "index": index,
+            "title": result.title[:220],
+            "url": url[:320],
+            "domain": result.domain
+            or urlparse(url).netloc.lower().removeprefix("www."),
+            "source": result.payload.source_name[:120],
+            "source_type": result.payload.source_type,
+            "published_at": result.payload.published_at,
+            "metadata_dates": _metadata_dates(metadata),
+            "url_date_hint": _url_date_hint(url),
+            "summary": (result.editor_summary or result.excerpt or "")[:180],
+            "text_sample": (result.text or "")[:140],
+        }
     return {
         "index": index,
         "title": result.title,
@@ -991,8 +1059,8 @@ def _article_record(index: int, result: ArticleFetchResult, *, compact: bool = F
         "fetched_at": result.payload.fetched_at,
         "metadata_dates": _metadata_dates(metadata),
         "url_date_hint": _url_date_hint(url),
-        "summary": (result.editor_summary or result.excerpt or "")[:summary_limit],
-        "text_sample": (result.text or "")[:text_limit],
+        "summary": (result.editor_summary or result.excerpt or "")[:500],
+        "text_sample": (result.text or "")[:420],
         "translation": _translation_record(result_metadata.get("translation") or metadata.get("translation")),
         "relevance_score": result.relevance_score,
         "link_score": result.link_score,

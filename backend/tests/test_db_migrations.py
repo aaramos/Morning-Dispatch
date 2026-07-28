@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import pytest
 from backend.app.db.core import init_database
+from backend.app.db.metrics import record_inference_metric
 from backend.app.db.topics import create_refinement_session as start_legacy_session, get_refinement_session as get_legacy_session
 from backend.app.db.research import create_research_session, get_research_session
 
@@ -125,3 +126,112 @@ def test_nullable_scheduled_topics_are_migrated_to_explicit_v1(
             """
         ).fetchall()
     assert versions == [(1, 4)]
+
+
+def test_inference_metric_schema_error_status_migrates_existing_database(
+    setup_db,
+):
+    database_path = setup_db
+    with sqlite3.connect(database_path) as connection:
+        table_sql = connection.execute(
+            """
+            SELECT sql
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'inference_metrics'
+            """
+        ).fetchone()[0]
+        old_table_sql = table_sql.replace(
+            "CREATE TABLE inference_metrics",
+            "CREATE TABLE inference_metrics_old_format",
+            1,
+        ).replace("'schema_error',", "", 1)
+        connection.executescript(
+            """
+            DROP INDEX IF EXISTS idx_inference_metrics_run_id;
+            DROP INDEX IF EXISTS idx_inference_metrics_article_id;
+            DROP INDEX IF EXISTS idx_inference_metrics_model_ts;
+            """
+        )
+        connection.execute(old_table_sql)
+        connection.execute(
+            """
+            INSERT INTO inference_metrics_old_format
+            SELECT * FROM inference_metrics
+            """
+        )
+        connection.execute("DROP TABLE inference_metrics")
+        connection.execute(
+            """
+            ALTER TABLE inference_metrics_old_format
+            RENAME TO inference_metrics
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO inference_metrics (
+              id, run_id, article_id, ts, model, route_name, mode, total_ms,
+              schema_valid, fallback_triggered, status
+            )
+            VALUES (
+              'legacy-metric', 'legacy-run', 'legacy-article', '2026-07-27',
+              'legacy-model', 'source_audit', 'source_audit', 10, 1, 0,
+              'success'
+            )
+            """
+        )
+
+    init_database()
+
+    with sqlite3.connect(database_path) as connection:
+        migrated_sql = connection.execute(
+            """
+            SELECT sql
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'inference_metrics'
+            """
+        ).fetchone()[0]
+        legacy = connection.execute(
+            """
+            SELECT status, route_name
+            FROM inference_metrics
+            WHERE id = 'legacy-metric'
+            """
+        ).fetchone()
+        indexes = {
+            row[0]
+            for row in connection.execute(
+                """
+                SELECT name
+                FROM sqlite_master
+                WHERE type = 'index' AND tbl_name = 'inference_metrics'
+                """
+            ).fetchall()
+        }
+    assert "'schema_error'" in migrated_sql
+    assert legacy == ("success", "source_audit")
+    assert {
+        "idx_inference_metrics_run_id",
+        "idx_inference_metrics_article_id",
+        "idx_inference_metrics_model_ts",
+    }.issubset(indexes)
+
+    record_inference_metric(
+        {
+            "id": "schema-error-metric",
+            "run_id": "schema-run",
+            "article_id": "source_audit_batch_0",
+            "model": "audit-model",
+            "mode": "source_audit",
+            "total_ms": 20,
+            "status": "schema_error",
+        }
+    )
+    with sqlite3.connect(database_path) as connection:
+        status = connection.execute(
+            """
+            SELECT status
+            FROM inference_metrics
+            WHERE id = 'schema-error-metric'
+            """
+        ).fetchone()[0]
+    assert status == "schema_error"

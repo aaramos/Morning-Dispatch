@@ -30,6 +30,7 @@ from backend.agents.source_audit import apply_source_audit
 from backend.app.db.core import connect
 from backend.app.db.database import init_database
 from backend.app.db.explorations import create_exploration, get_exploration
+from backend.app.db.metrics import inference_token_summary
 from backend.app.db.research import (
     get_active_strategy_experiment,
     get_strategy_version,
@@ -705,7 +706,7 @@ async def test_required_foreign_translation_blocks_after_one_invalid_repair():
 
 @pytest.mark.anyio
 async def test_required_source_audit_repair_cannot_omit_chunk_candidates():
-    articles = [_article(f"Story {index}") for index in range(6)]
+    articles = [_article(f"Story {index}") for index in range(4)]
 
     class IncompleteAuditRepair:
         def __init__(self) -> None:
@@ -730,7 +731,7 @@ async def test_required_source_audit_repair_cannot_omit_chunk_candidates():
                         "constraint_failures": [],
                         "reason": "Relevant.",
                     }
-                    for index in range(4)
+                    for index in range(2)
                 ],
                 "summary": "Only four candidates were audited.",
             }
@@ -746,14 +747,14 @@ async def test_required_source_audit_repair_cannot_omit_chunk_candidates():
         )
 
     assert model.calls == 2
-    assert model.prompt_indexes == [list(range(6)), list(range(6))]
+    assert model.prompt_indexes == [list(range(4)), list(range(4))]
     assert error.value.stage == "source_audit"
     assert error.value.code == "invalid_response"
 
 
 @pytest.mark.anyio
 async def test_required_source_audit_full_chunk_repair_can_complete():
-    articles = [_article(f"Story {index}") for index in range(6)]
+    articles = [_article(f"Story {index}") for index in range(4)]
 
     class CompleteAuditRepair:
         def __init__(self) -> None:
@@ -789,13 +790,13 @@ async def test_required_source_audit_full_chunk_repair_can_complete():
     )
 
     assert model.calls == 2
-    assert len(updated) == 6
-    assert summary["candidate_count"] == 6
-    assert summary["included_count"] == 6
+    assert len(updated) == 4
+    assert summary["candidate_count"] == 4
+    assert summary["included_count"] == 4
 
 
 @pytest.mark.anyio
-async def test_required_source_audit_uses_bounded_eight_candidate_chunks():
+async def test_required_source_audit_uses_bounded_four_candidate_chunks():
     articles = [_article(f"Story {index}") for index in range(16)]
 
     class CompleteAuditModel:
@@ -831,14 +832,14 @@ async def test_required_source_audit_uses_bounded_eight_candidate_chunks():
         required_inference=True,
     )
 
-    assert model.calls == 2
+    assert model.calls == 4
     assert [
         [int(item["index"]) for item in prompt["articles"]]
         for prompt in model.prompts
-    ] == [list(range(8)), list(range(8, 16))]
+    ] == [list(range(4))] * 4
     assert [
         prompt["decision_contract"]["expected_count"] for prompt in model.prompts
-    ] == [8, 8]
+    ] == [4, 4, 4, 4]
     assert all("repair_turn" not in prompt for prompt in model.prompts)
     assert len(updated) == 16
     assert summary["candidate_count"] == 16
@@ -847,7 +848,7 @@ async def test_required_source_audit_uses_bounded_eight_candidate_chunks():
 
 @pytest.mark.anyio
 async def test_required_source_audit_repair_receives_safe_coverage_diagnostics():
-    articles = [_article(f"Story {index}") for index in range(6)]
+    articles = [_article(f"Story {index}") for index in range(4)]
 
     class CoverageRepairModel:
         def __init__(self) -> None:
@@ -861,7 +862,7 @@ async def test_required_source_audit_repair_receives_safe_coverage_diagnostics()
             self.prompts.append(prompt)
             indexes = [int(item["index"]) for item in prompt["articles"]]
             if self.calls == 1:
-                indexes = indexes[:4]
+                indexes = indexes[:2]
             return {
                 "decisions": [
                     {
@@ -890,18 +891,245 @@ async def test_required_source_audit_repair_receives_safe_coverage_diagnostics()
     repair = model.prompts[1]["repair_turn"]
     assert repair["validation_issue"] == {
         "code": "incomplete_decision_coverage",
-        "expected_count": 6,
-        "actual_count": 4,
-        "expected_indexes": list(range(6)),
-        "missing_indexes": [4, 5],
+        "expected_count": 4,
+        "actual_count": 2,
+        "expected_indexes": list(range(4)),
+        "missing_indexes": [2, 3],
         "unexpected_indexes": [],
         "duplicate_indexes": [],
         "invalid_entry_count": 0,
         "invalid_decision_count": 0,
     }
     assert "replacement JSON object" in repair["instruction"]
-    assert len(updated) == 6
-    assert summary["included_count"] == 6
+    assert len(updated) == 4
+    assert summary["included_count"] == 4
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("invalid_index", [True, 1.0, "1"])
+async def test_required_source_audit_rejects_non_integer_indexes(invalid_index):
+    articles = [_article(f"Story {index}") for index in range(4)]
+
+    class InvalidIndexModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            return {
+                "decisions": [
+                    {
+                        "index": index,
+                        "decision": "include",
+                        "reason": "Relevant.",
+                    }
+                    for index in (0, invalid_index, 2, 3)
+                ]
+            }
+
+    model = InvalidIndexModel()
+    with pytest.raises(RequiredInferenceError) as error:
+        await apply_source_audit(
+            {"statement": "AI infrastructure"},
+            articles,
+            lookback_hours=24,
+            model_client=model,
+            required_inference=True,
+        )
+
+    assert model.calls == 2
+    assert error.value.code == "invalid_response"
+
+
+@pytest.mark.anyio
+async def test_required_source_audit_repair_prompt_is_materially_compact():
+    articles = [_article(f"Story {index}") for index in range(4)]
+
+    class CompactRepairModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[dict[str, Any]] = []
+            self.config = type("Config", (), {"model": "audit-model"})()
+
+        async def complete_json(self, **kwargs):
+            self.calls += 1
+            prompt = json.loads(kwargs["prompt"])
+            self.prompts.append(prompt)
+            if self.calls == 1:
+                raise ModelClientError("invalid output", status="parse_error")
+            return {
+                "decisions": [
+                    {
+                        "index": item["index"],
+                        "decision": "include",
+                        "reason": "Relevant.",
+                    }
+                    for item in prompt["articles"]
+                ]
+            }
+
+    model = CompactRepairModel()
+    await apply_source_audit(
+        {"statement": "AI infrastructure"},
+        articles,
+        lookback_hours=24,
+        model_client=model,
+        required_inference=True,
+    )
+
+    initial, repair = model.prompts
+    assert "repair_turn" not in initial
+    assert repair["repair_turn"]["validation_issue"]["code"] == "parse_error"
+    assert len(json.dumps(repair)) < len(json.dumps(initial))
+    assert all(
+        {
+            "fetched_at",
+            "translation",
+            "relevance_score",
+            "link_score",
+        }.isdisjoint(article)
+        for article in repair["articles"]
+    )
+    schema = repair["schema"]["decisions"][0]
+    assert schema["reason"] == "required; <=120 characters"
+    assert "confidence" in schema
+
+
+class _AuditMetricResponse:
+    content = '{"decisions":[]}'
+    queue_wait_ms = 3
+    ttft_ms = 4
+    generation_ms = 5
+    total_ms = 12
+    prompt_tokens = 100
+    completion_tokens = 20
+    tokens_per_sec = 4.0
+
+
+@pytest.mark.anyio
+async def test_required_source_audit_records_one_metric_per_invalid_physical_call():
+    articles = [_article(f"Story {index}") for index in range(4)]
+
+    class InvalidMetricModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type(
+                "Config",
+                (),
+                {"model": "audit-model", "route_name": "source_audit"},
+            )()
+
+        async def complete_json_with_metrics(self, **_kwargs):
+            self.calls += 1
+            return _AuditMetricResponse(), {
+                "decisions": [
+                    {"index": 0, "decision": "include", "reason": "Relevant."},
+                    {"index": 1, "decision": "include", "reason": "Relevant."},
+                ]
+            }
+
+    model = InvalidMetricModel()
+    with pytest.raises(RequiredInferenceError):
+        await apply_source_audit(
+            {"statement": "AI infrastructure"},
+            articles,
+            lookback_hours=24,
+            model_client=model,
+            inference_run_id="invalid-audit-metrics",
+            required_inference=True,
+        )
+
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT article_id, status, schema_valid, error_detail,
+                   prompt_tokens, completion_tokens
+            FROM inference_metrics
+            WHERE run_id = 'invalid-audit-metrics'
+            ORDER BY rowid
+            """
+        ).fetchall()
+    assert model.calls == 2
+    assert len(rows) == 2
+    assert [row["article_id"] for row in rows] == [
+        "source_audit_batch_0",
+        "source_audit_retry_0",
+    ]
+    assert [row["status"] for row in rows] == ["schema_error", "schema_error"]
+    assert all(row["schema_valid"] == 0 for row in rows)
+    assert all(
+        json.loads(row["error_detail"])["missing_indexes"] == [2, 3]
+        for row in rows
+    )
+    assert inference_token_summary("invalid-audit-metrics") == {
+        "prompt_tokens": 200,
+        "completion_tokens": 40,
+        "total_tokens": 240,
+        "model_call_count": 2,
+        "model_success_count": 0,
+        "model_failure_count": 2,
+        "completion_unavailable_count": 0,
+    }
+
+
+@pytest.mark.anyio
+async def test_required_source_audit_repair_success_records_two_physical_calls():
+    articles = [_article(f"Story {index}") for index in range(4)]
+
+    class RepairMetricModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type(
+                "Config",
+                (),
+                {"model": "audit-model", "route_name": "source_audit"},
+            )()
+
+        async def complete_json_with_metrics(self, **kwargs):
+            self.calls += 1
+            prompt = json.loads(kwargs["prompt"])
+            indexes = [item["index"] for item in prompt["articles"]]
+            if self.calls == 1:
+                indexes = indexes[:2]
+            return _AuditMetricResponse(), {
+                "decisions": [
+                    {
+                        "index": index,
+                        "decision": "include",
+                        "reason": "Relevant.",
+                    }
+                    for index in indexes
+                ]
+            }
+
+    model = RepairMetricModel()
+    updated, _decisions, summary = await apply_source_audit(
+        {"statement": "AI infrastructure"},
+        articles,
+        lookback_hours=24,
+        model_client=model,
+        inference_run_id="successful-audit-repair",
+        required_inference=True,
+    )
+
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT article_id, status, schema_valid
+            FROM inference_metrics
+            WHERE run_id = 'successful-audit-repair'
+            ORDER BY rowid
+            """
+        ).fetchall()
+    assert model.calls == 2
+    assert [(row["article_id"], row["status"]) for row in rows] == [
+        ("source_audit_batch_0", "schema_error"),
+        ("source_audit_retry_0", "success"),
+    ]
+    assert len(updated) == 4
+    assert summary["included_count"] == 4
+    assert inference_token_summary("successful-audit-repair")["model_call_count"] == 2
 
 
 @pytest.mark.anyio
