@@ -480,7 +480,12 @@ def _validate_live_source_evidence(
         adapters_requested=adapters_requested,
     )
     for key, expected_value in derived.items():
-        if not _metric_matches(summary.get(key), expected_value):
+        matches = (
+            summary.get(key) == expected_value
+            if isinstance(expected_value, str)
+            else _metric_matches(summary.get(key), expected_value)
+        )
+        if not matches:
             failures.append(
                 f"Gate 12: live-sources summary metric '{key}' "
                 "does not match observed production builds"
@@ -653,14 +658,44 @@ def check_release_gates(
             "Gate 6: live reuse rate must be null when no source-only retry ran"
         )
 
-    median_calls = _number(
-        inference,
-        "median_model_calls",
+    if (
+        sources.get("model_call_gate_population")
+        != "completed_v2_production_builds"
+    ):
+        failures.append(
+            "Gate 7: model-call population must be completed V2 production builds"
+        )
+    model_call_sample = _number(
+        sources,
+        "model_call_gate_sample_size",
         failures,
-        report="live-inference",
+        report="live-sources",
+    )
+    if model_call_sample is not None and model_call_sample < 1:
+        failures.append(
+            "Gate 7: at least one completed V2 production brief is required"
+        )
+    build_versions = _number(
+        sources,
+        "production_build_versions_observed",
+        failures,
+        report="live-sources",
+    )
+    if build_versions is not None and build_versions < 2:
+        failures.append(
+            "Gate 7: the live harness must include the paired V1 and V2 builds"
+        )
+    median_calls = _number(
+        sources,
+        "median_total_model_calls_per_completed_brief",
+        failures,
+        report="live-sources",
     )
     if median_calls is not None and median_calls > 20:
-        failures.append(f"Gate 7: median model calls is {median_calls:g}, above 20")
+        failures.append(
+            "Gate 7: median total model calls per completed V2 production "
+            f"brief is {median_calls:g}, above 20"
+        )
 
     median_build = _number(
         sources,

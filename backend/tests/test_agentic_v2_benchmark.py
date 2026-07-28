@@ -23,7 +23,7 @@ def test_load_benchmark_scenarios():
 def test_run_offline_benchmark():
     report = run_benchmark_suite("offline")
 
-    assert report["benchmark_version"] == "0.4.0"
+    assert report["benchmark_version"] == "0.5.0"
     assert report["mode"] == "offline"
     assert report["summary"]["total_scenarios"] == 10
     assert report["summary"]["failed_scenarios"] == 0
@@ -78,6 +78,7 @@ def test_live_source_summary_is_derived_from_observed_builds():
             "production_orchestration": True,
             "duration_s": 40.0,
             "full_pipeline_retries": 1,
+            "build_model_call_count": 4,
             "quality_score": 0.72,
             "adapters": [
                 {"source": "hacker_news", "status": "completed"},
@@ -90,6 +91,7 @@ def test_live_source_summary_is_derived_from_observed_builds():
             "production_orchestration": True,
             "duration_s": 80.0,
             "full_pipeline_retries": 0,
+            "build_model_call_count": 7,
             "quality_score": 0.81,
             "adapters": [
                 {"source": "hacker_news", "status": "completed"},
@@ -117,6 +119,10 @@ def test_live_source_summary_is_derived_from_observed_builds():
         "v2_full_pipeline_retry_count": 0,
         "source_only_retry_count": 0,
         "source_artifact_reuse_rate_pct": None,
+        "model_call_gate_population": "completed_v2_production_builds",
+        "model_call_gate_sample_size": 1,
+        "production_build_versions_observed": 2,
+        "median_total_model_calls_per_completed_brief": 7.0,
         "median_build_duration_s": 60.0,
         "p95_build_duration_s": 80.0,
         "max_admin_payload_bytes": 12_345,
@@ -151,6 +157,9 @@ def test_live_source_summary_fails_closed_when_builds_are_incomplete():
     assert summary["max_admin_payload_bytes"] is None
     assert summary["max_primary_endpoint_bytes"] is None
     assert summary["source_artifact_reuse_rate_pct"] is None
+    assert summary["model_call_gate_sample_size"] == 0
+    assert summary["production_build_versions_observed"] == 0
+    assert summary["median_total_model_calls_per_completed_brief"] is None
     assert summary["v1_quality_score"] is None
     assert summary["v2_quality_score"] is None
 

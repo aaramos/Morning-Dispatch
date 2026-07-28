@@ -55,7 +55,7 @@ from backend.tests.fixtures.agentic_v2.scenarios import (  # noqa: E402
     load_benchmark_scenarios,
 )
 
-REPORT_VERSION = "0.4.0"
+REPORT_VERSION = "0.5.0"
 PRIVATE_SOURCE_NAMES = {"gmail", "collections", "podcasts"}
 DEFAULT_PUBLIC_LIVE_SOURCES = ("hacker_news", "academic")
 DEFAULT_EVIDENCE_DIR = repo_root / "runtime" / "release_evidence"
@@ -423,8 +423,23 @@ class _DeterministicModelClient:
                 ]
             }
         if self.agent == "source_audit":
+            indexes = sorted(
+                {
+                    int(value)
+                    for value in re.findall(r'"index"\s*:\s*(\d+)', prompt)
+                }
+            )
             return {
-                "decisions": [],
+                "decisions": [
+                    {
+                        "index": index,
+                        "decision": "include",
+                        "confidence": 0.99,
+                        "constraint_failures": [],
+                        "reason": "Deterministic benchmark source passed audit.",
+                    }
+                    for index in indexes
+                ],
                 "summary": "All deterministic candidates satisfy the source rubric.",
             }
         if self.agent == "editorial":
@@ -1593,6 +1608,23 @@ def summarize_live_source_evidence(
         for build in completed
         if isinstance(build.get("max_primary_endpoint_bytes"), int)
     ]
+    completed_versions = {
+        int(build["research_version"])
+        for build in completed
+        if build.get("research_version") in {1, 2}
+    }
+    # Gate 7 deliberately uses completed V2 production briefs. The current live
+    # harness runs one V1/V2 pair, so one measured V2 brief plus both observed
+    # versions is the strongest honest minimum sample available without inventing
+    # repeated live traffic.
+    v2_model_call_counts = [
+        int(build["build_model_call_count"])
+        for build in completed
+        if build.get("research_version") == 2
+        and isinstance(build.get("build_model_call_count"), int)
+        and not isinstance(build.get("build_model_call_count"), bool)
+        and int(build["build_model_call_count"]) >= 0
+    ]
     return {
         "builds_requested": len(builds),
         "builds_completed": len(completed),
@@ -1620,6 +1652,14 @@ def summarize_live_source_evidence(
         )
         if source_only
         else None,
+        "model_call_gate_population": "completed_v2_production_builds",
+        "model_call_gate_sample_size": len(v2_model_call_counts),
+        "production_build_versions_observed": len(completed_versions),
+        "median_total_model_calls_per_completed_brief": (
+            round(float(statistics.median(v2_model_call_counts)), 6)
+            if v2_model_call_counts
+            else None
+        ),
         "median_build_duration_s": (
             round(float(statistics.median(durations)), 6) if durations else None
         ),
