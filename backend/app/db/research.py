@@ -477,6 +477,34 @@ def record_query_attempt(
         conn.commit()
 
 
+def update_query_attempt_budget(
+    attempt_id: str,
+    updates: Dict[str, Any],
+) -> None:
+    """Merge bounded revision evidence into an existing attempt budget."""
+    if not updates:
+        return
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT budget_json FROM query_attempts WHERE attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            return
+        try:
+            budget = json.loads(row["budget_json"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            budget = {}
+        if not isinstance(budget, dict):
+            budget = {}
+        budget.update(updates)
+        conn.execute(
+            "UPDATE query_attempts SET budget_json = ? WHERE attempt_id = ?",
+            (json.dumps(budget, sort_keys=True), attempt_id),
+        )
+        conn.commit()
+
+
 def mark_query_attempt_adopted(attempt_id: str) -> None:
     """Make one attempt the final adopted query for its source execution."""
     with connect() as conn:

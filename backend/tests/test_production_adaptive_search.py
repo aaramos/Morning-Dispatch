@@ -381,6 +381,340 @@ def test_hacker_news_zero_result_revision_must_materially_broaden() -> None:
         )
 
 
+def _productive_query_execution(query: str) -> ProductionQueryExecution[dict]:
+    return ProductionQueryExecution(
+        candidates=[{"query": query, "id": index} for index in range(5)],
+        observation_records=[
+            {
+                "url": f"https://example.com/{len(query)}/{index}",
+                "cluster_id": f"cluster-{index}",
+                "score": 0.9,
+                "title": f"AI agent framework result {index}",
+            }
+            for index in range(5)
+        ],
+        elapsed_time_ms=5,
+    )
+
+
+def test_hacker_news_invalid_revision_gets_one_semantic_repair(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    initial_query = "autonomous pull request remediation benchmark failures"
+    executed_queries: list[str] = []
+    model_calls: list[dict | None] = []
+
+    async def execute(query: str) -> ProductionQueryExecution[dict]:
+        executed_queries.append(query)
+        if query == initial_query:
+            return ProductionQueryExecution(elapsed_time_ms=4)
+        return _productive_query_execution(query)
+
+    async def revise(
+        _source,
+        _query,
+        _observation,
+        *,
+        semantic_repair=None,
+        **_kwargs,
+    ):
+        model_calls.append(semantic_repair)
+        if semantic_repair is None:
+            return {
+                "query": initial_query,
+                "mutation_type": "broaden",
+            }
+        assert "validation_error" in semantic_repair
+        assert semantic_repair["current_query_sha256"] in set(
+            semantic_repair["prior_query_sha256"]
+        )
+        assert semantic_repair["observation"]["result_count"] == 0
+        assert "2-6 salient terms" in semantic_repair["instruction"]
+        return {
+            "query": "coding agents",
+            "mutation_type": "broaden",
+        }
+
+    monkeypatch.setattr(
+        "backend.agents.research.search_controller._model_production_query_revision",
+        revise,
+    )
+    result = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="hn-semantic-repair",
+            source="hacker_news",
+            initial_query=initial_query,
+            execute_query=execute,
+            intent_terms=["AI", "agent", "framework"],
+            max_rounds=3,
+            max_model_calls=2,
+        )
+    )
+
+    assert len(model_calls) == 2
+    assert executed_queries == [initial_query, "coding agents"]
+    assert result.model_calls_used == 2
+    assert result.stop_reason == "sufficient_evidence"
+    first_attempt = list_query_attempt_records("hn-semantic-repair")[0]
+    assert first_attempt["budget"]["query_revision_repair_count"] == 1
+    assert first_attempt["budget"]["query_revision_repair_status"] == "succeeded"
+    assert (
+        first_attempt["budget"]["query_revision_validation_status"]
+        == "valid_after_repair"
+    )
+
+
+def test_hacker_news_invalid_revision_twice_fails_closed(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    initial_query = "autonomous pull request remediation benchmark failures"
+    executed_queries: list[str] = []
+    model_calls = 0
+
+    async def execute(query: str) -> ProductionQueryExecution[dict]:
+        executed_queries.append(query)
+        return ProductionQueryExecution(elapsed_time_ms=4)
+
+    async def invalid_revision(_source, _query, _observation):
+        nonlocal model_calls
+        model_calls += 1
+        return {
+            "query": initial_query,
+            "mutation_type": "broaden",
+        }
+
+    result = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="hn-bounded-blocker",
+            source="hacker_news",
+            initial_query=initial_query,
+            execute_query=execute,
+            intent_terms=["AI", "agent", "framework"],
+            max_rounds=3,
+            max_model_calls=2,
+            query_revision_call=invalid_revision,
+        )
+    )
+
+    assert model_calls == 2
+    assert executed_queries == [initial_query]
+    assert result.stop_reason == "constraint_preservation_blocked"
+    attempt = list_query_attempt_records("hn-bounded-blocker")[0]
+    assert attempt["budget"]["query_revision_repair_count"] == 1
+    assert attempt["budget"]["query_revision_repair_status"] == "failed"
+    assert (
+        attempt["budget"]["query_revision_validation_status"] == "invalid_after_repair"
+    )
+
+
+def test_hacker_news_semantic_repair_respects_model_call_budget(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    initial_query = "autonomous pull request remediation benchmark failures"
+    model_calls = 0
+
+    async def execute(_query: str) -> ProductionQueryExecution[dict]:
+        return ProductionQueryExecution(elapsed_time_ms=4)
+
+    async def invalid_revision(_source, _query, _observation):
+        nonlocal model_calls
+        model_calls += 1
+        return {
+            "query": initial_query,
+            "mutation_type": "broaden",
+        }
+
+    result = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="hn-repair-budget",
+            source="hacker_news",
+            initial_query=initial_query,
+            execute_query=execute,
+            intent_terms=["AI", "agent", "framework"],
+            max_rounds=2,
+            max_model_calls=1,
+            query_revision_call=invalid_revision,
+        )
+    )
+
+    assert model_calls == 1
+    assert result.model_calls_used == 1
+    assert result.stop_reason == "model_budget_exhausted"
+    attempt = list_query_attempt_records("hn-repair-budget")[0]
+    assert attempt["budget"]["query_revision_repair_count"] == 0
+    assert (
+        attempt["budget"]["query_revision_repair_status"]
+        == "not_attempted_model_budget"
+    )
+
+
+def test_hacker_news_two_term_zero_result_query_can_substitute_intent_terms(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    executed_queries: list[str] = []
+
+    async def execute(query: str) -> ProductionQueryExecution[dict]:
+        executed_queries.append(query)
+        if query == "AI agents":
+            return ProductionQueryExecution(elapsed_time_ms=4)
+        return _productive_query_execution(query)
+
+    async def revise(_source, _query, _observation):
+        return {
+            "query": "agent frameworks",
+            "mutation_type": "broaden",
+        }
+
+    result = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="hn-two-term-substitution",
+            source="hacker_news",
+            initial_query="AI agents",
+            execute_query=execute,
+            intent_terms=["AI", "agent", "framework"],
+            max_rounds=2,
+            max_model_calls=1,
+            query_revision_call=revise,
+        )
+    )
+
+    assert executed_queries == ["AI agents", "agent frameworks"]
+    assert result.stop_reason == "sufficient_evidence"
+
+
+def test_hacker_news_revision_must_overlap_immutable_intent() -> None:
+    with pytest.raises(ValueError, match="immutable research intent"):
+        _validated_revision(
+            {
+                "query": "weather forecasts",
+                "mutation_type": "diversify",
+            },
+            current_query="AI agents",
+            required_terms=[],
+            forbidden_terms=[],
+            intent_terms=["AI", "agent", "framework"],
+            source="hacker_news",
+            observed_result_count=1,
+        )
+
+
+def test_hacker_news_model_outage_does_not_trigger_repair(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    model_calls = 0
+
+    async def execute(_query: str) -> ProductionQueryExecution[dict]:
+        return ProductionQueryExecution(elapsed_time_ms=4)
+
+    async def outage(_source, _query, _observation):
+        nonlocal model_calls
+        model_calls += 1
+        raise RuntimeError("model_unavailable")
+
+    result = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="hn-model-outage",
+            source="hacker_news",
+            initial_query="AI agents",
+            execute_query=execute,
+            intent_terms=["AI", "agent", "framework"],
+            max_rounds=3,
+            max_model_calls=2,
+            query_revision_call=outage,
+        )
+    )
+
+    assert model_calls == 1
+    assert result.stop_reason == "model_unavailable"
+    attempt = list_query_attempt_records("hn-model-outage")[0]
+    assert attempt["budget"]["query_revision_repair_count"] == 0
+    assert attempt["budget"]["query_revision_repair_status"] == "not_requested"
+
+
+def test_hacker_news_semantic_repair_never_replays_prior_query_hash(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    executed_queries: list[str] = []
+    revisions = iter(
+        [
+            {
+                "query": "coding agent reliability",
+                "mutation_type": "diversify",
+            },
+            {
+                "query": "AI agents",
+                "mutation_type": "diversify",
+            },
+            {
+                "query": "agent frameworks",
+                "mutation_type": "diversify",
+            },
+        ]
+    )
+
+    async def execute(query: str) -> ProductionQueryExecution[dict]:
+        executed_queries.append(query)
+        if query == "agent frameworks":
+            return _productive_query_execution(query)
+        return ProductionQueryExecution(
+            candidates=[{"query": query}],
+            observation_records=[
+                {
+                    "url": f"https://example.com/sparse/{len(query)}",
+                    "cluster_id": f"sparse-{len(query)}",
+                    "score": 0.2,
+                    "title": f"Sparse AI agent result for {query}",
+                }
+            ],
+            elapsed_time_ms=4,
+        )
+
+    async def revise(_source, _query, _observation):
+        return next(revisions)
+
+    result = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="hn-no-repeated-hash",
+            source="hacker_news",
+            initial_query="AI agents",
+            execute_query=execute,
+            intent_terms=["AI", "agent", "framework", "coding", "reliability"],
+            max_rounds=4,
+            max_model_calls=3,
+            query_revision_call=revise,
+        )
+    )
+
+    assert executed_queries == [
+        "AI agents",
+        "coding agent reliability",
+        "agent frameworks",
+    ]
+    assert len({query.casefold() for query in executed_queries}) == 3
+    assert result.model_calls_used == 3
+    attempts = list_query_attempt_records("hn-no-repeated-hash")
+    assert attempts[1]["budget"]["query_revision_repair_count"] == 1
+    assert attempts[1]["budget"]["query_revision_repair_status"] == "succeeded"
+
+
 def test_hacker_news_recovery_consumes_last_observation_without_repeating_query(
     monkeypatch,
     tmp_path,

@@ -526,6 +526,9 @@ class DiscoveryRunner:
                 *profile.exclusions,
                 *profile.negative_constraints,
             ],
+            intent_terms=sorted(
+                keyword_set(f"{profile.statement} {profile.scope}")
+            ),
             expected_entities=[
                 *profile.must_have_terms,
                 *profile.priority_terms,

@@ -260,8 +260,9 @@ LIVE_SOURCE_SCENARIOS: tuple[LiveSourceScenario, ...] = (
     ),
     LiveSourceScenario(
         id="live_hn_recovery_drill",
-        statement="Current AI coding agent reliability and remediation updates",
+        statement="Current open-source AI agent framework releases and evaluations",
         hacker_news_query=("autonomous pull request remediation benchmark failures"),
+        target_items=2,
         required_source_recovery=True,
     ),
 )

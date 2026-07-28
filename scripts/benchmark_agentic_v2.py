@@ -1372,6 +1372,33 @@ def _source_retry_evidence(progress: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _required_source_recovery_succeeded(
+    *,
+    required: bool,
+    source_retry_evidence: Mapping[str, Any],
+    completed_sources: Iterable[str],
+) -> bool:
+    if not required or source_retry_evidence.get("retry_scope") != "source_only":
+        return False
+    retried_sources = {
+        str(source)
+        for source in source_retry_evidence.get("retried_sources", [])
+        if isinstance(source, str)
+    }
+    reused_sources = {
+        str(source)
+        for source in source_retry_evidence.get("reused_sources", [])
+        if isinstance(source, str)
+    }
+    completed = {str(source) for source in completed_sources}
+    return bool(
+        retried_sources
+        and retried_sources.intersection(completed)
+        and reused_sources.difference(retried_sources)
+        and int(source_retry_evidence.get("measured_gain") or 0) > 0
+    )
+
+
 def _primary_endpoint_payload_sizes(
     *,
     exploration_id: str,
@@ -1753,6 +1780,27 @@ async def _run_production_build(
                 "included_count": int(attempt.get("included_count") or 0),
                 "stop_reason": str(attempt.get("stop_reason") or "")[:80],
                 "adopted": bool(attempt.get("adopted")),
+                "query_revision_repair_count": max(
+                    0,
+                    int(
+                        dict(attempt.get("budget") or {}).get(
+                            "query_revision_repair_count"
+                        )
+                        or 0
+                    ),
+                ),
+                "query_revision_repair_status": str(
+                    dict(attempt.get("budget") or {}).get(
+                        "query_revision_repair_status"
+                    )
+                    or "not_recorded"
+                )[:80],
+                "query_revision_validation_status": str(
+                    dict(attempt.get("budget") or {}).get(
+                        "query_revision_validation_status"
+                    )
+                    or "not_recorded"
+                )[:80],
             }
             for attempt in query_attempts
         ]
@@ -1773,12 +1821,10 @@ async def _run_production_build(
             for item in repairs
         )
         source_coverage = _source_coverage(source_names, adapter_evidence)
-        required_source_recovery_succeeded = bool(
-            required_source_recovery
-            and source_retry_evidence.get("retry_scope") == "source_only"
-            and "hacker_news" in source_retry_evidence.get("retried_sources", [])
-            and int(source_retry_evidence.get("measured_gain") or 0) > 0
-            and "hacker_news" in source_coverage["completed_sources"]
+        required_source_recovery_succeeded = _required_source_recovery_succeeded(
+            required=required_source_recovery,
+            source_retry_evidence=source_retry_evidence,
+            completed_sources=source_coverage["completed_sources"],
         )
         qualification_failure_codes = []
         if included <= 0:

@@ -91,7 +91,11 @@ def test_live_source_production_matrix_has_20_v2_builds_and_only_3_v1_pairs():
     assert v2_count == 20
     assert pair_count == 3
     assert benchmark.DEFAULT_PUBLIC_LIVE_SOURCES == ("google_news", "hacker_news")
-    assert all(scenario.target_items == 3 for scenario in scenarios)
+    assert all(
+        scenario.target_items == 3
+        for scenario in scenarios
+        if not scenario.required_source_recovery
+    )
     assert all(scenario.candidate_limit == 8 for scenario in scenarios)
     assert {
         scenario.hacker_news_query
@@ -118,6 +122,10 @@ def test_live_source_production_matrix_has_20_v2_builds_and_only_3_v1_pairs():
     ]
     assert len(recovery_drills) == 1
     assert len(recovery_drills[0].scenario.hacker_news_query.split()) == 6
+    assert recovery_drills[0].scenario.statement == (
+        "Current open-source AI agent framework releases and evaluations"
+    )
+    assert recovery_drills[0].scenario.target_items == 2
     paired = {item.pair_id for item in matrix if item.pair_id is not None}
     assert len(paired) == 3
     for pair_id in paired:
@@ -146,6 +154,37 @@ def test_live_source_smoke_profile_is_bounded():
             v2_build_count=19,
             paired_build_count=3,
         )
+
+
+def test_required_recovery_needs_disjoint_reused_lane_and_measured_gain():
+    evidence = {
+        "retry_scope": "source_only",
+        "retried_sources": ["hacker_news"],
+        "reused_sources": ["google_news"],
+        "measured_gain": 2,
+    }
+
+    assert benchmark._required_source_recovery_succeeded(
+        required=True,
+        source_retry_evidence=evidence,
+        completed_sources=["google_news", "hacker_news"],
+    )
+    assert not benchmark._required_source_recovery_succeeded(
+        required=True,
+        source_retry_evidence={
+            **evidence,
+            "reused_sources": ["hacker_news"],
+        },
+        completed_sources=["hacker_news"],
+    )
+    assert not benchmark._required_source_recovery_succeeded(
+        required=True,
+        source_retry_evidence={
+            **evidence,
+            "measured_gain": 0,
+        },
+        completed_sources=["google_news", "hacker_news"],
+    )
 
 
 def test_run_offline_benchmark():

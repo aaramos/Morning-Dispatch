@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
-import asyncio
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Awaitable, Callable, Dict, Generic, List, Optional, TypeVar
@@ -28,6 +29,7 @@ from backend.app.db.research import (
     list_query_attempt_records,
     mark_query_attempt_adopted,
     record_query_attempt,
+    update_query_attempt_budget,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,28 @@ class ProductionAdaptiveSearchResult(Generic[CandidateT]):
     elapsed_time_ms: int
 
 
+@dataclass(frozen=True)
+class ProductionQueryRevision:
+    query: str
+    mutation_type: str
+    model_calls_used: int
+    evidence: dict[str, Any]
+
+
+class ProductionQueryRevisionFailure(RuntimeError):
+    def __init__(
+        self,
+        terminal_status: str,
+        *,
+        model_calls_used: int,
+        evidence: dict[str, Any],
+    ) -> None:
+        super().__init__(terminal_status)
+        self.terminal_status = terminal_status
+        self.model_calls_used = model_calls_used
+        self.evidence = evidence
+
+
 ProductionQueryCall = Callable[
     [str],
     Awaitable[ProductionQueryExecution[CandidateT]],
@@ -73,7 +97,9 @@ Do not change explicit entities, exclusions, recency, source permissions, or mus
 Do not return the same query.
 For Hacker News, the source is Algolia keyword search over story titles and text.
 Use 2-6 salient search terms. When zero stories are returned, broaden by removing
-specificity; never append explanatory prose or meta words."""
+specificity. At the two-term floor, use a different two-term semantic substitution
+that overlaps the immutable intent terms. Never append explanatory prose or meta
+words."""
 
 
 async def _model_query_revision(
@@ -114,7 +140,9 @@ async def _model_production_query_revision(
     *,
     required_terms: list[str],
     forbidden_terms: list[str],
+    intent_terms: list[str],
     allowed_market_tickers: list[str] | None = None,
+    semantic_repair: dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     from backend.app.services.model_routing import client_for_agent
 
@@ -131,6 +159,7 @@ async def _model_production_query_revision(
                 "immutable_constraints": {
                     "required_terms": required_terms,
                     "forbidden_terms": forbidden_terms,
+                    "intent_terms": intent_terms,
                     "allowed_market_tickers": allowed_market_tickers or [],
                 },
                 "market_query_contract": (
@@ -143,10 +172,13 @@ async def _model_production_query_revision(
                 "source_query_contract": (
                     "Hacker News Algolia keyword search: return 2-6 salient terms. "
                     "For zero results, mutation_type must be broaden and the revised "
-                    "query must contain fewer terms."
+                    "query must contain fewer terms. At the two-term floor, use a "
+                    "different two-term semantic substitution that still overlaps "
+                    "the immutable intent terms."
                     if source == "hacker_news"
                     else None
                 ),
+                "semantic_repair": semantic_repair,
             },
             sort_keys=True,
         ),
@@ -165,6 +197,7 @@ def _validated_revision(
     source: str | None = None,
     allowed_market_tickers: List[str] | None = None,
     observed_result_count: int | None = None,
+    intent_terms: List[str] | None = None,
 ) -> tuple[str, str]:
     query = str(payload.get("query") or "").strip()
     mutation_type = str(payload.get("mutation_type") or "").strip().lower()
@@ -205,15 +238,30 @@ def _validated_revision(
     if source == "hacker_news":
         if not hacker_news_query_is_valid(query):
             raise ValueError("Hacker News queries must contain 2-6 salient terms.")
+        revised_term_keys = {
+            _intent_term_key(term) for term in hacker_news_query_terms(query)
+        }
+        immutable_intent_keys = {
+            _intent_term_key(term) for term in (intent_terms or []) if str(term).strip()
+        }
+        if immutable_intent_keys and not revised_term_keys.intersection(
+            immutable_intent_keys
+        ):
+            raise ValueError(
+                "Hacker News query must overlap the immutable research intent."
+            )
         if observed_result_count == 0:
             if mutation_type != "broaden":
                 raise ValueError("A zero-result Hacker News query must be broadened.")
-            if len(hacker_news_query_terms(query)) >= len(
-                hacker_news_query_terms(current_query)
+            current_term_count = len(hacker_news_query_terms(current_query))
+            revised_term_count = len(hacker_news_query_terms(query))
+            at_term_floor = current_term_count <= 2
+            if (at_term_floor and revised_term_count != 2) or (
+                not at_term_floor and revised_term_count >= current_term_count
             ):
                 raise ValueError(
                     "A zero-result Hacker News query must materially reduce "
-                    "specificity."
+                    "specificity or substitute terms at the two-term floor."
                 )
     if not query or query.casefold() == current_query.casefold():
         raise ValueError("Query revision did not produce a new query.")
@@ -333,39 +381,203 @@ async def _request_production_query_revision(
     observation: ProductionSourceObservation,
     required_terms: list[str],
     forbidden_terms: list[str],
+    intent_terms: list[str],
     minimum_year: int | None,
     allowed_market_tickers: list[str] | None,
     query_revision_call: QueryRevisionCall | None,
     timeout_seconds: float,
-) -> tuple[str, str]:
-    if query_revision_call is None:
-        revision_call = _model_production_query_revision(
-            source,
-            current_query,
-            observation,
+    prior_query_hashes: set[str],
+    remaining_model_calls: int,
+) -> ProductionQueryRevision:
+    started_at = perf_counter()
+    timeout_seconds = max(0.001, timeout_seconds)
+
+    async def call_model(
+        semantic_repair: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        remaining_seconds = max(
+            0.001,
+            timeout_seconds - (perf_counter() - started_at),
+        )
+        if query_revision_call is None:
+            revision_call = _model_production_query_revision(
+                source,
+                current_query,
+                observation,
+                required_terms=required_terms,
+                forbidden_terms=forbidden_terms,
+                intent_terms=intent_terms,
+                allowed_market_tickers=allowed_market_tickers,
+                semantic_repair=semantic_repair,
+            )
+        else:
+            revision_call = query_revision_call(
+                source,
+                current_query,
+                observation,  # type: ignore[arg-type]
+            )
+        return await asyncio.wait_for(
+            revision_call,
+            timeout=remaining_seconds,
+        )
+
+    def validate(revision: dict[str, Any]) -> tuple[str, str]:
+        query, mutation_type = _validated_revision(
+            revision,
+            current_query=current_query,
             required_terms=required_terms,
             forbidden_terms=forbidden_terms,
+            minimum_year=minimum_year,
+            source=source,
             allowed_market_tickers=allowed_market_tickers,
+            observed_result_count=observation.result_count,
+            intent_terms=intent_terms,
         )
-    else:
-        revision_call = query_revision_call(
-            source,
-            current_query,
-            observation,  # type: ignore[arg-type]
+        if _query_hash(query) in prior_query_hashes:
+            raise ValueError("Query revision repeated an earlier query hash.")
+        return query, mutation_type
+
+    try:
+        revision = await call_model()
+    except TimeoutError as exc:
+        raise ProductionQueryRevisionFailure(
+            "time_budget_exhausted",
+            model_calls_used=1,
+            evidence=_revision_evidence(
+                repair_count=0,
+                repair_status="not_requested",
+                validation_status="model_timeout",
+            ),
+        ) from exc
+    except RuntimeError as exc:
+        status = (
+            "model_unavailable"
+            if "unavailable" in str(exc).casefold()
+            else "query_revision_blocked"
         )
-    revision = await asyncio.wait_for(
-        revision_call,
-        timeout=max(0.001, timeout_seconds),
-    )
-    return _validated_revision(
-        revision,
-        current_query=current_query,
-        required_terms=required_terms,
-        forbidden_terms=forbidden_terms,
-        minimum_year=minimum_year,
-        source=source,
-        allowed_market_tickers=allowed_market_tickers,
-        observed_result_count=observation.result_count,
+        raise ProductionQueryRevisionFailure(
+            status,
+            model_calls_used=1,
+            evidence=_revision_evidence(
+                repair_count=0,
+                repair_status="not_requested",
+                validation_status="model_error",
+            ),
+        ) from exc
+    except Exception as exc:
+        raise ProductionQueryRevisionFailure(
+            "query_revision_blocked",
+            model_calls_used=1,
+            evidence=_revision_evidence(
+                repair_count=0,
+                repair_status="not_requested",
+                validation_status="invalid_model_output",
+            ),
+        ) from exc
+
+    try:
+        query, mutation_type = validate(revision)
+    except ValueError as validation_error:
+        if remaining_model_calls < 2:
+            raise ProductionQueryRevisionFailure(
+                "model_budget_exhausted",
+                model_calls_used=1,
+                evidence=_revision_evidence(
+                    repair_count=0,
+                    repair_status="not_attempted_model_budget",
+                    validation_status="invalid_initial",
+                    validation_error=str(validation_error),
+                ),
+            ) from validation_error
+        repair_context = {
+            "validation_error": str(validation_error),
+            "current_query_sha256": _query_hash(current_query),
+            "prior_query_sha256": sorted(prior_query_hashes),
+            "observation": observation.to_dict(),
+            "instruction": (
+                "Return a different Hacker News query with 2-6 salient terms, "
+                "mutation_type broaden, and materially fewer terms than the "
+                "current query; if the current query already has two terms, "
+                "return a different two-term semantic substitution. The revision "
+                "must overlap immutable intent terms."
+                if source == "hacker_news"
+                else "Return a different query that satisfies every source contract."
+            ),
+        }
+        try:
+            repaired_revision = await call_model(repair_context)
+        except TimeoutError as exc:
+            raise ProductionQueryRevisionFailure(
+                "time_budget_exhausted",
+                model_calls_used=2,
+                evidence=_revision_evidence(
+                    repair_count=1,
+                    repair_status="failed",
+                    validation_status="repair_timeout",
+                    validation_error=str(validation_error),
+                ),
+            ) from exc
+        except RuntimeError as exc:
+            status = (
+                "model_unavailable"
+                if "unavailable" in str(exc).casefold()
+                else "query_revision_blocked"
+            )
+            raise ProductionQueryRevisionFailure(
+                status,
+                model_calls_used=2,
+                evidence=_revision_evidence(
+                    repair_count=1,
+                    repair_status="failed",
+                    validation_status="repair_model_error",
+                    validation_error=str(validation_error),
+                ),
+            ) from exc
+        except Exception as exc:
+            raise ProductionQueryRevisionFailure(
+                "query_revision_blocked",
+                model_calls_used=2,
+                evidence=_revision_evidence(
+                    repair_count=1,
+                    repair_status="failed",
+                    validation_status="invalid_repair_output",
+                    validation_error=str(validation_error),
+                ),
+            ) from exc
+        try:
+            query, mutation_type = validate(repaired_revision)
+        except ValueError as repair_error:
+            raise ProductionQueryRevisionFailure(
+                _validation_failure_status(repair_error),
+                model_calls_used=2,
+                evidence=_revision_evidence(
+                    repair_count=1,
+                    repair_status="failed",
+                    validation_status="invalid_after_repair",
+                    validation_error=str(repair_error),
+                ),
+            ) from repair_error
+        return ProductionQueryRevision(
+            query=query,
+            mutation_type=mutation_type,
+            model_calls_used=2,
+            evidence=_revision_evidence(
+                repair_count=1,
+                repair_status="succeeded",
+                validation_status="valid_after_repair",
+                validation_error=str(validation_error),
+            ),
+        )
+
+    return ProductionQueryRevision(
+        query=query,
+        mutation_type=mutation_type,
+        model_calls_used=1,
+        evidence=_revision_evidence(
+            repair_count=0,
+            repair_status="not_required",
+            validation_status="valid_initial",
+        ),
     )
 
 
@@ -377,6 +589,7 @@ async def run_production_adaptive_source_search(
     execute_query: ProductionQueryCall[CandidateT],
     required_terms: list[str] | None = None,
     forbidden_terms: list[str] | None = None,
+    intent_terms: list[str] | None = None,
     expected_entities: list[str] | None = None,
     expected_facets: list[str] | None = None,
     expected_regions: list[str] | None = None,
@@ -390,6 +603,7 @@ async def run_production_adaptive_source_search(
     """Run bounded adaptive probes against one real production source adapter."""
     required_terms = _clean_constraints(required_terms)
     forbidden_terms = _clean_constraints(forbidden_terms)
+    intent_terms = _clean_constraints(intent_terms)
     max_rounds = max(1, min(int(max_rounds), 5))
     max_model_calls = max(0, min(int(max_model_calls), max_rounds - 1))
     max_elapsed_ms = max(100, int(max_elapsed_ms))
@@ -445,37 +659,39 @@ async def run_production_adaptive_source_search(
         elif max_model_calls < 1:
             resume_failure = "model_budget_exhausted"
         else:
-            model_calls_used += 1
             try:
                 elapsed_ms = round((perf_counter() - started_at) * 1000)
-                current_query, mutation_type = await _request_production_query_revision(
+                revision = await _request_production_query_revision(
                     source=source,
                     current_query=current_query,
                     observation=prior_observation,
                     required_terms=required_terms,
                     forbidden_terms=forbidden_terms,
+                    intent_terms=intent_terms,
                     minimum_year=minimum_year,
                     allowed_market_tickers=allowed_market_tickers,
                     query_revision_call=query_revision_call,
                     timeout_seconds=(max_elapsed_ms - elapsed_ms) / 1000,
+                    prior_query_hashes={
+                        _query_hash(str(attempt["query"])) for attempt in prior_attempts
+                    },
+                    remaining_model_calls=max_model_calls - model_calls_used,
                 )
-                if current_query.casefold() in prior_queries:
-                    raise ValueError("Source recovery repeated an earlier query.")
+                model_calls_used += revision.model_calls_used
+                current_query = revision.query
+                mutation_type = revision.mutation_type
                 seen_query_keys.add(current_query.casefold())
-            except TimeoutError:
-                resume_failure = "time_budget_exhausted"
-            except RuntimeError as exc:
-                resume_failure = (
-                    "model_unavailable"
-                    if "unavailable" in str(exc).casefold()
-                    else "query_revision_blocked"
+                update_query_attempt_budget(
+                    str(last_attempt["attempt_id"]),
+                    revision.evidence,
                 )
-            except Exception:
-                logger.exception(
-                    "Could not produce a new recovery query for %s",
-                    source,
+            except ProductionQueryRevisionFailure as exc:
+                model_calls_used += exc.model_calls_used
+                resume_failure = exc.terminal_status
+                update_query_attempt_budget(
+                    str(last_attempt["attempt_id"]),
+                    exc.evidence,
                 )
-                resume_failure = "constraint_preservation_blocked"
         if resume_failure is not None:
             return ProductionAdaptiveSearchResult(
                 candidates=[],
@@ -563,47 +779,49 @@ async def run_production_adaptive_source_search(
         )
         revised_query: str | None = None
         next_mutation: str | None = None
+        revision_evidence = _revision_evidence(
+            repair_count=0,
+            repair_status="not_requested",
+            validation_status="not_requested",
+        )
         if reason is None:
             try:
-                model_calls_used += 1
                 remaining_revision_seconds = max(
                     0.001,
                     (max_elapsed_ms - total_elapsed_ms) / 1000,
                 )
-                revised_query, next_mutation = await _request_production_query_revision(
+                revision = await _request_production_query_revision(
                     source=source,
                     current_query=current_query,
                     observation=observation,
                     required_terms=required_terms,
                     forbidden_terms=forbidden_terms,
+                    intent_terms=intent_terms,
                     minimum_year=minimum_year,
                     allowed_market_tickers=allowed_market_tickers,
                     query_revision_call=query_revision_call,
                     timeout_seconds=remaining_revision_seconds,
+                    prior_query_hashes={
+                        _query_hash(query_key) for query_key in seen_query_keys
+                    },
+                    remaining_model_calls=max_model_calls - model_calls_used,
                 )
-                if revised_query.casefold() in seen_query_keys:
-                    raise ValueError("Adaptive search repeated an earlier query.")
+                model_calls_used += revision.model_calls_used
+                revised_query = revision.query
+                next_mutation = revision.mutation_type
+                revision_evidence = revision.evidence
                 seen_query_keys.add(revised_query.casefold())
                 reason = "revision_requested"
-            except TimeoutError:
-                reason = "time_budget_exhausted"
-            except RuntimeError as exc:
-                reason = (
-                    "model_unavailable"
-                    if "unavailable" in str(exc).casefold()
-                    else "query_revision_blocked"
-                )
-            except Exception:
-                logger.exception(
-                    "Could not produce a safe production query revision for %s",
-                    source,
-                )
-                reason = "constraint_preservation_blocked"
+            except ProductionQueryRevisionFailure as exc:
+                model_calls_used += exc.model_calls_used
+                revision_evidence = exc.evidence
+                reason = exc.terminal_status
 
         attempt.stop_reason = reason
         persisted_budget = {
             **observation.budget_consumption,
             "model_calls_used": model_calls_used,
+            **revision_evidence,
         }
         record_query_attempt(
             attempt,
@@ -639,6 +857,51 @@ def _clean_constraints(values: list[str] | None) -> list[str]:
             str(value).strip() for value in (values or []) if str(value).strip()
         )
     )
+
+
+def _query_hash(query: str) -> str:
+    normalized = " ".join(str(query).split()).casefold()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _intent_term_key(value: str) -> str:
+    term = str(value).strip().casefold()
+    if len(term) > 4 and term.endswith("ies"):
+        return f"{term[:-3]}y"
+    if len(term) > 3 and term.endswith("s"):
+        return term[:-1]
+    return term
+
+
+def _validation_failure_status(error: ValueError) -> str:
+    message = str(error).casefold()
+    constraint_markers = (
+        "approved tickers",
+        "required user term",
+        "excluded user term",
+        "recency window",
+        "immutable research intent",
+    )
+    if any(marker in message for marker in constraint_markers):
+        return "constraint_preservation_blocked"
+    return "query_revision_blocked"
+
+
+def _revision_evidence(
+    *,
+    repair_count: int,
+    repair_status: str,
+    validation_status: str,
+    validation_error: str | None = None,
+) -> dict[str, Any]:
+    evidence: dict[str, Any] = {
+        "query_revision_repair_count": max(0, int(repair_count)),
+        "query_revision_repair_status": str(repair_status),
+        "query_revision_validation_status": str(validation_status),
+    }
+    if validation_error:
+        evidence["query_revision_validation_error"] = str(validation_error)[:240]
+    return evidence
 
 
 def _safe_error(exc: Exception) -> str:
