@@ -21,7 +21,7 @@ def setup_db(tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_structural_deduplication_blocks_matching_purpose_key():
+async def test_structural_deduplication_blocks_different_key_paraphrase():
     session = create_research_session("AI research", {})
     sid = session["session_id"]
 
@@ -45,14 +45,15 @@ async def test_structural_deduplication_blocks_matching_purpose_key():
     async def mock_llm_paraphrased_repeat(system: str, user: str) -> str:
         nonlocal calls
         calls += 1
-        # Paraphrased repeat with a NEW model ID "unc_depth_999" but matching kind and target
+        # The model changes the id, target, key, and wording. The semantic kind
+        # still identifies the already-answered information need.
         return json.dumps({
             "action": "ask",
             "uncertainty": {
                 "id": "unc_depth_999",
                 "kind": "depth_preference",
-                "target": "depth",
-                "purpose_key": "depth_preference:depth",
+                "target": "technical background coverage",
+                "purpose_key": "totally_new_model_key",
                 "question": "Should we include comprehensive technical background?",
                 "reason": "Filtering",
                 "expected_information_gain": 0.8,
@@ -67,7 +68,10 @@ async def test_structural_deduplication_blocks_matching_purpose_key():
         llm_call=mock_llm_paraphrased_repeat,
     )
 
-    # Initial proposal plus at most two replans, then proceed without a duplicate.
-    assert calls == 3
-    assert action.action_kind == PlannerActionKind.START_BUILD
-    assert "proceeding to build" in action.summary.lower()
+    # One bounded replan is allowed. Exhaustion is explicit and never invents a
+    # start_build decision on the model's behalf.
+    assert calls == 2
+    assert action.action_kind == PlannerActionKind.REPORT_BLOCKER
+    assert action.metrics["stop_reason"] == "duplicate_uncertainty"
+    assert action.metrics["event_type"] == "question_blocked_duplicate"
+    assert "duplicate question was blocked" in action.summary.lower()

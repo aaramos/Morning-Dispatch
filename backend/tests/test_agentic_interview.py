@@ -6,6 +6,7 @@ import json
 import pytest
 from backend.app.db.database import init_database
 from backend.app.db.research import list_agent_actions
+from backend.agents.research.types import ResearchBudgetLimits
 from backend.app.services.research_session import (
     start_research_session_service,
     submit_user_response_service,
@@ -77,6 +78,11 @@ async def test_user_response_attaches_directly_to_uncertainty_id():
     )
 
     assert res2["action"].action_kind == "start_build"
+    assert [item.action_kind for item in res2["actions"]] == [
+        "infer",
+        "start_build",
+    ]
+    assert res2["actions"][0].metrics["event_type"] == "question_answered"
 
 
 @pytest.mark.anyio
@@ -161,3 +167,146 @@ async def test_probe_executes_and_replans_without_user_turn(monkeypatch):
         "start_build",
     ]
     assert result["session"]["profile"]["probe_observations"]["web_search"]["result_count"] == 8
+
+
+@pytest.mark.anyio
+async def test_hard_user_constraints_survive_model_profile_patches():
+    calls = 0
+
+    async def mock_llm(system: str, user: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return json.dumps(
+                {
+                    "action": "infer",
+                    "profile_patch": {
+                        "must_have_terms": ["different"],
+                        "exclusions": [],
+                        "lookback_hours": 720,
+                        "depth": "technical",
+                    },
+                    "summary": "Inferred presentation depth.",
+                }
+            )
+        return json.dumps({"action": "start_build", "summary": "Ready."})
+
+    result = await start_research_session_service(
+        statement="Agent news",
+        profile_override={
+            "must_have_terms": ["agent"],
+            "exclusions": ["crypto"],
+            "lookback_hours": 24,
+        },
+        llm_call=mock_llm,
+    )
+
+    assert result["session"]["profile"]["must_have_terms"] == ["agent"]
+    assert result["session"]["profile"]["exclusions"] == ["crypto"]
+    assert result["session"]["profile"]["lookback_hours"] == 24
+    assert result["session"]["profile"]["depth"] == "technical"
+
+
+@pytest.mark.anyio
+async def test_action_budget_stops_autonomous_cycle_without_extra_model_call():
+    calls = 0
+
+    async def mock_llm(system: str, user: str) -> str:
+        nonlocal calls
+        calls += 1
+        return json.dumps(
+            {
+                "action": "infer",
+                "profile_patch": {"depth": "technical"},
+                "summary": "Inferred depth.",
+            }
+        )
+
+    result = await start_research_session_service(
+        statement="Agent news",
+        llm_call=mock_llm,
+        budget_limits=ResearchBudgetLimits(
+            max_actions=1,
+            max_planner_calls=4,
+            max_probe_actions=2,
+            max_model_calls=4,
+        ),
+    )
+
+    assert calls == 1
+    assert result["first_action"].action_kind == "report_blocker"
+    assert result["first_action"].metrics["stop_reason"] == "actions_budget_exhausted"
+    assert [item.action_kind for item in result["actions"]] == [
+        "infer",
+        "report_blocker",
+    ]
+
+
+@pytest.mark.anyio
+async def test_planner_budget_is_shared_across_autonomous_actions():
+    calls = 0
+
+    async def mock_llm(system: str, user: str) -> str:
+        nonlocal calls
+        calls += 1
+        return json.dumps(
+            {
+                "action": "infer",
+                "profile_patch": {f"inference_{calls}": True},
+                "summary": "Inferred a preference.",
+            }
+        )
+
+    result = await start_research_session_service(
+        statement="Agent news",
+        llm_call=mock_llm,
+        budget_limits=ResearchBudgetLimits(
+            max_actions=4,
+            max_planner_calls=1,
+            max_probe_actions=2,
+            max_model_calls=4,
+        ),
+    )
+
+    assert calls == 1
+    assert result["first_action"].metrics["stop_reason"] == "planner_calls_budget_exhausted"
+    assert result["first_action"].metrics["budget"]["planner_calls"] == 1
+
+
+@pytest.mark.anyio
+async def test_probe_budget_blocks_probe_execution(monkeypatch):
+    async def mock_llm(system: str, user: str) -> str:
+        return json.dumps(
+            {
+                "action": "probe_search",
+                "profile_patch": {
+                    "probe_source": "web_search",
+                    "probe_query": "agent benchmarks",
+                },
+                "summary": "Probe first.",
+            }
+        )
+
+    async def fail_if_called(session, action):
+        raise AssertionError("probe execution must not run after budget exhaustion")
+
+    monkeypatch.setattr(
+        "backend.app.services.research_session._execute_probe",
+        fail_if_called,
+    )
+    result = await start_research_session_service(
+        statement="Agent news",
+        profile_override={"source_selection": {"web_search": True}},
+        llm_call=mock_llm,
+        budget_limits=ResearchBudgetLimits(
+            max_actions=2,
+            max_planner_calls=2,
+            max_probe_actions=0,
+            max_model_calls=2,
+        ),
+    )
+
+    assert result["first_action"].action_kind == "report_blocker"
+    assert result["first_action"].metrics["stop_reason"] == (
+        "probe_actions_budget_exhausted"
+    )

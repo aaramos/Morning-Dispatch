@@ -49,3 +49,86 @@ async def test_resolved_uncertainty_is_never_reasked():
     uncs = list_uncertainties(session_id)
     assert len(uncs) == 1
     assert uncs[0].state.value == "answered"
+
+
+@pytest.mark.anyio
+async def test_contradiction_evidence_reopens_uncertainty_exactly_once():
+    async def ask_depth(system: str, user: str) -> str:
+        return json.dumps(
+            {
+                "action": "ask",
+                "uncertainty": {
+                    "kind": "depth_preference",
+                    "target": "initial report detail",
+                    "purpose_key": "model_key_one",
+                    "question": "Would you like a deep technical treatment?",
+                    "reason": "The answer changes evidence and output depth.",
+                    "expected_information_gain": 0.8,
+                },
+            }
+        )
+
+    first = await start_research_session_service(
+        "Research AI agents",
+        llm_call=ask_depth,
+    )
+    session_id = first["session"]["session_id"]
+    uncertainty_id = first["first_action"].uncertainty.id
+
+    async def ready(system: str, user: str) -> str:
+        return json.dumps({"action": "start_build", "summary": "Ready."})
+
+    await submit_user_response_service(
+        session_id,
+        "Keep it concise",
+        uncertainty_id,
+        llm_call=ready,
+    )
+
+    async def reask_after_revision(system: str, user: str) -> str:
+        assert "include full implementation detail instead" in user.lower()
+        return json.dumps(
+            {
+                "action": "ask",
+                "uncertainty": {
+                    "kind": "depth_preference",
+                    "target": "implementation coverage",
+                    "purpose_key": "renamed_model_key",
+                    "question": "How much implementation detail should the revision include?",
+                    "reason": "The explicit revision contradicts the prior depth answer.",
+                    "expected_information_gain": 0.9,
+                },
+            }
+        )
+
+    reopened = await submit_user_response_service(
+        session_id,
+        "Actually, include full implementation detail instead",
+        uncertainty_id,
+        llm_call=reask_after_revision,
+    )
+
+    assert reopened["action"].action_kind == "ask"
+    assert reopened["action"].uncertainty.id == uncertainty_id
+    evidence = reopened["session"]["profile"]["uncertainty_revisions"][uncertainty_id]
+    assert evidence == {
+        "reopen_count": 1,
+        "prior_answer": "Keep it concise",
+        "contradiction_evidence": (
+            "Actually, include full implementation detail instead"
+        ),
+    }
+
+    await submit_user_response_service(
+        session_id,
+        "Include code and architecture.",
+        uncertainty_id,
+        llm_call=ready,
+    )
+    with pytest.raises(ValueError, match="already been reopened once"):
+        await submit_user_response_service(
+            session_id,
+            "Actually make it concise again.",
+            uncertainty_id,
+            llm_call=ask_depth,
+        )

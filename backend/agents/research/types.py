@@ -36,6 +36,62 @@ class UncertaintyState(str, Enum):
     ANSWERED = "answered"
     REJECTED = "rejected"
     RESOLVED = "resolved"
+    REOPENED = "reopened"
+
+
+@dataclass(frozen=True)
+class ResearchBudgetLimits:
+    """Hard upper bounds for one autonomous research cycle."""
+
+    max_actions: int = 4
+    max_planner_calls: int = 4
+    max_probe_actions: int = 2
+    max_model_calls: int = 8
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "max_actions",
+            "max_planner_calls",
+            "max_probe_actions",
+            "max_model_calls",
+        ):
+            value = getattr(self, field_name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{field_name} must be a non-negative integer")
+
+
+@dataclass
+class ResearchExecutionBudget:
+    """Mutable counters shared across every planner turn in one cycle."""
+
+    limits: ResearchBudgetLimits = field(default_factory=ResearchBudgetLimits)
+    actions: int = 0
+    planner_calls: int = 0
+    probe_actions: int = 0
+    model_calls: int = 0
+
+    def consume(self, counter: str) -> bool:
+        limit_name = f"max_{counter}"
+        if not hasattr(self, counter) or not hasattr(self.limits, limit_name):
+            raise ValueError(f"Unknown research budget counter: {counter}")
+        used = int(getattr(self, counter))
+        limit = int(getattr(self.limits, limit_name))
+        if used >= limit:
+            return False
+        setattr(self, counter, used + 1)
+        return True
+
+    def snapshot(self) -> Dict[str, int]:
+        return {
+            "actions": self.actions,
+            "planner_calls": self.planner_calls,
+            "probe_actions": self.probe_actions,
+            "model_calls": self.model_calls,
+            "max_actions": self.limits.max_actions,
+            "max_planner_calls": self.limits.max_planner_calls,
+            "max_probe_actions": self.limits.max_probe_actions,
+            "max_model_calls": self.limits.max_model_calls,
+        }
 
 
 @dataclass

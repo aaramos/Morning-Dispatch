@@ -18,7 +18,17 @@ def setup_db(tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_interview_outage_returns_report_blocker():
+async def test_interview_outage_returns_report_blocker(monkeypatch):
+    from backend.app.services.model_routing import RouteResolution
+
+    monkeypatch.setattr(
+        "backend.app.services.model_routing.client_for_agent",
+        lambda *_args, **_kwargs: RouteResolution(
+            client=None,
+            route={"provider": "local", "model": None},
+            unavailable_reason="not configured",
+        ),
+    )
     res = await start_research_session_service(
         statement="Research AI models",
         llm_call=None,  # Missing model

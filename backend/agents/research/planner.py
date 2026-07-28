@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import uuid
 from dataclasses import asdict
@@ -15,6 +16,7 @@ from backend.agents.research.repair import attempt_structured_repair
 from backend.agents.research.types import (
     PlannerAction,
     PlannerActionKind,
+    ResearchExecutionBudget,
     ResearchUncertainty,
     StrategyDelta,
     UncertaintyKind,
@@ -31,6 +33,16 @@ logger = logging.getLogger(__name__)
 LLMCall = Callable[[str, str], Awaitable[str]]
 StructuralIdentity = tuple[str, str, str]
 _SAFE_COMPONENT_RE = re.compile(r"[^a-z0-9]+")
+_CANONICAL_UNCERTAINTY_PURPOSES: dict[UncertaintyKind, tuple[str, str]] = {
+    UncertaintyKind.SOURCE_QUALITY_PREFERENCE: (
+        "evidence_sources",
+        "source_quality_preference",
+    ),
+    UncertaintyKind.DEPTH_PREFERENCE: ("research_depth", "depth_preference"),
+    UncertaintyKind.SUBTOPIC_FOCUS: ("topic_scope", "subtopic_focus"),
+    UncertaintyKind.RECENCY_PREFERENCE: ("time_window", "recency_preference"),
+    UncertaintyKind.ENTITY_EXCLUSION: ("excluded_entities", "entity_exclusion"),
+}
 
 
 def new_id() -> str:
@@ -50,15 +62,19 @@ def _component(value: object, *, fallback: str) -> str:
 def canonical_uncertainty_identity(
     kind: UncertaintyKind | str,
     target: object,
-    purpose_key: object,
+    purpose_key: object = "",
 ) -> tuple[str, StructuralIdentity]:
-    kind_value = kind.value if isinstance(kind, UncertaintyKind) else str(kind)
-    normalized_kind = _component(kind_value, fallback="uncertainty")
-    normalized_target = _component(target, fallback="general")
-    normalized_purpose = _component(
-        purpose_key or f"{normalized_kind}:{normalized_target}",
-        fallback=f"{normalized_kind}_{normalized_target}",
-    )
+    """Return a server-owned semantic identity.
+
+    ``target`` and ``purpose_key`` remain accepted for API compatibility, but
+    neither model-controlled value is trusted as the identity. Each supported
+    uncertainty kind maps to one canonical information need. This prevents a
+    model from re-asking a paraphrase by merely changing its target or key.
+    """
+    del target, purpose_key
+    parsed_kind = kind if isinstance(kind, UncertaintyKind) else UncertaintyKind(str(kind))
+    normalized_kind = parsed_kind.value
+    normalized_target, normalized_purpose = _CANONICAL_UNCERTAINTY_PURPOSES[parsed_kind]
     identity = (normalized_kind, normalized_target, normalized_purpose)
     return f"unc_{normalized_kind}_{normalized_target}_{normalized_purpose}", identity
 
@@ -66,6 +82,8 @@ def canonical_uncertainty_identity(
 def _seen_identities(uncertainties: Iterable[ResearchUncertainty]) -> set[StructuralIdentity]:
     identities: set[StructuralIdentity] = set()
     for uncertainty in uncertainties:
+        if uncertainty.state == UncertaintyState.REOPENED:
+            continue
         _, identity = canonical_uncertainty_identity(
             uncertainty.kind,
             uncertainty.target,
@@ -73,6 +91,84 @@ def _seen_identities(uncertainties: Iterable[ResearchUncertainty]) -> set[Struct
         )
         identities.add(identity)
     return identities
+
+
+def _has_value(payload: Dict[str, Any], key: str) -> bool:
+    return key in payload and payload[key] not in (None, {}, [])
+
+
+def _validate_action_shape(
+    action_kind: PlannerActionKind,
+    payload: Dict[str, Any],
+    profile_patch: Dict[str, Any],
+) -> Optional[str]:
+    """Enforce the discriminated planner union before constructing an action."""
+    has_uncertainty = _has_value(payload, "uncertainty")
+    has_delta = _has_value(payload, "strategy_delta")
+    probe_source = str(profile_patch.get("probe_source") or "").strip()
+    probe_query = str(profile_patch.get("probe_query") or "").strip()
+    has_probe_fields = "probe_source" in profile_patch or "probe_query" in profile_patch
+
+    if action_kind == PlannerActionKind.ASK:
+        if not has_uncertainty:
+            return "Action 'ask' requires an 'uncertainty' object"
+        if has_delta or has_probe_fields:
+            return "Action 'ask' cannot include strategy_delta or probe fields"
+    elif action_kind == PlannerActionKind.PROBE_SEARCH:
+        if has_uncertainty or has_delta:
+            return "Action 'probe_search' cannot include uncertainty or strategy_delta"
+        if not probe_source or not probe_query:
+            return "Action 'probe_search' requires probe_source and probe_query"
+    elif action_kind == PlannerActionKind.REVISE_STRATEGY:
+        if has_uncertainty or not has_delta or has_probe_fields:
+            return "Action 'revise_strategy' requires only a strategy_delta"
+    elif action_kind == PlannerActionKind.INFER:
+        if has_uncertainty or has_delta or has_probe_fields:
+            return "Action 'infer' cannot include uncertainty, strategy_delta, or probe fields"
+        if not profile_patch:
+            return "Action 'infer' requires a non-empty profile_patch"
+    elif action_kind in {
+        PlannerActionKind.START_BUILD,
+        PlannerActionKind.REPORT_BLOCKER,
+    }:
+        if has_uncertainty or has_delta or profile_patch:
+            return f"Action '{action_kind.value}' cannot include action-specific payloads"
+    return None
+
+
+def _validate_strategy_delta(raw_delta: Dict[str, Any]) -> Optional[str]:
+    list_fields = ("add_keywords", "remove_keywords")
+    for field_name in list_fields:
+        value = raw_delta.get(field_name, [])
+        if not isinstance(value, list) or any(
+            not isinstance(item, str) or not item.strip() for item in value
+        ):
+            return f"strategy_delta.{field_name} must be a list of non-empty strings"
+    adjustments = raw_delta.get("adjust_sources", {})
+    if not isinstance(adjustments, dict) or any(
+        not isinstance(key, str)
+        or not key.strip()
+        or not isinstance(value, bool)
+        for key, value in adjustments.items()
+    ):
+        return "strategy_delta.adjust_sources must map source names to booleans"
+    weights = raw_delta.get("weight_adjustments", {})
+    if not isinstance(weights, dict):
+        return "strategy_delta.weight_adjustments must be an object"
+    for key, value in weights.items():
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or not 0.0 <= float(value) <= 1.0
+        ):
+            return "strategy_delta weights must be finite numbers between 0 and 1"
+    reasoning = raw_delta.get("reasoning", "")
+    if reasoning is not None and not isinstance(reasoning, str):
+        return "strategy_delta.reasoning must be a string"
+    return None
 
 
 def validate_planner_payload(
@@ -93,11 +189,14 @@ def validate_planner_payload(
     profile_patch = payload.get("profile_patch") or {}
     if not isinstance(profile_patch, dict):
         return None, "profile_patch must be an object"
+    shape_error = _validate_action_shape(action_kind, payload, profile_patch)
+    if shape_error:
+        return None, shape_error
 
     uncertainty: Optional[ResearchUncertainty] = None
     if action_kind == PlannerActionKind.ASK:
         unc_dict = payload.get("uncertainty")
-        if not isinstance(unc_dict, dict):
+        if not isinstance(unc_dict, dict):  # guarded by the union validator
             return None, "Action 'ask' requires an 'uncertainty' object"
 
         try:
@@ -106,9 +205,6 @@ def validate_planner_payload(
             return None, f"Invalid uncertainty kind: {unc_dict.get('kind')}"
 
         target = str(unc_dict.get("target") or "").strip()
-        purpose_key = str(
-            unc_dict.get("purpose_key") or f"{unc_kind.value}:{target}"
-        ).strip()
         question = str(unc_dict.get("question") or "").strip()
         reason = str(unc_dict.get("reason") or "").strip()
         if not target or not question or not reason:
@@ -117,7 +213,7 @@ def validate_planner_payload(
         canonical_id, identity = canonical_uncertainty_identity(
             unc_kind,
             target,
-            purpose_key,
+            unc_dict.get("purpose_key"),
         )
         if canonical_id in (resolved_ids or set()) or identity in (seen_identities or set()):
             return None, (
@@ -144,15 +240,21 @@ def validate_planner_payload(
         )
 
     delta: Optional[StrategyDelta] = None
-    if payload.get("strategy_delta") is not None:
+    if _has_value(payload, "strategy_delta"):
         raw_delta = payload["strategy_delta"]
         if not isinstance(raw_delta, dict):
             return None, "strategy_delta must be an object"
+        delta_error = _validate_strategy_delta(raw_delta)
+        if delta_error:
+            return None, delta_error
         delta = StrategyDelta(
-            add_keywords=list(raw_delta.get("add_keywords") or []),
-            remove_keywords=list(raw_delta.get("remove_keywords") or []),
+            add_keywords=[item.strip() for item in raw_delta.get("add_keywords") or []],
+            remove_keywords=[item.strip() for item in raw_delta.get("remove_keywords") or []],
             adjust_sources=dict(raw_delta.get("adjust_sources") or {}),
-            weight_adjustments=dict(raw_delta.get("weight_adjustments") or {}),
+            weight_adjustments={
+                key: float(value)
+                for key, value in (raw_delta.get("weight_adjustments") or {}).items()
+            },
             reasoning=str(raw_delta.get("reasoning") or ""),
         )
 
@@ -191,6 +293,31 @@ def _safe_blocker_summary(kind: str) -> str:
         "invalid_output": "The refinement model returned an invalid plan twice. Resume after checking the model configuration.",
     }
     return messages[kind]
+
+
+def _budget_blocker(
+    *,
+    session_id: str,
+    budget: ResearchExecutionBudget,
+    counter: str,
+    metrics: Dict[str, Any],
+) -> PlannerAction:
+    action = PlannerAction(
+        id=new_id(),
+        session_id=session_id,
+        action_kind=PlannerActionKind.REPORT_BLOCKER,
+        metrics={
+            **metrics,
+            "stop_reason": f"{counter}_budget_exhausted",
+            "budget": budget.snapshot(),
+        },
+        summary=(
+            "The research planner reached its configured "
+            f"{counter.replace('_', ' ')} budget. Review its activity and resume."
+        ),
+    )
+    record_agent_action(session_id, action)
+    return action
 
 
 async def _production_llm_call(
@@ -252,6 +379,7 @@ async def _parse_with_one_repair(
     resolved_ids: set[str],
     seen: set[StructuralIdentity],
     metrics: Dict[str, Any],
+    budget: ResearchExecutionBudget,
 ) -> tuple[Optional[PlannerAction], Optional[str]]:
     try:
         payload = json.loads(raw_response)
@@ -269,6 +397,8 @@ async def _parse_with_one_repair(
                 return action, error
 
     logger.warning("Planner payload invalid; performing one structured repair: %s", error)
+    if not budget.consume("model_calls"):
+        return None, "model_calls_budget_exhausted"
     metrics["repairs"] = int(metrics.get("repairs", 0)) + 1
     metrics["model_calls"] = int(metrics.get("model_calls", 0)) + 1
     repaired = await attempt_structured_repair(raw_response, error, llm_call)
@@ -284,15 +414,29 @@ async def plan_next_action(
     profile: Dict[str, Any],
     resolved_uncertainty_ids: List[str],
     llm_call: Optional[LLMCall] = None,
+    budget: Optional[ResearchExecutionBudget] = None,
 ) -> PlannerAction:
-    """Plan one action with one repair and at most two duplicate replans."""
+    """Plan one action with one repair and one bounded duplicate replan."""
+    budget = budget or ResearchExecutionBudget()
+    metrics: Dict[str, Any] = {"model_calls": 0, "repairs": 0, "duplicate_replans": 0}
+    if not budget.consume("planner_calls"):
+        return _budget_blocker(
+            session_id=session_id,
+            budget=budget,
+            counter="planner_calls",
+            metrics=metrics,
+        )
+
     persisted = list_uncertainties(session_id)
     seen = _seen_identities(persisted)
     resolved_ids = {
         *resolved_uncertainty_ids,
-        *(uncertainty.id for uncertainty in persisted),
+        *(
+            uncertainty.id
+            for uncertainty in persisted
+            if uncertainty.state != UncertaintyState.REOPENED
+        ),
     }
-    metrics: Dict[str, Any] = {"model_calls": 0, "repairs": 0, "duplicate_replans": 0}
 
     if llm_call is None:
         llm_call, unavailable_summary = await _production_llm_call(metrics)
@@ -301,7 +445,7 @@ async def plan_next_action(
                 id=new_id(),
                 session_id=session_id,
                 action_kind=PlannerActionKind.REPORT_BLOCKER,
-                metrics=metrics,
+                metrics={**metrics, "budget": budget.snapshot()},
                 summary=unavailable_summary or _safe_blocker_summary("unavailable"),
             )
             record_agent_action(session_id, action)
@@ -311,8 +455,16 @@ async def plan_next_action(
     action: Optional[PlannerAction] = None
     error: Optional[str] = None
 
-    for duplicate_attempt in range(3):
+    for duplicate_attempt in range(2):
         try:
+            if not budget.consume("model_calls"):
+                action = _budget_blocker(
+                    session_id=session_id,
+                    budget=budget,
+                    counter="model_calls",
+                    metrics=metrics,
+                )
+                return action
             metrics["model_calls"] = int(metrics.get("model_calls", 0)) + 1
             raw_response = await llm_call(PLANNER_SYSTEM_PROMPT, prompt)
             action, error = await _parse_with_one_repair(
@@ -322,6 +474,7 @@ async def plan_next_action(
                 resolved_ids=resolved_ids,
                 seen=seen,
                 metrics=metrics,
+                budget=budget,
             )
         except Exception:
             logger.exception("Refinement model request failed")
@@ -332,12 +485,13 @@ async def plan_next_action(
             break
         if not (error or "").startswith("duplicate_uncertainty:"):
             break
-        if duplicate_attempt >= 2:
+        if duplicate_attempt >= 1:
             break
         metrics["duplicate_replans"] = int(metrics["duplicate_replans"]) + 1
         prompt += (
             "\n\nThe previous proposed question duplicated an uncertainty already handled "
-            f"({error}). Choose a different high-value action or proceed to probe_search/start_build."
+            f"({error}). Replan once with a genuinely different action. Do not rename or "
+            "paraphrase the same uncertainty."
         )
 
     if action is None:
@@ -345,9 +499,25 @@ async def plan_next_action(
             action = PlannerAction(
                 id=new_id(),
                 session_id=session_id,
-                action_kind=PlannerActionKind.START_BUILD,
-                summary="No new material uncertainty remains; proceeding to build.",
+                action_kind=PlannerActionKind.REPORT_BLOCKER,
+                metrics={
+                    "stop_reason": "duplicate_uncertainty",
+                    "blocked_identity": error.removeprefix("duplicate_uncertainty:"),
+                    "event_type": "question_blocked_duplicate",
+                },
+                summary=(
+                    "The planner repeated an uncertainty that was already handled. "
+                    "The duplicate question was blocked; resume to replan."
+                ),
             )
+        elif error == "model_calls_budget_exhausted":
+            action = _budget_blocker(
+                session_id=session_id,
+                budget=budget,
+                counter="model_calls",
+                metrics=metrics,
+            )
+            return action
         else:
             action = PlannerAction(
                 id=new_id(),
@@ -358,7 +528,11 @@ async def plan_next_action(
                 ),
             )
 
-    action.metrics = {**metrics, **action.metrics}
+    action.metrics = {
+        **metrics,
+        **action.metrics,
+        "budget": budget.snapshot(),
+    }
     if action.uncertainty is not None:
         save_uncertainty(session_id, action.uncertainty)
     record_agent_action(session_id, action)

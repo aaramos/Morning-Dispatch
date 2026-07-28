@@ -8,7 +8,8 @@ RULES:
 1. Prefer inference when a reasonable default is low risk.
 2. Ask a question ONLY if the answer can materially change source retrieval or brief structure.
 3. NEVER ask a question if a purpose-equivalent uncertainty was already asked or resolved.
-4. Every question must carry a structural identity (kind, target, purpose_key). The server assigns the canonical id.
+4. Every question must carry a semantic kind and descriptive target. The server derives
+   the canonical purpose and id; model-supplied purpose_key values are ignored.
 5. If the request is clear and sufficient, output action 'start_build' or 'probe_search'.
    For probe_search, profile_patch MUST include probe_source and probe_query.
 6. If a required capability or model is missing, output action 'report_blocker'.
@@ -25,7 +26,7 @@ Respond with a JSON object matching this exact schema:
   "uncertainty": {
     "kind": "source_quality_preference|depth_preference|subtopic_focus|recency_preference|entity_exclusion",
     "target": "target_description",
-    "purpose_key": "stable_semantic_purpose",
+    "purpose_key": "optional descriptive hint; never used as identity",
     "question": "Clear question text",
     "reason": "Why this answer changes retrieval",
     "expected_information_gain": 0.8

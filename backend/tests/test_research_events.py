@@ -6,7 +6,13 @@ import json
 
 import pytest
 
-from backend.agents.research.types import PlannerAction, PlannerActionKind
+from backend.agents.research.types import (
+    PlannerAction,
+    PlannerActionKind,
+    ResearchUncertainty,
+    UncertaintyKind,
+    UncertaintyState,
+)
 from backend.app.services.research_events import format_sse_message, sanitize_research_event
 from backend.app.services.research_stream import stream_research_action_events
 
@@ -99,3 +105,66 @@ async def test_autonomous_action_sequence_is_streamed_in_order():
         "build_started",
         "done",
     ]
+
+
+@pytest.mark.anyio
+async def test_answer_and_blocked_duplicate_events_are_projected():
+    uncertainty = ResearchUncertainty(
+        id="unc_depth",
+        kind=UncertaintyKind.DEPTH_PREFERENCE,
+        target="research depth",
+        purpose_key="depth_preference",
+        question="How deep should the report go?",
+        reason="The answer changes output depth.",
+        expected_information_gain=0.8,
+        state=UncertaintyState.ANSWERED,
+        answer="Technical",
+    )
+    actions = [
+        PlannerAction(
+            id="answer-1",
+            session_id="session_1",
+            action_kind=PlannerActionKind.INFER,
+            uncertainty=uncertainty,
+            metrics={"event_type": "question_answered"},
+            summary="Answer attached.",
+        ),
+        PlannerAction(
+            id="duplicate-1",
+            session_id="session_1",
+            action_kind=PlannerActionKind.REPORT_BLOCKER,
+            metrics={
+                "event_type": "question_blocked_duplicate",
+                "stop_reason": "duplicate_uncertainty",
+                "blocked_identity": (
+                    "depth_preference:research_depth:depth_preference"
+                ),
+            },
+            summary="Duplicate blocked.",
+        ),
+    ]
+
+    frames = [
+        frame
+        async for frame in stream_research_action_events(
+            session={
+                "session_id": "session_1",
+                "status": "blocked",
+                "profile": {},
+            },
+            action=actions[-1],
+            actions=actions,
+        )
+    ]
+    payloads = [
+        json.loads(frame.removeprefix("data: ").strip())
+        for frame in frames
+    ]
+
+    assert [payload["event"] for payload in payloads] == [
+        "question_answered",
+        "question_blocked_duplicate",
+        "done",
+    ]
+    assert payloads[0]["uncertainty_id"] == "unc_depth"
+    assert payloads[1]["purpose_key"] == "depth_preference"

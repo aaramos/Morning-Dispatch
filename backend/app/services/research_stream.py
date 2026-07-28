@@ -51,7 +51,36 @@ async def stream_research_action_events(
             "summary": action_payload.get("summary"),
             "status": session.get("status"),
         }
-        if action_kind == PlannerActionKind.REPORT_BLOCKER.value:
+        metrics = action_payload.get("metrics")
+        metrics = metrics if isinstance(metrics, dict) else {}
+        event_type = str(metrics.get("event_type") or "")
+        if event_type == "question_answered" and isinstance(uncertainty, dict):
+            yield format_sse_message(
+                "question_answered",
+                session_id,
+                {
+                    **common,
+                    "uncertainty_id": uncertainty.get("id"),
+                    "kind": uncertainty.get("kind"),
+                    "target": uncertainty.get("target"),
+                    "purpose_key": uncertainty.get("purpose_key"),
+                },
+            )
+        elif event_type == "question_blocked_duplicate":
+            blocked_identity = str(metrics.get("blocked_identity") or "")
+            identity_parts = blocked_identity.split(":", 2)
+            yield format_sse_message(
+                "question_blocked_duplicate",
+                session_id,
+                {
+                    **common,
+                    "kind": identity_parts[0] if len(identity_parts) > 0 else None,
+                    "target": identity_parts[1] if len(identity_parts) > 1 else None,
+                    "purpose_key": identity_parts[2] if len(identity_parts) > 2 else None,
+                    "reason": "A purpose-equivalent question was already handled.",
+                },
+            )
+        elif action_kind == PlannerActionKind.REPORT_BLOCKER.value:
             yield format_sse_message("blocker", session_id, common)
         elif action_kind == PlannerActionKind.ASK.value and isinstance(uncertainty, dict):
             question_data = {

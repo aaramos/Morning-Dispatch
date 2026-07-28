@@ -76,8 +76,11 @@ async def test_ambiguous_request_returns_structural_ask():
 
     assert action.action_kind == PlannerActionKind.ASK
     assert action.uncertainty is not None
-    assert action.uncertainty.id.startswith("unc_depth_preference_depth_")
-    assert action.uncertainty.purpose_key == "depth_preference_depth"
+    assert action.uncertainty.id == (
+        "unc_depth_preference_research_depth_depth_preference"
+    )
+    assert action.uncertainty.target == "depth"
+    assert action.uncertainty.purpose_key == "depth_preference"
     assert action.uncertainty.kind == UncertaintyKind.DEPTH_PREFERENCE
 
 
@@ -96,7 +99,65 @@ def test_already_resolved_uncertainty_rejected():
 
     action, err = validate_planner_payload(
         payload,
-        seen_identities={("depth_preference", "depth", "depth_preference_depth")},
+        seen_identities={
+            ("depth_preference", "research_depth", "depth_preference")
+        },
     )
     assert action is None
     assert err.startswith("duplicate_uncertainty:")
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (
+            {
+                "action": "start_build",
+                "uncertainty": {
+                    "kind": "depth_preference",
+                    "target": "depth",
+                    "question": "Deep dive?",
+                    "reason": "Changes output depth.",
+                    "expected_information_gain": 0.8,
+                },
+            },
+            "cannot include action-specific payloads",
+        ),
+        (
+            {
+                "action": "probe_search",
+                "profile_patch": {"probe_source": "web_search"},
+            },
+            "requires probe_source and probe_query",
+        ),
+        (
+            {"action": "revise_strategy", "profile_patch": {}},
+            "requires only a strategy_delta",
+        ),
+        (
+            {"action": "infer", "profile_patch": {}},
+            "requires a non-empty profile_patch",
+        ),
+    ],
+)
+def test_action_kind_payloads_are_a_strict_discriminated_union(payload, message):
+    action, error = validate_planner_payload(payload)
+
+    assert action is None
+    assert message in str(error)
+
+
+def test_strategy_delta_types_and_weights_are_validated():
+    action, error = validate_planner_payload(
+        {
+            "action": "revise_strategy",
+            "strategy_delta": {
+                "add_keywords": ["agents"],
+                "adjust_sources": {"web_search": "yes"},
+                "weight_adjustments": {"web_search": 1.5},
+            },
+        }
+    )
+
+    assert action is None
+    assert "map source names to booleans" in str(error)

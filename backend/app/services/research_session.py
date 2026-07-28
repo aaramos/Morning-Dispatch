@@ -18,6 +18,8 @@ from backend.agents.research.types import (
     ChangeAuthority,
     PlannerAction,
     PlannerActionKind,
+    ResearchBudgetLimits,
+    ResearchExecutionBudget,
     SearchStrategyVersion,
     UncertaintyState,
 )
@@ -36,7 +38,6 @@ from backend.app.db.topics import get_topic_profile
 logger = logging.getLogger(__name__)
 
 LLMCall = Callable[[str, str], Awaitable[str]]
-_MAX_AUTONOMOUS_ACTIONS = 4
 _PROTECTED_PROFILE_KEYS = {
     "must_have_terms",
     "must_have_aliases",
@@ -95,11 +96,21 @@ def _response(
     }
 
 
-def _runtime_blocker(session_id: str, summary: str) -> PlannerAction:
+def _runtime_blocker(
+    session_id: str,
+    summary: str,
+    *,
+    stop_reason: str = "runtime_error",
+    budget: Optional[ResearchExecutionBudget] = None,
+) -> PlannerAction:
     action = PlannerAction(
         id=new_id(),
         session_id=session_id,
         action_kind=PlannerActionKind.REPORT_BLOCKER,
+        metrics={
+            "stop_reason": stop_reason,
+            **({"budget": budget.snapshot()} if budget else {}),
+        },
         summary=summary,
     )
     record_agent_action(session_id, action)
@@ -224,15 +235,17 @@ async def _run_autonomous_cycle(
     *,
     session: Dict[str, Any],
     llm_call: Optional[LLMCall],
+    budget: ResearchExecutionBudget,
 ) -> tuple[Dict[str, Any], PlannerAction, list[PlannerAction]]:
     actions: list[PlannerAction] = []
-    for _ in range(_MAX_AUTONOMOUS_ACTIONS):
+    while budget.consume("actions"):
         action = await plan_next_action(
             session_id=session["session_id"],
             statement=session["statement"],
             profile=session["profile"],
             resolved_uncertainty_ids=[],
             llm_call=llm_call,
+            budget=budget,
         )
         actions.append(action)
         profile = _merge_profile_patch(session["profile"], action.profile_patch)
@@ -240,12 +253,28 @@ async def _run_autonomous_cycle(
             if action.action_kind == PlannerActionKind.REVISE_STRATEGY:
                 profile = _apply_strategy_action({**session, "profile": profile}, action)
             elif action.action_kind == PlannerActionKind.PROBE_SEARCH:
-                profile = await _execute_probe({**session, "profile": profile}, action)
+                if not budget.consume("probe_actions"):
+                    profile.pop("probe_source", None)
+                    profile.pop("probe_query", None)
+                    action = _runtime_blocker(
+                        session["session_id"],
+                        (
+                            "The research planner reached its configured search probe "
+                            "budget. Review its activity and resume."
+                        ),
+                        stop_reason="probe_actions_budget_exhausted",
+                        budget=budget,
+                    )
+                    actions.append(action)
+                else:
+                    profile = await _execute_probe({**session, "profile": profile}, action)
         except Exception:
             logger.exception("Agentic research action could not be executed")
             action = _runtime_blocker(
                 session["session_id"],
                 "The research agent could not execute its planned action. Check source and model health, then resume.",
+                stop_reason="action_execution_failed",
+                budget=budget,
             )
             actions.append(action)
 
@@ -264,6 +293,8 @@ async def _run_autonomous_cycle(
     action = _runtime_blocker(
         session["session_id"],
         "The research agent reached its autonomous action limit. Review its activity and resume the session.",
+        stop_reason="actions_budget_exhausted",
+        budget=budget,
     )
     actions.append(action)
     session = update_research_session(session["session_id"], status="blocked") or session
@@ -275,10 +306,20 @@ async def start_research_session_service(
     profile_override: Optional[Dict[str, Any]] = None,
     topic_id: Optional[str] = None,
     llm_call: Optional[LLMCall] = None,
+    budget_limits: Optional[ResearchBudgetLimits] = None,
 ) -> Dict[str, Any]:
     """Create a version-pinned session and evaluate exactly one first action."""
     profile = dict(profile_override or {})
     profile.setdefault("statement", statement)
+    explicit_fields = {
+        str(field)
+        for field in profile.get("_explicit_user_fields", [])
+        if isinstance(field, str)
+    }
+    explicit_fields.update(
+        key for key in _PROTECTED_PROFILE_KEYS if key in profile
+    )
+    profile["_explicit_user_fields"] = sorted(explicit_fields)
     if topic_id:
         topic = get_topic_profile(topic_id)
         if topic and isinstance(topic.get("profile"), dict):
@@ -312,6 +353,7 @@ async def start_research_session_service(
     session, action, actions = await _run_autonomous_cycle(
         session=session,
         llm_call=llm_call,
+        budget=ResearchExecutionBudget(budget_limits or ResearchBudgetLimits()),
     )
     return _response(session, action, first=True, actions=actions)
 
@@ -321,6 +363,7 @@ async def submit_user_response_service(
     user_text: str,
     uncertainty_id: Optional[str] = None,
     llm_call: Optional[LLMCall] = None,
+    budget_limits: Optional[ResearchBudgetLimits] = None,
 ) -> Dict[str, Any]:
     """Attach an answer to one structural uncertainty, then plan one next action."""
     session = get_research_session(session_id)
@@ -338,21 +381,61 @@ async def submit_user_response_service(
     if uncertainty_id is None and len(open_uncertainties) == 1:
         uncertainty_id = open_uncertainties[0].id
 
+    answer_action: Optional[PlannerAction] = None
     if uncertainty_id:
         target = next(
-            (uncertainty for uncertainty in open_uncertainties if uncertainty.id == uncertainty_id),
+            (uncertainty for uncertainty in uncertainties if uncertainty.id == uncertainty_id),
             None,
         )
         if target is None:
-            raise ValueError("The referenced uncertainty is not open.")
-        target.answer = user_text.strip()
-        target.state = UncertaintyState.ANSWERED
-        save_uncertainty(session_id, target)
-        profile = dict(session["profile"])
-        answers = dict(profile.get("uncertainty_answers") or {})
-        answers[target.purpose_key] = target.answer
-        profile["uncertainty_answers"] = answers
-        session = update_research_session(session_id, profile=profile, status="active") or session
+            raise ValueError("The referenced uncertainty does not exist.")
+        if target.state in {UncertaintyState.ANSWERED, UncertaintyState.RESOLVED}:
+            evidence = user_text.strip()
+            if not evidence or evidence.casefold() == str(target.answer or "").strip().casefold():
+                raise ValueError(
+                    "Reopening a resolved uncertainty requires contradictory revision evidence."
+                )
+            profile = dict(session["profile"])
+            revisions = dict(profile.get("uncertainty_revisions") or {})
+            prior_revision = dict(revisions.get(target.id) or {})
+            if int(prior_revision.get("reopen_count") or 0) >= 1:
+                raise ValueError("The uncertainty has already been reopened once.")
+            revisions[target.id] = {
+                "reopen_count": 1,
+                "prior_answer": target.answer,
+                "contradiction_evidence": evidence,
+            }
+            profile["uncertainty_revisions"] = revisions
+            target.state = UncertaintyState.REOPENED
+            save_uncertainty(session_id, target)
+            session = (
+                update_research_session(
+                    session_id,
+                    profile=profile,
+                    status="active",
+                )
+                or session
+            )
+        elif target.state in {UncertaintyState.OPEN, UncertaintyState.REOPENED}:
+            target.answer = user_text.strip()
+            target.state = UncertaintyState.ANSWERED
+            save_uncertainty(session_id, target)
+            profile = dict(session["profile"])
+            answers = dict(profile.get("uncertainty_answers") or {})
+            answers[target.purpose_key] = target.answer
+            profile["uncertainty_answers"] = answers
+            session = update_research_session(session_id, profile=profile, status="active") or session
+            answer_action = PlannerAction(
+                id=new_id(),
+                session_id=session_id,
+                action_kind=PlannerActionKind.INFER,
+                uncertainty=target,
+                metrics={"event_type": "question_answered"},
+                summary="The answer was attached to its research uncertainty.",
+            )
+            record_agent_action(session_id, answer_action)
+        else:
+            raise ValueError("The referenced uncertainty cannot be answered.")
     elif user_text.strip():
         profile = dict(session["profile"])
         notes = list(profile.get("user_notes") or [])
@@ -363,7 +446,10 @@ async def submit_user_response_service(
     session, action, actions = await _run_autonomous_cycle(
         session=session,
         llm_call=llm_call,
+        budget=ResearchExecutionBudget(budget_limits or ResearchBudgetLimits()),
     )
+    if answer_action is not None:
+        actions.insert(0, answer_action)
     return _response(session, action, first=False, actions=actions)
 
 
@@ -371,6 +457,7 @@ async def resume_research_session_service(
     session_id: str,
     *,
     llm_call: Optional[LLMCall] = None,
+    budget_limits: Optional[ResearchBudgetLimits] = None,
 ) -> Dict[str, Any]:
     session = get_research_session(session_id)
     if not session:
@@ -379,6 +466,7 @@ async def resume_research_session_service(
     session, action, actions = await _run_autonomous_cycle(
         session=session,
         llm_call=llm_call,
+        budget=ResearchExecutionBudget(budget_limits or ResearchBudgetLimits()),
     )
     return _response(session, action, first=False, actions=actions)
 
