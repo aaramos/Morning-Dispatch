@@ -33,6 +33,10 @@ from backend.agents.discovery.runner import (
     evaluate_post_fetch_topic_relevance,
 )
 from backend.agents.digestor.base import NormalizedPayload
+from backend.agents.inference_contract import (
+    RequiredInferenceError,
+    required_timeout,
+)
 from backend.app.services import brief_settings, email_delivery, model_routing
 from backend.app.services.source_window import (  # noqa: F401 — re-exported for tests/adapters
     _DATE_METADATA_KEYS,
@@ -694,6 +698,8 @@ async def _run_exploration(
             )
     database.update_exploration_status(exploration_id, status="running")
     progress = _initial_progress(merged_selection)
+    if is_agentic_v2:
+        _ensure_required_inference_progress(progress)
     prior_progress = existing_exploration.get("progress") if existing_exploration else {}
     queue_action = ""
     if isinstance(prior_progress, dict):
@@ -1276,6 +1282,19 @@ async def _run_exploration(
                 ),
             },
         }
+    except RequiredInferenceError as exc:
+        logger.warning(
+            "Agentic V2 exploration %s blocked at required %s inference (%s)",
+            exploration_id,
+            exc.stage,
+            exc.code,
+        )
+        await _persist_required_inference_blocker(
+            exploration_id,
+            progress,
+            exc,
+        )
+        raise
     except Exception as exc:  # pragma: no cover - important path for production reliability.
         logger.exception(
             "Exploration %s failed for topic profile %s",
@@ -1294,6 +1313,71 @@ async def _run_exploration(
         if pipeline_budget_token is not None:
             reset_model_call_budget(pipeline_budget_token)
         _discard_progress_persist_state(exploration_id)
+
+
+def _ensure_required_inference_progress(
+    progress: dict[str, Any],
+) -> dict[str, Any]:
+    existing = progress.get("agentic_inference")
+    if isinstance(existing, dict):
+        return existing
+    state = {
+        "status": "running",
+        "required_stages": [
+            "librarian",
+            "source_audit",
+            "editorial",
+            "critic",
+        ],
+        "completed_stages": [],
+        "semantic_fallback_count": 0,
+        "blocker_count": 0,
+    }
+    progress["agentic_inference"] = state
+    return state
+
+
+async def _persist_required_inference_blocker(
+    exploration_id: str,
+    progress: dict[str, Any],
+    error: RequiredInferenceError,
+) -> None:
+    """Persist the safe blocker that build-event streams expose to clients."""
+    _set_pipeline_stage(progress, "done", "failed")
+    required_progress = _ensure_required_inference_progress(progress)
+    required_progress.update(
+        {
+            "status": "blocked",
+            "blocker_count": int(required_progress.get("blocker_count") or 0)
+            + 1,
+            "semantic_fallback_count": 0,
+        }
+    )
+    progress["agentic_blocker"] = error.to_progress()
+    progress["error"] = str(error)
+    await _persist_progress_async(exploration_id, progress, flush=True)
+    database.update_exploration_status(
+        exploration_id,
+        status="failed",
+    )
+
+
+def _mark_required_inference_complete(
+    progress: dict[str, Any],
+    stage: str,
+) -> None:
+    state = _ensure_required_inference_progress(progress)
+    completed = [
+        str(item)
+        for item in state.get("completed_stages", [])
+        if str(item)
+    ]
+    if stage not in completed:
+        completed.append(stage)
+    state["completed_stages"] = completed
+    state["semantic_fallback_count"] = 0
+    if set(completed) >= set(state["required_stages"]):
+        state["status"] = "complete"
 
 
 def _apply_model_health_to_progress(progress: dict[str, Any], stats: dict[str, Any]) -> None:
@@ -2383,12 +2467,17 @@ async def _run_digest_core(
         items=fetched_articles,
         model_override=brief_model,
     ).client
-    enriched_articles = await enrich_articles(
-        fetched_articles,
-        model_max_items=0,
+    enrichment_kwargs: dict[str, Any] = {
+        "model_max_items": 0,
         # V2 translates only the early-ranked survivors below. V1 retains its
         # existing pre-rank translation behavior.
-        translation_client=None if agentic_v2 else translation_client,
+        "translation_client": None if agentic_v2 else translation_client,
+    }
+    if agentic_v2:
+        enrichment_kwargs["defer_foreign_translation"] = True
+    enriched_articles = await enrich_articles(
+        fetched_articles,
+        **enrichment_kwargs,
     )
     enriched_articles = database.apply_feedback_to_candidates(profile.topic_id, enriched_articles)
     ranked_articles = prepare_issue_articles(digest, enriched_articles)
@@ -2435,6 +2524,7 @@ async def _run_digest_core(
     refinement_kwargs: dict[str, Any] = {}
     if agentic_v2:
         refinement_kwargs["batch_size"] = 6
+        refinement_kwargs["required_inference"] = True
     try:
         article_results = await asyncio.wait_for(
             refine_ranked_articles_with_model(
@@ -2453,6 +2543,8 @@ async def _run_digest_core(
             timeout=refine_timeout,
         )
     except (TimeoutError, asyncio.TimeoutError):
+        if agentic_v2:
+            raise required_timeout("librarian")
         logger.warning(
             "Rank-stage model refinement exceeded %ss; proceeding with the "
             "deterministically-enriched articles so the build cannot jam the queue.",
@@ -2460,6 +2552,8 @@ async def _run_digest_core(
         )
         article_results = list(ranked_articles)
         progress["built_with_issues"] = True
+    if agentic_v2:
+        _mark_required_inference_complete(progress, "librarian")
     _set_pipeline_stage(progress, "audit", "running")
     progress["source_audit"] = {
         "status": "running",
@@ -2472,6 +2566,9 @@ async def _run_digest_core(
         items=article_results,
         model_override=brief_model,
     ).client
+    audit_kwargs: dict[str, Any] = {}
+    if agentic_v2:
+        audit_kwargs["required_inference"] = True
     article_results, audit_decisions, audit_summary = await apply_source_audit(
         profile,
         article_results,
@@ -2480,7 +2577,10 @@ async def _run_digest_core(
         inference_run_id=inference_run_id,
         max_candidates=pipeline_limits["source_audit_candidates"],
         low_yield=low_yield,
+        **audit_kwargs,
     )
+    if agentic_v2:
+        _mark_required_inference_complete(progress, "source_audit")
     after_audit = list(article_results)
     progress["source_audit"] = audit_summary
     if audit_summary.get("issues"):
@@ -2512,6 +2612,9 @@ async def _run_digest_core(
         items=article_results,
         model_override=brief_model,
     ).client
+    review_kwargs: dict[str, Any] = {}
+    if agentic_v2:
+        review_kwargs["required_inference"] = True
     article_results, _editorial_decisions = await apply_editorial_decisions(
         digest,
         article_results,
@@ -2519,7 +2622,10 @@ async def _run_digest_core(
         reasoning_callback=flush_reasoning("editorial"),
         inference_run_id=inference_run_id,
         max_candidates=pipeline_limits["editorial_candidates"],
+        **review_kwargs,
     )
+    if agentic_v2:
+        _mark_required_inference_complete(progress, "editorial")
     after_editorial = list(article_results)
     critic_client = model_routing.client_for_agent(
         "critic",
@@ -2536,7 +2642,10 @@ async def _run_digest_core(
         inference_run_id=inference_run_id,
         max_articles=pipeline_limits["critic_articles"],
         max_newsletter_records=pipeline_limits["critic_newsletter_records"],
+        **review_kwargs,
     )
+    if agentic_v2:
+        _mark_required_inference_complete(progress, "critic")
     after_critic = list(article_results)
     article_results, _quality_decisions = apply_brief_quality_checks(article_results)
     _set_pipeline_stage(progress, "review", "done")

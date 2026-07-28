@@ -63,6 +63,7 @@ def record_model_error_metric(
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     tokens_per_sec: float | None = None,
+    fallback_triggered: bool = True,
 ) -> None:
     model_name = _model_name(model_client)
     database.record_inference_metric(
@@ -83,7 +84,7 @@ def record_model_error_metric(
             "completion_tokens": completion_tokens,
             "tokens_per_sec": tokens_per_sec,
             "schema_valid": False,
-            "fallback_triggered": True,
+            "fallback_triggered": bool(fallback_triggered),
             "status": status,
             "error_detail": error_detail[:600] if error_detail else None,
         }

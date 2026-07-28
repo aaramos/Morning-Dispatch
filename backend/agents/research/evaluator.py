@@ -13,6 +13,18 @@ from backend.app.services.story_clustering import cluster_story_candidates
 
 _MAX_FEEDBACK_REASON_CHARS = 160
 _DEFAULT_SOURCE_TARGET = 4
+_EXPERIMENT_CORE_DIMENSIONS = {
+    "evidence_quality",
+    "source_diversity",
+    "uniqueness_score",
+}
+_EXPERIMENT_SUPPORTING_DIMENSIONS = {
+    "objective_coverage",
+    "novelty_score",
+    "query_efficiency",
+    "reading_target_adherence",
+    "user_feedback_score",
+}
 
 
 def _score(value: Any, fallback: float = 0.0) -> float:
@@ -259,6 +271,33 @@ def evaluate_completed_brief(
                 "unsupported_claim_rate": claims_measured,
                 "model_cost": raw_model_cost is not None,
             },
+            "experiment_measured_dimensions": {
+                "objective_coverage": bool(context.get("objectives")),
+                "evidence_quality": any(
+                    item.get("evidence_score") is not None
+                    or item.get("score") is not None
+                    for item in items
+                ),
+                "source_diversity": bool(sources)
+                and int(_nonnegative(context.get("selected_source_count"))) > 0,
+                "uniqueness_score": bool(items),
+                "novelty_score": bool(novelty_measurements),
+                "query_efficiency": int(
+                    _nonnegative(context.get("query_attempt_count"))
+                )
+                > 0
+                or any(
+                    str(item.get("adaptive_query_attempt_id") or "").strip()
+                    for item in items
+                ),
+                "reading_target_adherence": any(
+                    item.get("reading_target_match") is not None
+                    or _nonnegative(item.get("word_count")) > 0
+                    for item in items
+                ),
+                "user_feedback_score": user_rating is not None,
+            },
+            "experiment_evidence_version": 1,
         },
         user_rating=int(user_rating) if user_rating is not None else None,
         feedback_reason=_bounded_reason(feedback_reason),
@@ -274,3 +313,20 @@ def evaluation_score(evaluation: BriefEvaluation) -> float:
         # Compatibility for evaluations created before the expanded scorecard.
         return _score(evaluation.evidence_quality)
     return evaluation.composite_score or _composite_score(evaluation)
+
+
+def evaluation_has_experiment_evidence(evaluation: BriefEvaluation) -> bool:
+    """Return whether a scorecard contains enough measured data for learning."""
+    measured = evaluation.metrics.get("experiment_measured_dimensions")
+    if not isinstance(measured, dict):
+        return False
+    dimensions = {
+        str(key)
+        for key, value in measured.items()
+        if bool(value)
+    }
+    return (
+        int(evaluation.metrics.get("experiment_evidence_version") or 0) == 1
+        and _EXPERIMENT_CORE_DIMENSIONS.issubset(dimensions)
+        and bool(_EXPERIMENT_SUPPORTING_DIMENSIONS & dimensions)
+    )

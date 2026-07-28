@@ -9,9 +9,18 @@ from typing import Any, Iterable
 
 from backend.agents.agentic import AgentDecision
 from backend.agents.digestor.base import NormalizedPayload
+from backend.agents.inference_contract import (
+    required_invalid_response,
+    required_model_failure,
+    required_model_unavailable,
+    required_timeout,
+)
 from backend.agents.librarian.articles import ArticleFetchResult
 from backend.agents.model import ModelClient, ModelClientError
-from backend.agents.model.metrics import record_model_response_metric
+from backend.agents.model.metrics import (
+    record_model_error_metric,
+    record_model_response_metric,
+)
 from backend.app.core.config import get_settings
 from backend.app.core.prompt_loader import load_prompt
 
@@ -32,6 +41,7 @@ async def apply_critic_repairs(
     inference_run_id: str | None = None,
     max_articles: int | None = None,
     max_newsletter_records: int | None = None,
+    required_inference: bool = False,
 ) -> tuple[list[ArticleFetchResult], list[AgentDecision]]:
     result_list = _deterministic_repairs(list(results))
     active_count = sum(1 for result in result_list if result.tier != "dropped")
@@ -52,6 +62,8 @@ async def apply_critic_repairs(
     client = model_client if model_client is not None else ModelClient.from_settings(settings)
     model_name = _client_model_name(client, settings.librarian_model) if client is not None else settings.librarian_model
     if client is None or not result_list:
+        if required_inference and result_list:
+            raise required_model_unavailable("critic")
         return result_list, [
             AgentDecision(
                 agent="critic",
@@ -71,42 +83,102 @@ async def apply_critic_repairs(
         max_newsletter_records=max_newsletter_records,
     )
     started_at = perf_counter()
-    try:
-        if hasattr(client, "complete_json_with_metrics"):
-            response, payload = await client.complete_json_with_metrics(
-                system=load_prompt("critic"),
-                prompt=prompt,
-                max_tokens=1400,
-                on_token=reasoning_callback,
+    system_prompt = load_prompt("critic")
+    payload: dict[str, Any] = {}
+    for schema_attempt in range(1, 3 if required_inference else 2):
+        attempt_prompt = (
+            prompt
+            if schema_attempt == 1
+            else (
+                f"{prompt}\n\nYour previous response failed the required response "
+                "schema. Return publishable, summary, and a findings array using "
+                "only the supplied article indexes. Return JSON only."
             )
-            record_model_response_metric(
-                run_id=inference_run_id,
-                article_id="critic_batch",
-                mode="critic",
-                model_client=client,
-                response=response,
-                system_prompt=load_prompt("critic"),
-                prompt=prompt,
-            )
-        else:
-            payload = await client.complete_json(
-                system=load_prompt("critic"),
-                prompt=prompt,
-                max_tokens=1400,
-                on_token=reasoning_callback,
-            )
-    except ModelClientError as exc:
-        return result_list, [
-            AgentDecision(
-                agent="critic",
-                target="issue",
-                decision="fallback",
-                action="deterministic_repairs",
-                reason=f"Critic model failed, so deterministic repairs were used: {exc.status}",
-                model_name=model_name,
-                metadata={"status": exc.status, "elapsed_ms": _elapsed_ms(started_at)},
-            )
-        ]
+        )
+        try:
+            if hasattr(client, "complete_json_with_metrics"):
+                response, payload = await client.complete_json_with_metrics(
+                    system=system_prompt,
+                    prompt=attempt_prompt,
+                    max_tokens=1400,
+                    on_token=reasoning_callback,
+                )
+                valid = _valid_critic_payload(payload)
+                record_model_response_metric(
+                    run_id=inference_run_id,
+                    article_id=(
+                        "critic_batch"
+                        if schema_attempt == 1
+                        else "critic_schema_repair"
+                    ),
+                    mode="critic",
+                    model_client=client,
+                    response=response,
+                    system_prompt=system_prompt,
+                    prompt=attempt_prompt,
+                    status="success" if valid else "schema_error",
+                    schema_valid=valid,
+                    fallback_triggered=False,
+                    error_detail=(
+                        None if valid else "Critic response failed schema validation"
+                    ),
+                )
+            else:
+                payload = await client.complete_json(
+                    system=system_prompt,
+                    prompt=attempt_prompt,
+                    max_tokens=1400,
+                    on_token=reasoning_callback,
+                )
+                valid = _valid_critic_payload(payload)
+        except TimeoutError as exc:
+            if required_inference:
+                raise required_timeout("critic") from exc
+            raise
+        except ModelClientError as exc:
+            if required_inference:
+                record_model_error_metric(
+                    run_id=inference_run_id,
+                    article_id="critic_batch",
+                    mode="critic",
+                    model_client=client,
+                    system_prompt=system_prompt,
+                    prompt=attempt_prompt,
+                    status=exc.status,
+                    error_detail=f"Critic inference failed ({exc.status})",
+                    total_ms=exc.total_ms,
+                    queue_wait_ms=exc.queue_wait_ms,
+                    ttft_ms=exc.ttft_ms,
+                    generation_ms=exc.generation_ms,
+                    prompt_tokens=exc.prompt_tokens,
+                    completion_tokens=exc.completion_tokens,
+                    tokens_per_sec=exc.tokens_per_sec,
+                    fallback_triggered=False,
+                )
+                raise required_model_failure(
+                    "critic",
+                    exc,
+                    attempts=schema_attempt,
+                ) from exc
+            return result_list, [
+                AgentDecision(
+                    agent="critic",
+                    target="issue",
+                    decision="fallback",
+                    action="deterministic_repairs",
+                    reason=f"Critic model failed, so deterministic repairs were used: {exc.status}",
+                    model_name=model_name,
+                    metadata={"status": exc.status, "elapsed_ms": _elapsed_ms(started_at)},
+                )
+            ]
+        if valid:
+            break
+        if not required_inference:
+            break
+    else:  # pragma: no cover - loop always exits through break or exception.
+        raise required_invalid_response("critic")
+    if required_inference and not _valid_critic_payload(payload):
+        raise required_invalid_response("critic")
 
     updated, decisions = _apply_critic_payload(result_list, payload, model_name=model_name)
     decisions.append(
@@ -121,6 +193,15 @@ async def apply_critic_repairs(
         )
     )
     return _normalize_lead(updated), decisions
+
+
+def _valid_critic_payload(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    return (
+        isinstance(payload.get("publishable"), bool)
+        and isinstance(payload.get("findings"), list)
+    )
 
 
 def _deterministic_repairs(results: list[ArticleFetchResult]) -> list[ArticleFetchResult]:

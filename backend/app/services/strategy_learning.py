@@ -28,6 +28,7 @@ from backend.app.db.research import (
     update_strategy_experiment_pair,
     update_strategy_experiment_status,
 )
+from backend.app.db.topics import get_topic_profile
 
 ScheduledRunner = Callable[..., Awaitable[dict[str, Any] | None]]
 
@@ -46,6 +47,9 @@ _FEEDBACK_REASONS = {
     "too_shallow",
     "too_long",
     "good_depth",
+    "trusted_source",
+    "too_stale",
+    "low_quality_source",
     "other",
 }
 _TARGETED_MEMORY_REASONS = {
@@ -54,6 +58,13 @@ _TARGETED_MEMORY_REASONS = {
     "useful_angle",
     "weak_source",
     "strong_source",
+    "trusted_source",
+    "too_stale",
+    "low_quality_source",
+}
+_MEMORY_SIGNAL_FOR_REASON = {
+    "trusted_source": "strong_source",
+    "low_quality_source": "weak_source",
 }
 _ALWAYS_PROTECTED_PROFILE_KEYS = {
     "must_have_terms",
@@ -235,20 +246,79 @@ def record_brief_feedback(
             )
         )
     if normalized_reason in _TARGETED_MEMORY_REASONS and normalized_target:
+        signal_type = _MEMORY_SIGNAL_FOR_REASON.get(
+            normalized_reason,
+            normalized_reason,
+        )
         evidence.append(
             record_strategy_evidence(
                 topic_id,
-                normalized_reason,
+                signal_type,
                 normalized_target,
                 weight=1.0,
                 source_exploration_id=exploration_id,
-                metadata={"rating": int(rating)},
+                metadata={
+                    "rating": int(rating),
+                    **(
+                        {"diagnostic_only": True}
+                        if signal_type == "too_stale"
+                        else {}
+                    ),
+                },
             )
         )
+    learning = _activate_learning_from_feedback(
+        exploration=exploration,
+        evaluation=evaluation,
+        topic_id=topic_id,
+    )
     return {
         "feedback": feedback,
         "evaluation": evaluation,
         "evidence": evidence,
+        "strategy_learning": learning,
+    }
+
+
+def _activate_learning_from_feedback(
+    *,
+    exploration: Mapping[str, Any],
+    evaluation: object | None,
+    topic_id: str,
+) -> dict[str, Any]:
+    """Idempotently turn eligible V2 feedback evidence into an experiment."""
+    if int(exploration.get("research_version") or 1) != 2:
+        return {"status": "not_eligible", "reason": "legacy_research_version"}
+    if evaluation is None:
+        return {"status": "not_eligible", "reason": "evaluation_not_available"}
+    topic = get_topic_profile(topic_id)
+    if topic is None or not isinstance(topic.get("profile"), Mapping):
+        return {"status": "not_eligible", "reason": "topic_profile_not_available"}
+    try:
+        candidate, applied, rejected = create_challenger_from_evidence(
+            topic_id,
+            topic["profile"],
+        )
+        experiment = get_active_strategy_experiment(topic_id)
+    except Exception as exc:  # Keep already-saved feedback while reporting safely.
+        return {
+            "status": "blocked",
+            "code": "experiment_activation_failed",
+            "detail": _safe_failure("Strategy learning activation", exc),
+        }
+    if candidate is None or experiment is None:
+        return {
+            "status": "evidence_pending",
+            "applied_changes": applied,
+            "rejected_changes": rejected,
+        }
+    return {
+        "status": "experiment_active",
+        "experiment_id": str(experiment["experiment_id"]),
+        "champion_version_id": str(experiment["champion_version_id"]),
+        "challenger_version_id": candidate.version_id,
+        "applied_changes": applied,
+        "rejected_changes": rejected,
     }
 
 
@@ -264,6 +334,30 @@ def create_challenger_from_evidence(
 ) -> tuple[SearchStrategyVersion | None, list[str], list[str]]:
     """Create one inactive challenger only when bounded evidence supports it."""
     champion = ensure_active_strategy(topic_id, base_profile)
+    existing = get_active_strategy_experiment(topic_id)
+    if (
+        existing is not None
+        and str(existing["champion_version_id"]) == champion.version_id
+    ):
+        challenger = get_strategy_version(
+            topic_id,
+            str(existing["challenger_version_id"]),
+        )
+        if challenger is not None:
+            learning = dict(challenger.query_configs.get("learning") or {})
+            return (
+                challenger,
+                [
+                    _bounded_text(item, 200)
+                    for item in learning.get("applied_changes", [])
+                    if _bounded_text(item, 200)
+                ],
+                [
+                    _bounded_text(item, 200)
+                    for item in learning.get("rejected_changes", [])
+                    if _bounded_text(item, 200)
+                ],
+            )
     candidate, mutation = evaluate_memory_evolution(
         champion,
         evidence_threshold=evidence_threshold,
@@ -272,6 +366,13 @@ def create_challenger_from_evidence(
     )
     if candidate.version_id == champion.version_id:
         return None, mutation.applied_changes, mutation.rejected_changes
+    learning = candidate.query_configs.setdefault("learning", {})
+    learning["applied_changes"] = [
+        _bounded_text(item, 200) for item in mutation.applied_changes[:20]
+    ]
+    learning["rejected_changes"] = [
+        _bounded_text(item, 200) for item in mutation.rejected_changes[:20]
+    ]
     manager = StrategyExperimentManager(
         min_evaluations=min_evaluations,
         min_improvement=min_improvement,

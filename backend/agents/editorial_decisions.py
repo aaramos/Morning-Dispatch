@@ -9,9 +9,18 @@ from collections.abc import Callable
 
 from backend.agents.agentic import AgentDecision
 from backend.agents.editor import core_topic_tokens, result_is_core_topic
+from backend.agents.inference_contract import (
+    required_invalid_response,
+    required_model_failure,
+    required_model_unavailable,
+    required_timeout,
+)
 from backend.agents.librarian.articles import ArticleFetchResult
 from backend.agents.model import ModelClient, ModelClientError
-from backend.agents.model.metrics import record_model_response_metric
+from backend.agents.model.metrics import (
+    record_model_error_metric,
+    record_model_response_metric,
+)
 from backend.app.core.config import get_settings
 from backend.app.core.prompt_loader import load_prompt
 
@@ -35,6 +44,7 @@ async def apply_editorial_decisions(
     reasoning_callback: Callable[[str], None] | None = None,
     inference_run_id: str | None = None,
     max_candidates: int | None = None,
+    required_inference: bool = False,
 ) -> tuple[list[ArticleFetchResult], list[AgentDecision]]:
     result_list = list(results)
     core_tokens = core_topic_tokens(str(digest.get("interest") or ""))
@@ -58,6 +68,8 @@ async def apply_editorial_decisions(
     client = model_client if model_client is not None else ModelClient.from_settings(settings)
     model_name = _client_model_name(client, settings.librarian_model) if client is not None else settings.librarian_model
     if client is None:
+        if required_inference:
+            raise required_model_unavailable("editorial")
         return _normalize_lead(result_list, core_tokens), [
             AgentDecision(
                 agent="editorial",
@@ -71,42 +83,104 @@ async def apply_editorial_decisions(
 
     prompt = _editorial_prompt(digest, result_list, candidates)
     started_at = perf_counter()
-    try:
-        if hasattr(client, "complete_json_with_metrics"):
-            response, payload = await client.complete_json_with_metrics(
-                system=load_prompt("editorial"),
-                prompt=prompt,
-                max_tokens=1600,
-                on_token=reasoning_callback,
+    system_prompt = load_prompt("editorial")
+    payload: dict[str, Any] = {}
+    for schema_attempt in range(1, 3 if required_inference else 2):
+        attempt_prompt = (
+            prompt
+            if schema_attempt == 1
+            else (
+                f"{prompt}\n\nYour previous response failed the required response "
+                "schema. Return a non-empty decisions array using only the supplied "
+                "article indexes and allowed decisions. Return JSON only."
             )
-            record_model_response_metric(
-                run_id=inference_run_id,
-                article_id="editorial_batch",
-                mode="editorial",
-                model_client=client,
-                response=response,
-                system_prompt=load_prompt("editorial"),
-                prompt=prompt,
-            )
-        else:
-            payload = await client.complete_json(
-                system=load_prompt("editorial"),
-                prompt=prompt,
-                max_tokens=1600,
-                on_token=reasoning_callback,
-            )
-    except ModelClientError as exc:
-        return _normalize_lead(result_list, core_tokens), [
-            AgentDecision(
-                agent="editorial",
-                target="issue",
-                decision="fallback",
-                action="deterministic_ranking",
-                reason=f"Editorial model failed, so deterministic ranking was used: {exc.status}",
-                model_name=model_name,
-                metadata={"status": exc.status, "elapsed_ms": _elapsed_ms(started_at)},
-            )
-        ]
+        )
+        try:
+            if hasattr(client, "complete_json_with_metrics"):
+                response, payload = await client.complete_json_with_metrics(
+                    system=system_prompt,
+                    prompt=attempt_prompt,
+                    max_tokens=1600,
+                    on_token=reasoning_callback,
+                )
+                valid = _valid_editorial_payload(payload, candidates)
+                record_model_response_metric(
+                    run_id=inference_run_id,
+                    article_id=(
+                        "editorial_batch"
+                        if schema_attempt == 1
+                        else "editorial_schema_repair"
+                    ),
+                    mode="editorial",
+                    model_client=client,
+                    response=response,
+                    system_prompt=system_prompt,
+                    prompt=attempt_prompt,
+                    status="success" if valid else "schema_error",
+                    schema_valid=valid,
+                    fallback_triggered=False,
+                    error_detail=(
+                        None
+                        if valid
+                        else "Editorial response failed schema validation"
+                    ),
+                )
+            else:
+                payload = await client.complete_json(
+                    system=system_prompt,
+                    prompt=attempt_prompt,
+                    max_tokens=1600,
+                    on_token=reasoning_callback,
+                )
+                valid = _valid_editorial_payload(payload, candidates)
+        except TimeoutError as exc:
+            if required_inference:
+                raise required_timeout("editorial") from exc
+            raise
+        except ModelClientError as exc:
+            if required_inference:
+                record_model_error_metric(
+                    run_id=inference_run_id,
+                    article_id="editorial_batch",
+                    mode="editorial",
+                    model_client=client,
+                    system_prompt=system_prompt,
+                    prompt=attempt_prompt,
+                    status=exc.status,
+                    error_detail=f"Editorial inference failed ({exc.status})",
+                    total_ms=exc.total_ms,
+                    queue_wait_ms=exc.queue_wait_ms,
+                    ttft_ms=exc.ttft_ms,
+                    generation_ms=exc.generation_ms,
+                    prompt_tokens=exc.prompt_tokens,
+                    completion_tokens=exc.completion_tokens,
+                    tokens_per_sec=exc.tokens_per_sec,
+                    fallback_triggered=False,
+                )
+                raise required_model_failure(
+                    "editorial",
+                    exc,
+                    attempts=schema_attempt,
+                ) from exc
+            return _normalize_lead(result_list, core_tokens), [
+                AgentDecision(
+                    agent="editorial",
+                    target="issue",
+                    decision="fallback",
+                    action="deterministic_ranking",
+                    reason=f"Editorial model failed, so deterministic ranking was used: {exc.status}",
+                    model_name=model_name,
+                    metadata={"status": exc.status, "elapsed_ms": _elapsed_ms(started_at)},
+                )
+            ]
+        if valid:
+            break
+        if not required_inference:
+            break
+    else:  # pragma: no cover - loop always exits through break or exception.
+        raise required_invalid_response("editorial")
+    if required_inference and not _valid_editorial_payload(payload, candidates):
+        raise required_invalid_response("editorial")
 
     updated, decisions = _apply_editorial_payload(result_list, payload, model_name=model_name, core_tokens=core_tokens)
     decisions.append(
@@ -122,6 +196,24 @@ async def apply_editorial_decisions(
         )
     )
     return _normalize_lead(updated, core_tokens), decisions
+
+
+def _valid_editorial_payload(
+    payload: object,
+    candidates: list[int],
+) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    decisions = payload.get("decisions")
+    if not isinstance(decisions, list) or not decisions:
+        return False
+    allowed = {"lead", "include", "exclude", "demote"}
+    return any(
+        isinstance(item, dict)
+        and _safe_int(item.get("index")) in candidates
+        and str(item.get("decision") or "").strip().casefold() in allowed
+        for item in decisions
+    )
 
 
 def _candidate_indexes(results: list[ArticleFetchResult], *, max_candidates: int | None = None) -> list[int]:

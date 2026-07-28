@@ -1,0 +1,503 @@
+"""Focused production contracts for the final Agentic V2 completion gaps."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from backend.agents.critic import apply_critic_repairs
+from backend.agents.digestor.base import NormalizedPayload
+from backend.agents.editorial_decisions import apply_editorial_decisions
+from backend.agents.inference_contract import (
+    RequiredInferenceError,
+    required_model_unavailable,
+)
+from backend.agents.librarian.articles import ArticleFetchResult
+from backend.agents.librarian.enrichment import (
+    enrich_articles,
+    refine_ranked_articles_with_model,
+)
+from backend.agents.model import ModelClient
+from backend.agents.research.evaluator import (
+    evaluate_completed_brief,
+    evaluation_has_experiment_evidence,
+)
+from backend.agents.research.types import BriefEvaluation, SearchStrategyVersion
+from backend.agents.source_audit import apply_source_audit
+from backend.app.db.core import connect
+from backend.app.db.database import init_database
+from backend.app.db.explorations import create_exploration, get_exploration
+from backend.app.db.research import (
+    get_active_strategy_experiment,
+    get_strategy_version,
+    save_strategy_version,
+)
+from backend.app.db.topics import upsert_topic_profile
+from backend.app.services.explore import (
+    _ensure_required_inference_progress,
+    _persist_required_inference_blocker,
+)
+from backend.app.services.strategy_learning import (
+    create_challenger_from_evidence,
+    record_brief_feedback,
+    run_scheduled_strategy_pair,
+)
+
+
+@pytest.fixture(autouse=True)
+def setup_db(tmp_path, monkeypatch):
+    db_file = tmp_path / "agentic_v2_completion.db"
+    from backend.app.core.config import Settings
+
+    monkeypatch.setattr("backend.app.db.core.database_path", lambda: db_file)
+    monkeypatch.setattr(
+        "backend.app.core.config.get_settings",
+        lambda: Settings(database_path=db_file, data_dir=tmp_path),
+    )
+    init_database()
+    return db_file
+
+
+def _strategy(topic_id: str, number: int, keyword: str, *, active: bool):
+    return SearchStrategyVersion(
+        version_id=f"{topic_id}_v{number}",
+        topic_id=topic_id,
+        version_number=number,
+        created_at=f"2026-07-27T12:0{number}:00+00:00",
+        profile_snapshot={
+            "keywords": [keyword],
+            "must_have_terms": ["protected"],
+            "_explicit_user_fields": ["must_have_terms"],
+        },
+        query_configs={},
+        is_active=active,
+    )
+
+
+def _evaluated_exploration(topic_id: str, index: int) -> str:
+    exploration = create_exploration(
+        topic_id=topic_id,
+        mode="show_now",
+        source_selection={"web_search": True},
+        research_version=2,
+    )
+    evaluate_completed_brief(
+        exploration["exploration_id"],
+        [
+            {
+                "title": f"Measured story {index}",
+                "source_name": "Web",
+                "score": 0.7,
+                "novelty_score": 0.7,
+                "word_count": 500,
+                "adaptive_query_attempt_id": f"query-{index}",
+            }
+        ],
+        context={
+            "selected_source_count": 1,
+            "failed_source_count": 0,
+            "query_attempt_count": 1,
+            "productive_query_count": 1,
+        },
+    )
+    return str(exploration["exploration_id"])
+
+
+@pytest.mark.anyio
+async def test_feedback_self_activates_one_experiment_and_next_schedule_pairs():
+    topic_id = "topic_auto_learning"
+    profile = {
+        "topic_id": topic_id,
+        "statement": "Agentic learning",
+        "keywords": ["repetitive"],
+        "must_have_terms": ["protected"],
+        "_explicit_user_fields": ["must_have_terms"],
+        "scheduled_research_version": 2,
+    }
+    upsert_topic_profile(profile)
+    champion = _strategy(topic_id, 1, "repetitive", active=True)
+    save_strategy_version(champion)
+
+    outcomes = []
+    for index in range(3):
+        outcomes.append(
+            record_brief_feedback(
+                _evaluated_exploration(topic_id, index),
+                rating=1,
+                reason="too_repetitive",
+                target="repetitive",
+            )["strategy_learning"]
+        )
+
+    assert outcomes[:2] == [
+        {
+            "status": "evidence_pending",
+            "applied_changes": [],
+            "rejected_changes": [],
+        },
+        {
+            "status": "evidence_pending",
+            "applied_changes": [],
+            "rejected_changes": [],
+        },
+    ]
+    assert outcomes[2]["status"] == "experiment_active"
+    experiment = get_active_strategy_experiment(topic_id)
+    assert experiment is not None
+    challenger = get_strategy_version(
+        topic_id,
+        str(experiment["challenger_version_id"]),
+    )
+    assert challenger is not None
+    assert challenger.profile_snapshot["keywords"] == []
+    assert challenger.profile_snapshot["must_have_terms"] == ["protected"]
+
+    fourth = record_brief_feedback(
+        _evaluated_exploration(topic_id, 4),
+        rating=1,
+        reason="too_repetitive",
+        target="repetitive",
+    )
+    assert fourth["strategy_learning"]["experiment_id"] == experiment["experiment_id"]
+    with connect() as connection:
+        count = connection.execute(
+            "SELECT COUNT(*) AS count FROM strategy_experiments WHERE topic_id = ?",
+            (topic_id,),
+        ).fetchone()["count"]
+    assert count == 1
+
+    calls: list[dict[str, Any]] = []
+
+    async def runner(
+        received_topic_id: str,
+        *,
+        profile_override: dict[str, Any],
+        execution_kind: str,
+        publish_brief: bool,
+        **_options: Any,
+    ) -> dict[str, Any]:
+        calls.append(
+            {
+                "kind": execution_kind,
+                "publish": publish_brief,
+                "keywords": list(profile_override["keywords"]),
+                "must_have_terms": list(profile_override["must_have_terms"]),
+            }
+        )
+        exploration_id = _evaluated_exploration(
+            received_topic_id,
+            len(calls) + 10,
+        )
+        exploration = get_exploration(exploration_id)
+        return {"exploration": exploration}
+
+    result = await run_scheduled_strategy_pair(
+        topic_id=topic_id,
+        base_profile=profile,
+        comparison_key="scheduled:auto-learning",
+        runner=runner,
+        runner_options={"research_version": 2},
+    )
+
+    assert result is not None
+    assert [call["kind"] for call in calls] == ["production", "shadow"]
+    assert [call["publish"] for call in calls] == [True, False]
+    assert calls[0]["keywords"] == ["repetitive"]
+    assert calls[1]["keywords"] == []
+    assert all(call["must_have_terms"] == ["protected"] for call in calls)
+
+
+def test_placeholder_scores_cannot_create_or_feed_an_experiment() -> None:
+    topic_id = "topic_placeholder_guard"
+    profile = {
+        "topic_id": topic_id,
+        "statement": "Placeholder guard",
+        "keywords": ["unchanged"],
+    }
+    upsert_topic_profile(profile)
+    champion = _strategy(topic_id, 1, "unchanged", active=True)
+    save_strategy_version(champion)
+    exploration = create_exploration(
+        topic_id=topic_id,
+        mode="show_now",
+        source_selection={"web_search": True},
+        research_version=2,
+    )
+    evaluate_completed_brief(
+        exploration["exploration_id"],
+        [{"title": "No measured quality", "source_name": "Web"}],
+    )
+
+    candidate, _applied, _rejected = create_challenger_from_evidence(
+        topic_id,
+        profile,
+    )
+    assert candidate is None
+    assert get_active_strategy_experiment(topic_id) is None
+
+    placeholder = BriefEvaluation(
+        evaluation_id="placeholder",
+        exploration_id="placeholder-exploration",
+        objective_coverage=1.0,
+        evidence_quality=1.0,
+        source_diversity=1.0,
+        duplication_score=1.0,
+        uniqueness_score=1.0,
+        novelty_score=1.0,
+        composite_score=1.0,
+        metrics={
+            "experiment_evidence_version": 1,
+            "experiment_measured_dimensions": {
+                "objective_coverage": False,
+                "evidence_quality": False,
+                "source_diversity": False,
+                "uniqueness_score": False,
+                "novelty_score": False,
+            },
+        },
+    )
+    assert evaluation_has_experiment_evidence(placeholder) is False
+
+
+def test_too_stale_feedback_is_diagnostic_only_and_cannot_mutate_strategy() -> None:
+    topic_id = "topic_stale_diagnostic"
+    profile = {
+        "topic_id": topic_id,
+        "statement": "Stale diagnostic",
+        "keywords": ["keep-me"],
+    }
+    upsert_topic_profile(profile)
+    save_strategy_version(_strategy(topic_id, 1, "keep-me", active=True))
+
+    for index in range(3):
+        result = record_brief_feedback(
+            _evaluated_exploration(topic_id, index),
+            rating=1,
+            reason="too_stale",
+            target="https://example.com/stale-story",
+        )
+        stale_evidence = next(
+            item for item in result["evidence"] if item["signal_type"] == "too_stale"
+        )
+        assert stale_evidence["metadata"]["diagnostic_only"] is True
+
+    candidate, applied, rejected = create_challenger_from_evidence(
+        topic_id,
+        profile,
+    )
+    assert candidate is None
+    assert applied == []
+    assert rejected == []
+    assert get_active_strategy_experiment(topic_id) is None
+
+
+def _article(
+    title: str,
+    *,
+    source_type: str = "gmail_link",
+    text: str = "A detailed article about AI infrastructure and deployment.",
+) -> ArticleFetchResult:
+    url = f"https://example.com/{title.lower().replace(' ', '-')}"
+    payload = NormalizedPayload(
+        source_type=source_type,
+        source_name="Example",
+        original_url=url,
+        metadata={
+            "link_text": title,
+            "source_language": "ja" if source_type == "foreign_web" else "en",
+            "needs_translation": source_type == "foreign_web",
+        },
+    )
+    return ArticleFetchResult(
+        payload=payload,
+        original_url=url,
+        final_url=url,
+        canonical_url=url,
+        title=title,
+        text=text,
+        excerpt=text,
+        domain="example.com",
+        status="fetched",
+        link_score=0.9,
+        relevance_score=0.8,
+        tier="main",
+    )
+
+
+@pytest.mark.anyio
+async def test_v2_required_stages_raise_without_model_while_v1_keeps_legacy(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        ModelClient,
+        "from_settings",
+        classmethod(lambda cls, settings, **kwargs: None),
+    )
+    articles = [_article("First story"), _article("Second story")]
+
+    with pytest.raises(RequiredInferenceError, match="source_audit"):
+        await apply_source_audit(
+            {"statement": "AI"},
+            articles,
+            lookback_hours=24,
+            required_inference=True,
+        )
+    with pytest.raises(RequiredInferenceError, match="editorial"):
+        await apply_editorial_decisions(
+            {"name": "AI", "interest": "AI"},
+            articles,
+            required_inference=True,
+        )
+    with pytest.raises(RequiredInferenceError, match="critic"):
+        await apply_critic_repairs(
+            {"name": "AI", "interest": "AI"},
+            [],
+            articles,
+            required_inference=True,
+        )
+
+    _updated, decisions = await apply_editorial_decisions(
+        {"name": "AI", "interest": "AI"},
+        articles,
+    )
+    assert decisions[0].decision == "fallback"
+
+
+@pytest.mark.anyio
+async def test_librarian_invalid_response_repairs_once_then_fails_closed() -> None:
+    class InvalidModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type("Config", (), {"model": "invalid-model"})()
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            return {"items": []}
+
+    model = InvalidModel()
+    with pytest.raises(RequiredInferenceError) as error:
+        await refine_ranked_articles_with_model(
+            [_article("First story"), _article("Second story")],
+            model_client=model,
+            model_max_items=2,
+            batch_size=2,
+            required_inference=True,
+        )
+
+    assert error.value.stage == "librarian"
+    assert error.value.code == "invalid_response"
+    assert error.value.attempts == 2
+    assert model.calls == 2
+
+
+@pytest.mark.anyio
+async def test_required_timeout_is_a_structured_blocker() -> None:
+    class TimeoutModel:
+        config = type("Config", (), {"model": "timeout-model"})()
+
+        async def complete_json(self, **_kwargs):
+            raise TimeoutError("credential=must-not-leak")
+
+    with pytest.raises(RequiredInferenceError) as error:
+        await apply_editorial_decisions(
+            {"name": "AI", "interest": "AI"},
+            [_article("First story"), _article("Second story")],
+            model_client=TimeoutModel(),
+            required_inference=True,
+        )
+
+    assert error.value.to_progress() == {
+        "status": "blocked",
+        "stage": "editorial",
+        "code": "model_timeout",
+        "model_status": "timeout",
+        "attempts": 1,
+        "safe_to_retry": True,
+        "semantic_fallback_used": False,
+    }
+    assert "credential" not in str(error.value)
+
+
+@pytest.mark.anyio
+async def test_v2_defers_foreign_translation_then_requires_selected_translation(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        ModelClient,
+        "from_settings",
+        classmethod(lambda cls, settings, **kwargs: None),
+    )
+    foreign = _article(
+        "海外のAI記事",
+        source_type="foreign_web",
+        text="これはAIインフラストラクチャに関する詳細な記事です。" * 20,
+    )
+    deferred = await enrich_articles(
+        [foreign],
+        model_max_items=0,
+        defer_foreign_translation=True,
+    )
+    assert len(deferred) == 1
+    assert deferred[0].tier != "dropped"
+    assert deferred[0].metadata["translation"]["mode"] == (
+        "deferred_until_early_rank"
+    )
+
+    class TranslationModel:
+        config = type("Config", (), {"model": "translation-model"})()
+
+        async def complete_json(self, **_kwargs):
+            return {
+                "can_translate": True,
+                "confidence": "high",
+                "detected_language": "ja",
+                "title_en": "Overseas AI article",
+                "body_en": (
+                    "A full English translation about AI infrastructure. " * 20
+                ),
+                "drop_reason": "",
+            }
+
+    translated = await refine_ranked_articles_with_model(
+        deferred,
+        model_client=TranslationModel(),
+        translation_client=TranslationModel(),
+        model_max_items=1,
+        batch_size=2,
+        required_inference=True,
+    )
+    assert translated[0].title == "Overseas AI article"
+    assert translated[0].metadata["translation"]["translated"] is True
+
+
+@pytest.mark.anyio
+async def test_required_blocker_is_safe_persisted_and_reports_zero_fallbacks():
+    topic = upsert_topic_profile(
+        {"topic_id": "topic_blocker", "statement": "Blocker persistence"}
+    )
+    exploration = create_exploration(
+        topic_id=topic["topic_id"],
+        mode="show_now",
+        source_selection={"web_search": True},
+        research_version=2,
+    )
+    progress = {"pipeline": {"done": "pending"}}
+    _ensure_required_inference_progress(progress)
+    error = required_model_unavailable("editorial")
+
+    await _persist_required_inference_blocker(
+        exploration["exploration_id"],
+        progress,
+        error,
+    )
+
+    persisted = get_exploration(exploration["exploration_id"])
+    assert persisted is not None
+    assert persisted["status"] == "failed"
+    assert persisted["progress"]["agentic_blocker"] == error.to_progress()
+    assert (
+        persisted["progress"]["agentic_inference"]["semantic_fallback_count"]
+        == 0
+    )
+    assert "token" not in persisted["progress"]["error"].casefold()

@@ -937,6 +937,24 @@ def create_strategy_experiment(
             ).fetchone()
             if exists is None:
                 raise ValueError("Experiment strategy version does not exist")
+        existing = conn.execute(
+            """
+            SELECT *
+            FROM strategy_experiments
+            WHERE topic_id = ? AND status = 'active'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (topic_id,),
+        ).fetchone()
+        if (
+            existing is not None
+            and str(existing["champion_version_id"]) == champion_version_id
+            and str(existing["challenger_version_id"]) == challenger_version_id
+            and int(existing["min_evaluations"]) == int(min_evaluations)
+            and float(existing["min_improvement"]) == float(min_improvement)
+        ):
+            return dict(existing)
         conn.execute(
             """
             UPDATE strategy_experiments

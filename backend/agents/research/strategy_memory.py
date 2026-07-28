@@ -23,6 +23,7 @@ ALLOWED_SIGNAL_TYPES = {
     "useful_angle",
     "weak_source",
     "strong_source",
+    "too_stale",
     "rating",
     "feedback_reason",
 }

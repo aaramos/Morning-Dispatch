@@ -5,7 +5,10 @@ from __future__ import annotations
 from statistics import mean
 from typing import Dict, Optional, Tuple
 
-from backend.agents.research.evaluator import evaluation_score
+from backend.agents.research.evaluator import (
+    evaluation_has_experiment_evidence,
+    evaluation_score,
+)
 from backend.agents.research.types import BriefEvaluation, SearchStrategyVersion
 from backend.app.db.research import (
     activate_strategy_version,
@@ -98,6 +101,13 @@ class StrategyExperimentManager:
             == challenger_evaluation.exploration_id
         ):
             raise ValueError("Paired evaluations must come from separate executions")
+        if not (
+            evaluation_has_experiment_evidence(champion_evaluation)
+            and evaluation_has_experiment_evidence(challenger_evaluation)
+        ):
+            raise ValueError(
+                "Paired evaluations require measured experiment evidence"
+            )
         save_strategy_experiment_result(
             topic_id=topic_id,
             champion_version_id=str(experiment["champion_version_id"]),

@@ -10,6 +10,10 @@ from urllib.parse import urlparse
 
 from backend.agents.agentic import AgentDecision
 from backend.agents.discovery.types import TopicProfile
+from backend.agents.inference_contract import (
+    required_model_failure,
+    required_model_unavailable,
+)
 from backend.agents.librarian.articles import ArticleFetchResult
 from backend.agents.model import ModelClient, ModelClientError
 from backend.agents.model.metrics import record_model_error_metric, record_model_response_metric
@@ -69,6 +73,7 @@ async def apply_source_audit(
     inference_run_id: str | None = None,
     max_candidates: int | None = None,
     low_yield: bool = False,
+    required_inference: bool = False,
 ) -> tuple[list[ArticleFetchResult], list[AgentDecision], dict[str, Any]]:
     result_list = list(results)
     candidates = _candidate_indexes(result_list, max_candidates=max_candidates)
@@ -87,6 +92,8 @@ async def apply_source_audit(
     client = model_client if model_client is not None else ModelClient.from_settings(settings)
     model_name = _client_model_name(client, settings.librarian_model) if client is not None else settings.librarian_model
     if client is None:
+        if required_inference:
+            raise required_model_unavailable("source_audit")
         return result_list, [
             AgentDecision(
                 agent="source_audit",
@@ -126,8 +133,15 @@ async def apply_source_audit(
                 inference_run_id=inference_run_id,
                 low_yield=low_yield,
                 position=position,
+                required_inference=required_inference,
             )
         except ModelClientError as error:
+            if required_inference:
+                raise required_model_failure(
+                    "source_audit",
+                    error,
+                    attempts=2,
+                ) from error
             first_error = first_error or error
             last_error = error
             # Deterministic fallback for just this chunk, so chunks that succeeded
@@ -206,6 +220,7 @@ async def _audit_chunk_with_retry(
     inference_run_id: str | None,
     low_yield: bool,
     position: int,
+    required_inference: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Audit one chunk; on a model error retry the chunk's top items compactly.
 
@@ -224,6 +239,7 @@ async def _audit_chunk_with_retry(
             max_tokens=_audit_max_tokens(len(chunk)),
             compact=False,
             low_yield=low_yield,
+            required_inference=required_inference,
         )
     except ModelClientError:
         retry_candidates = _retry_candidate_indexes(result_list, chunk)
@@ -240,6 +256,7 @@ async def _audit_chunk_with_retry(
             max_tokens=_audit_max_tokens(len(retry_candidates)),
             compact=True,
             low_yield=low_yield,
+            required_inference=required_inference,
         )
 
 
@@ -255,6 +272,7 @@ async def _complete_audit(
     max_tokens: int,
     compact: bool,
     low_yield: bool = False,
+    required_inference: bool = False,
 ) -> tuple[dict[str, Any], int]:
     prompt = _audit_prompt(profile, result_list, candidates, lookback_hours, compact=compact)
     system_prompt = load_prompt("source_audit")
@@ -286,6 +304,27 @@ async def _complete_audit(
                 prompt=prompt,
                 max_tokens=max_tokens,
             )
+            if (
+                required_inference
+                and not isinstance(payload.get("decisions"), list)
+            ):
+                record_model_response_metric(
+                    run_id=inference_run_id,
+                    article_id=article_id,
+                    mode="source_audit",
+                    model_client=client,
+                    response=response,
+                    system_prompt=system_prompt,
+                    prompt=prompt,
+                    status="schema_error",
+                    schema_valid=False,
+                    fallback_triggered=not required_inference,
+                    error_detail="Source audit response failed schema validation",
+                )
+                raise ModelClientError(
+                    "Source audit response failed schema validation",
+                    status="schema_error",
+                )
             record_model_response_metric(
                 run_id=inference_run_id,
                 article_id=article_id,
@@ -297,7 +336,31 @@ async def _complete_audit(
             )
             return payload, _elapsed_ms(started_at)
         payload = await client.complete_json(system=system_prompt, prompt=prompt, max_tokens=max_tokens)
+        if (
+            required_inference
+            and not isinstance(payload.get("decisions"), list)
+        ):
+            raise ModelClientError(
+                "Source audit response failed schema validation",
+                status="schema_error",
+            )
         return payload, _elapsed_ms(started_at)
+    except TimeoutError as exc:
+        timeout_error = ModelClientError(
+            "Source audit inference timed out",
+            status="timeout",
+        )
+        _record_audit_error(
+            timeout_error,
+            client=client,
+            inference_run_id=inference_run_id,
+            article_id=article_id,
+            prompt=prompt,
+            started_at=started_at,
+            system_prompt=system_prompt,
+            fallback_triggered=not required_inference,
+        )
+        raise timeout_error from exc
     except ModelClientError as exc:
         _record_audit_error(
             exc,
@@ -307,6 +370,7 @@ async def _complete_audit(
             prompt=prompt,
             started_at=started_at,
             system_prompt=system_prompt,
+            fallback_triggered=not required_inference,
         )
         raise
 
@@ -320,6 +384,7 @@ def _record_audit_error(
     prompt: str,
     started_at: float,
     system_prompt: str,
+    fallback_triggered: bool = True,
 ) -> None:
     record_model_error_metric(
         run_id=inference_run_id,
@@ -337,6 +402,7 @@ def _record_audit_error(
         prompt_tokens=exc.prompt_tokens,
         completion_tokens=exc.completion_tokens,
         tokens_per_sec=exc.tokens_per_sec,
+        fallback_triggered=fallback_triggered,
     )
 
 

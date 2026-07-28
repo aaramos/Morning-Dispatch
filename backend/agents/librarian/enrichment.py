@@ -11,6 +11,13 @@ from typing import Iterable
 from urllib.parse import urlparse
 
 from backend.agents.discovery.language_support import trusted_script_language_patterns
+from backend.agents.inference_contract import (
+    RequiredInferenceError,
+    required_budget_exhausted,
+    required_invalid_response,
+    required_model_failure,
+    required_model_unavailable,
+)
 from backend.agents.librarian.articles import ArticleFetchResult
 from backend.agents.model import MODEL_CAPACITY_STATUS, ModelClient, ModelClientConfig, ModelClientError
 from backend.app.core.config import get_settings
@@ -44,6 +51,7 @@ async def enrich_articles(
     model_client: ModelClient | None = None,
     translation_client: ModelClient | None = None,
     model_max_items: int | None = None,
+    defer_foreign_translation: bool = False,
 ) -> list[ArticleFetchResult]:
     """Enrich fetched article results without using digest-specific interests."""
     result_list = list(results)
@@ -52,19 +60,46 @@ async def enrich_articles(
     max_items = settings.librarian_model_max_items if model_max_items is None else max(0, model_max_items)
     model_result_ids = _model_candidate_ids(result_list, max_items) if client is not None else set()
     enriched: list[ArticleFetchResult] = []
-    tasks = [
-        enrich_article_with_model(
-            result,
-            model_client=client if id(result) in model_result_ids or _needs_metadata_translation(result) else None,
-            translation_client=translation_client,
+    tasks = []
+    for result in result_list:
+        if defer_foreign_translation and _needs_metadata_translation(result):
+            tasks.append(_defer_foreign_translation(result))
+            continue
+        tasks.append(
+            enrich_article_with_model(
+                result,
+                model_client=(
+                    client
+                    if id(result) in model_result_ids
+                    or _needs_metadata_translation(result)
+                    else None
+                ),
+                translation_client=translation_client,
+            )
         )
-        for result in result_list
-    ]
     for enriched_result in await asyncio.gather(*tasks):
         if enriched_result.tier == "dropped":
             continue
         enriched.append(enriched_result)
     return enriched
+
+
+async def _defer_foreign_translation(
+    result: ArticleFetchResult,
+) -> ArticleFetchResult:
+    """Preserve a foreign candidate until V2 early rank selects survivors."""
+    deterministic = enrich_article(result)
+    return replace(
+        deterministic,
+        metadata={
+            **dict(deterministic.metadata or {}),
+            "translation": {
+                "translated": False,
+                "mode": "deferred_until_early_rank",
+                "stage": "pre_rank",
+            },
+        },
+    )
 
 
 def enrich_article(result: ArticleFetchResult) -> ArticleFetchResult:
@@ -298,6 +333,7 @@ async def refine_ranked_articles_with_model(
     inference_run_id: str | None = None,
     metrics_mode: str = "single",
     batch_size: int = 1,
+    required_inference: bool = False,
 ) -> list[ArticleFetchResult]:
     result_list = list(results)
     settings = get_settings()
@@ -316,6 +352,7 @@ async def refine_ranked_articles_with_model(
             inference_run_id=inference_run_id,
             metrics_mode=metrics_mode,
             batch_size=max(2, min(int(batch_size), 12)),
+            required_inference=required_inference,
         )
     translations_used = 0
     tasks = []
@@ -363,6 +400,7 @@ async def _refine_ranked_articles_batched(
     inference_run_id: str | None,
     metrics_mode: str,
     batch_size: int,
+    required_inference: bool = False,
 ) -> list[ArticleFetchResult]:
     """Use one Librarian request per bounded item batch, preserving list order."""
     from backend.app.services.pipeline_budget import active_model_call_budget
@@ -375,6 +413,19 @@ async def _refine_ranked_articles_batched(
     ]
     translation_candidates: list[int] = []
     model_indexes: list[int] = []
+    eligible_model_indexes = [
+        index
+        for index, result in enumerate(output)
+        if (
+            index < model_max_items
+            and result.enrichment_source not in MODEL_ENRICHED_SOURCES
+            and result.tier != "dropped"
+            and result.fetched
+            and not _needs_metadata_translation(result)
+        )
+    ]
+    if required_inference and eligible_model_indexes and model_client is None:
+        raise required_model_unavailable("librarian")
     for index, result in enumerate(output):
         if _needs_metadata_translation(result):
             if translation_client is not None:
@@ -421,6 +472,7 @@ async def _refine_ranked_articles_batched(
                 _assess_and_translate_foreign(
                     output[index],
                     model_client=translation_client,
+                    required_inference=required_inference,
                 )
                 for index in translation_indexes
             ]
@@ -444,6 +496,8 @@ async def _refine_ranked_articles_batched(
                 - active_budget.current_model_calls
             )
             if remaining_calls <= 3 or not active_budget.can_make_model_call():
+                if required_inference:
+                    raise required_budget_exhausted("librarian")
                 break
         batch_results = await _enrich_librarian_batch(
             [output[index] for index in indexes],
@@ -451,6 +505,7 @@ async def _refine_ranked_articles_batched(
             inference_run_id=inference_run_id,
             metrics_mode=metrics_mode,
             batch_number=batch_number,
+            required_inference=required_inference,
         )
         for index, result in zip(indexes, batch_results, strict=True):
             output[index] = result
@@ -464,8 +519,11 @@ async def _enrich_librarian_batch(
     inference_run_id: str | None,
     metrics_mode: str,
     batch_number: int,
+    required_inference: bool = False,
 ) -> list[ArticleFetchResult]:
     if model_client is None or not results:
+        if required_inference and results:
+            raise required_model_unavailable("librarian")
         return results
     items = [
         {
@@ -497,35 +555,85 @@ async def _enrich_librarian_batch(
     )
     started_at = perf_counter()
     response = None
-    try:
-        if hasattr(model_client, "complete_json_with_metrics"):
-            response, payload = await model_client.complete_json_with_metrics(
-                system=load_prompt("librarian"),
-                prompt=prompt,
-                max_tokens=min(2400, max(320, len(results) * 260)),
+    raw_items: list[object] | None = None
+    attempt_prompt = prompt
+    for schema_attempt in range(1, 3 if required_inference else 2):
+        if schema_attempt == 2:
+            attempt_prompt = (
+                f"{prompt}\n\nYour previous response failed the required response "
+                "schema. Return exactly one valid item for every supplied id. "
+                "Return JSON only."
             )
-        else:
-            payload = await model_client.complete_json(
-                system=load_prompt("librarian"),
-                prompt=prompt,
-                max_tokens=min(2400, max(320, len(results) * 260)),
+        try:
+            if hasattr(model_client, "complete_json_with_metrics"):
+                response, payload = await model_client.complete_json_with_metrics(
+                    system=load_prompt("librarian"),
+                    prompt=attempt_prompt,
+                    max_tokens=min(2400, max(320, len(results) * 260)),
+                )
+            else:
+                payload = await model_client.complete_json(
+                    system=load_prompt("librarian"),
+                    prompt=attempt_prompt,
+                    max_tokens=min(2400, max(320, len(results) * 260)),
+                )
+        except TimeoutError as exc:
+            if required_inference:
+                raise RequiredInferenceError(
+                    stage="librarian",
+                    code="model_timeout",
+                    status="timeout",
+                    attempts=schema_attempt,
+                ) from exc
+            raise
+        except ModelClientError as exc:
+            logger.info(
+                "Librarian batch %s failed for %d articles: %s",
+                batch_number,
+                len(results),
+                exc.status,
             )
-    except ModelClientError as exc:
-        logger.info(
-            "Librarian batch %s failed for %d articles: %s",
-            batch_number,
-            len(results),
-            exc,
-        )
-        return results
+            if required_inference:
+                _record_librarian_batch_failure(
+                    results[0],
+                    model_client=model_client,
+                    inference_run_id=inference_run_id,
+                    metrics_mode=metrics_mode,
+                    batch_number=batch_number,
+                    prompt=attempt_prompt,
+                    started_at=started_at,
+                    error=exc,
+                )
+                raise required_model_failure(
+                    "librarian",
+                    exc,
+                    attempts=schema_attempt,
+                ) from exc
+            return results
 
-    raw_items = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(raw_items, list):
-        logger.warning(
-            "Librarian batch %s returned no item array; keeping deterministic artifacts.",
-            batch_number,
+        if _valid_librarian_batch_payload(payload, len(results)):
+            raw_items = payload["items"]
+            break
+        if not required_inference:
+            logger.warning(
+                "Librarian batch %s returned no complete item array; keeping "
+                "deterministic artifacts.",
+                batch_number,
+            )
+            return results
+        _record_librarian_schema_failure(
+            results[0],
+            model_client=model_client,
+            inference_run_id=inference_run_id,
+            metrics_mode=metrics_mode,
+            batch_number=batch_number,
+            schema_attempt=schema_attempt,
+            prompt=attempt_prompt,
+            started_at=started_at,
+            response=response,
         )
-        return results
+    if raw_items is None:
+        raise required_invalid_response("librarian")
     by_id = {
         str(item.get("id")): item
         for item in raw_items
@@ -570,7 +678,7 @@ async def _enrich_librarian_batch(
             else None
         ),
         model_client=model_client,
-        prompt=prompt,
+        prompt=attempt_prompt,
         status="success",
         schema_valid=True,
         fallback_triggered=False,
@@ -590,10 +698,122 @@ async def _enrich_librarian_batch(
     return enriched
 
 
+def _valid_librarian_batch_payload(payload: object, expected_items: int) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list) or len(raw_items) != expected_items:
+        return False
+    ids = {
+        str(item.get("id"))
+        for item in raw_items
+        if isinstance(item, dict)
+        and isinstance(item.get("title"), str)
+        and isinstance(item.get("summary"), str)
+        and isinstance(item.get("keywords"), list)
+        and isinstance(item.get("content_type"), str)
+    }
+    return ids == {str(index) for index in range(expected_items)}
+
+
+def _batch_metrics_context(
+    *,
+    inference_run_id: str | None,
+    metrics_mode: str,
+    batch_number: int,
+    suffix: str | None = None,
+) -> dict[str, object] | None:
+    if not inference_run_id:
+        return None
+    article_id = f"librarian-batch-{batch_number}"
+    if suffix:
+        article_id = f"{article_id}-{suffix}"
+    return {
+        "run_id": inference_run_id,
+        "article_id": article_id,
+        "mode": f"{metrics_mode}_batch",
+    }
+
+
+def _record_librarian_batch_failure(
+    result: ArticleFetchResult,
+    *,
+    model_client: ModelClient,
+    inference_run_id: str | None,
+    metrics_mode: str,
+    batch_number: int,
+    prompt: str,
+    started_at: float,
+    error: ModelClientError,
+) -> None:
+    _record_model_metric(
+        result=result,
+        metrics_context=_batch_metrics_context(
+            inference_run_id=inference_run_id,
+            metrics_mode=metrics_mode,
+            batch_number=batch_number,
+        ),
+        model_client=model_client,
+        prompt=prompt,
+        status=error.status,
+        schema_valid=False,
+        fallback_triggered=False,
+        total_ms=(
+            error.total_ms
+            if error.total_ms is not None
+            else _elapsed_ms(started_at)
+        ),
+        queue_wait_ms=error.queue_wait_ms,
+        ttft_ms=error.ttft_ms,
+        generation_ms=error.generation_ms,
+        prompt_tokens=error.prompt_tokens,
+        completion_tokens=error.completion_tokens,
+        tokens_per_sec=error.tokens_per_sec,
+        error_detail=f"Librarian inference failed ({error.status})",
+    )
+
+
+def _record_librarian_schema_failure(
+    result: ArticleFetchResult,
+    *,
+    model_client: ModelClient,
+    inference_run_id: str | None,
+    metrics_mode: str,
+    batch_number: int,
+    schema_attempt: int,
+    prompt: str,
+    started_at: float,
+    response: object | None,
+) -> None:
+    _record_model_metric(
+        result=result,
+        metrics_context=_batch_metrics_context(
+            inference_run_id=inference_run_id,
+            metrics_mode=metrics_mode,
+            batch_number=batch_number,
+            suffix=f"schema-{schema_attempt}",
+        ),
+        model_client=model_client,
+        prompt=prompt,
+        status="schema_error",
+        schema_valid=False,
+        fallback_triggered=False,
+        total_ms=getattr(response, "total_ms", None) or _elapsed_ms(started_at),
+        queue_wait_ms=getattr(response, "queue_wait_ms", None),
+        ttft_ms=getattr(response, "ttft_ms", None),
+        generation_ms=getattr(response, "generation_ms", None),
+        prompt_tokens=getattr(response, "prompt_tokens", None),
+        completion_tokens=getattr(response, "completion_tokens", None),
+        tokens_per_sec=getattr(response, "tokens_per_sec", None),
+        error_detail="Librarian response failed schema validation",
+    )
+
+
 async def _assess_and_translate_foreign(
     result: ArticleFetchResult,
     *,
     model_client: ModelClient | None,
+    required_inference: bool = False,
 ) -> ArticleFetchResult:
     """Assess translatability of a foreign article and fully translate it if confident.
 
@@ -613,6 +833,8 @@ async def _assess_and_translate_foreign(
     clipped_body = body[:FOREIGN_TRANSLATION_BODY_CHARS]
 
     if model_client is None:
+        if required_inference:
+            raise required_model_unavailable("librarian")
         # No model — cannot assess; demote rather than silently drop
         return _mark_translation_unavailable(
             result,
@@ -670,8 +892,10 @@ async def _assess_and_translate_foreign(
             prompt=prompt,
             max_tokens=FOREIGN_TRANSLATION_MAX_TOKENS,
         )
-    except Exception as exc:
+    except ModelClientError as exc:
         logger.info("Foreign translation assessment failed for %s: %s", result.original_url, exc)
+        if required_inference:
+            raise required_model_failure("librarian", exc) from exc
         return _mark_translation_unavailable(
             result,
             {
@@ -684,6 +908,32 @@ async def _assess_and_translate_foreign(
                 "original_title": original_title,
                 "original_summary": original_summary,
                 "error": str(exc)[:220],
+            },
+        )
+    except Exception as exc:
+        logger.info(
+            "Foreign translation assessment failed for %s: %s",
+            result.original_url,
+            type(exc).__name__,
+        )
+        if required_inference:
+            raise RequiredInferenceError(
+                stage="librarian",
+                code="model_failure",
+                status=type(exc).__name__,
+            ) from exc
+        return _mark_translation_unavailable(
+            result,
+            {
+                "translated": False,
+                "source_language": source_language,
+                "source_language_name": source_language_name,
+                "translator": _model_name(model_client),
+                "mode": "assess_failed",
+                "stage": "assess_and_translate",
+                "original_title": original_title,
+                "original_summary": original_summary,
+                "error": type(exc).__name__,
             },
         )
 
