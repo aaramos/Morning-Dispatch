@@ -709,9 +709,9 @@ def test_agentic_digest_clusters_and_early_ranks_before_batched_refinement(
     assert enrichment_translation_clients == [None]
     assert refinement_calls == [
         {
-            "count": 2,
-            "batch_size": 6,
-            "translation_client": translator,
+                "count": 2,
+                "batch_size": 4,
+                "translation_client": translator,
         }
     ]
     assert sum(result.tier != "dropped" for result in results) == 1

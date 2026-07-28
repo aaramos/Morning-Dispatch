@@ -2787,7 +2787,7 @@ async def _run_digest_core(
         )
     refinement_kwargs: dict[str, Any] = {}
     if agentic_v2:
-        refinement_kwargs["batch_size"] = 6
+        refinement_kwargs["batch_size"] = 4
         refinement_kwargs["required_inference"] = True
     try:
         article_results = await asyncio.wait_for(

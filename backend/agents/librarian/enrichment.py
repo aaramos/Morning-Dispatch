@@ -417,7 +417,11 @@ async def _refine_ranked_articles_batched(
     required_inference: bool = False,
 ) -> list[ArticleFetchResult]:
     """Use one Librarian request per bounded item batch, preserving list order."""
-    from backend.app.services.pipeline_budget import active_model_call_budget
+    from backend.app.services.pipeline_budget import (
+        ModelCallBudgetExceeded,
+        active_model_call_budget,
+        configure_model_call_stage,
+    )
 
     output = [
         result
@@ -454,19 +458,43 @@ async def _refine_ranked_articles_batched(
             and result.fetched
         ):
             model_indexes.append(index)
+    if (
+        required_inference
+        and len(model_indexes) < len(required_model_indexes)
+    ):
+        raise required_budget_exhausted("librarian")
 
     planned_batches = (
         (len(model_indexes) + batch_size - 1) // batch_size
         if model_client is not None
         else 0
     )
+    audit_candidate_count = sum(
+        result.tier != "dropped"
+        and (result.fetched or result.link_score >= 0.55)
+        for result in output
+    )
+    planned_repair_calls = 1 if required_inference and planned_batches else 0
+    if required_inference and planned_batches:
+        try:
+            configure_model_call_stage(
+                "librarian",
+                planned_calls=planned_batches,
+                repair_calls=1,
+                downstream_reservations={
+                    "source_audit": (
+                        (audit_candidate_count + 3) // 4
+                    )
+                    + 1,
+                    "editorial": 2,
+                    "critic": 2,
+                },
+            )
+        except ModelCallBudgetExceeded as error:
+            raise required_budget_exhausted("librarian") from error
     active_budget = active_model_call_budget()
     available_calls = (
-        max(
-            0,
-            active_budget.max_model_calls
-            - active_budget.current_model_calls,
-        )
+        active_budget.remaining_model_calls(stage="translation")
         if active_budget is not None
         else MAX_FOREIGN_TRANSLATIONS_PER_RUN + planned_batches
     )
@@ -475,7 +503,12 @@ async def _refine_ranked_articles_batched(
         # Preserve capacity for source audit, editorial, and critic after the
         # Librarian stage instead of allowing translation to consume the whole
         # aggregate build budget.
-        max(0, available_calls - planned_batches - 3),
+        max(
+            0,
+            available_calls
+            - planned_batches
+            - planned_repair_calls,
+        ),
     )
     translation_indexes = translation_candidates[:translation_limit]
     if (
@@ -487,16 +520,21 @@ async def _refine_ranked_articles_batched(
     # Translation is intentionally downstream of early rank in Agentic V2. It
     # remains per-document because each selected article requests a full body.
     if translation_indexes:
-        translated = await asyncio.gather(
-            *[
-                _assess_and_translate_foreign(
-                    output[index],
-                    model_client=translation_client,
-                    required_inference=required_inference,
-                )
-                for index in translation_indexes
-            ]
-        )
+        try:
+            translated = await asyncio.gather(
+                *[
+                    _assess_and_translate_foreign(
+                        output[index],
+                        model_client=translation_client,
+                        required_inference=required_inference,
+                    )
+                    for index in translation_indexes
+                ]
+            )
+        except ModelCallBudgetExceeded as error:
+            if required_inference:
+                raise required_budget_exhausted("librarian") from error
+            raise
         for index, result in zip(
             translation_indexes,
             translated,
@@ -508,25 +546,25 @@ async def _refine_ranked_articles_batched(
         model_indexes[offset : offset + batch_size]
         for offset in range(0, len(model_indexes), batch_size)
     ]
+    repair_available = True
     for batch_number, indexes in enumerate(batches, start=1):
         active_budget = active_model_call_budget()
         if active_budget is not None:
-            remaining_calls = (
-                active_budget.max_model_calls
-                - active_budget.current_model_calls
-            )
-            if remaining_calls <= 3 or not active_budget.can_make_model_call():
+            if not active_budget.can_make_model_call(stage="librarian"):
                 if required_inference:
                     raise required_budget_exhausted("librarian")
                 break
-        batch_results = await _enrich_librarian_batch(
+        batch_results, repair_used = await _enrich_librarian_batch(
             [output[index] for index in indexes],
             model_client=model_client,
             inference_run_id=inference_run_id,
             metrics_mode=metrics_mode,
             batch_number=batch_number,
             required_inference=required_inference,
+            allow_repair=repair_available,
         )
+        if repair_used:
+            repair_available = False
         for index, result in zip(indexes, batch_results, strict=True):
             output[index] = result
     return output
@@ -540,11 +578,12 @@ async def _enrich_librarian_batch(
     metrics_mode: str,
     batch_number: int,
     required_inference: bool = False,
-) -> list[ArticleFetchResult]:
+    allow_repair: bool = True,
+) -> tuple[list[ArticleFetchResult], bool]:
     if model_client is None or not results:
         if required_inference and results:
             raise required_model_unavailable("librarian")
-        return results
+        return results, False
     items = [
         {
             "id": str(index),
@@ -565,37 +604,56 @@ async def _enrich_librarian_batch(
                         "title": "concise title",
                         "summary": "summary under 70 words",
                         "keywords": ["short labels"],
-                        "content_type": "article|opinion|tutorial|podcast|discussion",
+                        "content_type": (
+                            "article|opinion|tutorial|podcast|"
+                            "newsletter_fallback|discussion"
+                        ),
                     }
                 ]
             },
             "items": items,
         },
         sort_keys=True,
+        separators=(",", ":"),
     )
-    started_at = perf_counter()
     response = None
     raw_items: list[object] | None = None
     attempt_prompt = prompt
-    for schema_attempt in range(1, 3 if required_inference else 2):
+    repair_used = False
+    structural_issue = "not_recorded"
+    max_attempts = (
+        2 if required_inference and allow_repair else 1
+    )
+    max_tokens = _librarian_batch_max_tokens(len(results))
+    for schema_attempt in range(1, max_attempts + 1):
         if schema_attempt == 2:
-            attempt_prompt = (
-                f"{prompt}\n\nYour previous response failed the required response "
-                "schema. Return exactly one valid item for every supplied id. "
-                "Return JSON only."
+            from backend.app.services.pipeline_budget import (
+                ModelCallBudgetExceeded,
+                claim_model_call_repair,
             )
+
+            try:
+                claim_model_call_repair("librarian")
+            except ModelCallBudgetExceeded as error:
+                raise required_budget_exhausted("librarian") from error
+            repair_used = True
+            attempt_prompt = _librarian_batch_repair_prompt(
+                results,
+                structural_issue=structural_issue,
+            )
+        attempt_started_at = perf_counter()
         try:
             if hasattr(model_client, "complete_json_with_metrics"):
                 response, payload = await model_client.complete_json_with_metrics(
                     system=LIBRARIAN_BATCH_SYSTEM_PROMPT,
                     prompt=attempt_prompt,
-                    max_tokens=min(2400, max(320, len(results) * 260)),
+                    max_tokens=max_tokens,
                 )
             else:
                 payload = await model_client.complete_json(
                     system=LIBRARIAN_BATCH_SYSTEM_PROMPT,
                     prompt=attempt_prompt,
-                    max_tokens=min(2400, max(320, len(results) * 260)),
+                    max_tokens=max_tokens,
                 )
         except TimeoutError as exc:
             if required_inference:
@@ -618,15 +676,21 @@ async def _enrich_librarian_batch(
                 "schema_error",
                 "invalid_response",
             }
-            if required_inference and invalid_output and schema_attempt == 1:
+            structural_issue = f"model_{exc.status}"
+            if (
+                required_inference
+                and invalid_output
+                and schema_attempt < max_attempts
+            ):
                 _record_librarian_batch_failure(
                     results[0],
                     model_client=model_client,
                     inference_run_id=inference_run_id,
                     metrics_mode=metrics_mode,
                     batch_number=batch_number,
+                    schema_attempt=schema_attempt,
                     prompt=attempt_prompt,
-                    started_at=started_at,
+                    started_at=attempt_started_at,
                     error=exc,
                 )
                 continue
@@ -637,8 +701,9 @@ async def _enrich_librarian_batch(
                     inference_run_id=inference_run_id,
                     metrics_mode=metrics_mode,
                     batch_number=batch_number,
+                    schema_attempt=schema_attempt,
                     prompt=attempt_prompt,
-                    started_at=started_at,
+                    started_at=attempt_started_at,
                     error=exc,
                 )
                 raise required_model_failure(
@@ -646,9 +711,13 @@ async def _enrich_librarian_batch(
                     exc,
                     attempts=schema_attempt,
                 ) from exc
-            return results
+            return results, False
 
-        if _valid_librarian_batch_payload(payload, len(results)):
+        structural_issue = _librarian_batch_payload_issue(
+            payload,
+            len(results),
+        )
+        if structural_issue is None:
             raw_items = payload["items"]
             break
         if not required_inference:
@@ -657,7 +726,7 @@ async def _enrich_librarian_batch(
                 "deterministic artifacts.",
                 batch_number,
             )
-            return results
+            return results, False
         _record_librarian_schema_failure(
             results[0],
             model_client=model_client,
@@ -665,12 +734,16 @@ async def _enrich_librarian_batch(
             metrics_mode=metrics_mode,
             batch_number=batch_number,
             schema_attempt=schema_attempt,
+            structural_issue=structural_issue,
             prompt=attempt_prompt,
-            started_at=started_at,
+            started_at=attempt_started_at,
             response=response,
         )
     if raw_items is None:
-        raise required_invalid_response("librarian")
+        raise required_invalid_response(
+            "librarian",
+            attempts=max_attempts,
+        )
     by_id = {
         str(item.get("id")): item
         for item in raw_items
@@ -705,21 +778,21 @@ async def _enrich_librarian_batch(
     )
     _record_model_metric(
         result=metric_result,
-        metrics_context=(
-            {
-                "run_id": inference_run_id,
-                "article_id": f"librarian-batch-{batch_number}",
-                "mode": f"{metrics_mode}_batch",
-            }
-            if inference_run_id
-            else None
+        metrics_context=_batch_metrics_context(
+            inference_run_id=inference_run_id,
+            metrics_mode=metrics_mode,
+            batch_number=batch_number,
+            suffix=f"attempt-{schema_attempt}",
         ),
         model_client=model_client,
         prompt=attempt_prompt,
         status="success",
         schema_valid=True,
         fallback_triggered=False,
-        total_ms=getattr(response, "total_ms", None) or _elapsed_ms(started_at),
+        total_ms=(
+            getattr(response, "total_ms", None)
+            or _elapsed_ms(attempt_started_at)
+        ),
         queue_wait_ms=getattr(response, "queue_wait_ms", None),
         ttft_ms=getattr(response, "ttft_ms", None),
         generation_ms=getattr(response, "generation_ms", None),
@@ -732,15 +805,69 @@ async def _enrich_librarian_batch(
             for item in enriched
         ),
     )
-    return enriched
+    return enriched, repair_used
 
 
-def _valid_librarian_batch_payload(payload: object, expected_items: int) -> bool:
-    if not isinstance(payload, dict) or set(payload) != {"items"}:
-        return False
+def _librarian_batch_max_tokens(candidate_count: int) -> int:
+    return min(2400, max(640, max(1, int(candidate_count)) * 360))
+
+
+def _librarian_batch_repair_prompt(
+    results: list[ArticleFetchResult],
+    *,
+    structural_issue: str,
+) -> str:
+    items = [
+        {
+            "id": str(index),
+            "title": str(result.title or "")[:240],
+            "source": str(
+                result.payload.source_name
+                or result.domain
+                or "unknown"
+            )[:160],
+            "evidence": str(
+                result.editor_summary
+                or result.excerpt
+                or result.text
+                or result.payload.raw_text
+                or ""
+            )[:1600],
+        }
+        for index, result in enumerate(results)
+    ]
+    return json.dumps(
+        {
+            "repair": {
+                "issue": structural_issue,
+                "required_ids": [
+                    str(index) for index in range(len(items))
+                ],
+                "instruction": (
+                    "Return exactly one schema-valid item per required id, "
+                    "in order. Return JSON only."
+                ),
+            },
+            "items": items,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _librarian_batch_payload_issue(
+    payload: object,
+    expected_items: int,
+) -> str | None:
+    if not isinstance(payload, dict):
+        return "payload_not_object"
+    if set(payload) != {"items"}:
+        return "top_level_fields"
     raw_items = payload.get("items")
-    if not isinstance(raw_items, list) or len(raw_items) != expected_items:
-        return False
+    if not isinstance(raw_items, list):
+        return "items_not_array"
+    if len(raw_items) != expected_items:
+        return "item_count"
     expected_ids = [str(index) for index in range(expected_items)]
     actual_ids: list[str] = []
     allowed_content_types = {
@@ -759,36 +886,45 @@ def _valid_librarian_batch_payload(payload: object, expected_items: int) -> bool
         "content_type",
     }
     for item in raw_items:
-        if (
-            not isinstance(item, dict)
-            or set(item) != required_item_fields
-            or not isinstance(item.get("id"), str)
-        ):
-            return False
+        if not isinstance(item, dict):
+            return "item_not_object"
+        if set(item) != required_item_fields:
+            return "item_fields"
+        if not isinstance(item.get("id"), str):
+            return "id_not_string"
         title = item.get("title")
         summary = item.get("summary")
         keywords = item.get("keywords")
         content_type = item.get("content_type")
         if not isinstance(title, str) or not title.strip():
-            return False
+            return "title"
         if (
             not isinstance(summary, str)
             or not summary.strip()
             or _word_count(summary) > 70
         ):
-            return False
+            return "summary"
         if (
             not isinstance(keywords, list)
             or not all(isinstance(keyword, str) for keyword in keywords)
         ):
-            return False
+            return "keywords"
         if (
             not isinstance(content_type, str)
             or content_type.strip().casefold() not in allowed_content_types
         ):
-            return False
+            return "content_type"
         actual_ids.append(item["id"])
-    return actual_ids == expected_ids
+    if actual_ids != expected_ids:
+        return "id_order"
+    return None
+
+
+def _valid_librarian_batch_payload(
+    payload: object,
+    expected_items: int,
+) -> bool:
+    return _librarian_batch_payload_issue(payload, expected_items) is None
 
 
 def _batch_metrics_context(
@@ -817,6 +953,7 @@ def _record_librarian_batch_failure(
     inference_run_id: str | None,
     metrics_mode: str,
     batch_number: int,
+    schema_attempt: int,
     prompt: str,
     started_at: float,
     error: ModelClientError,
@@ -827,6 +964,7 @@ def _record_librarian_batch_failure(
             inference_run_id=inference_run_id,
             metrics_mode=metrics_mode,
             batch_number=batch_number,
+            suffix=f"attempt-{schema_attempt}",
         ),
         model_client=model_client,
         prompt=prompt,
@@ -856,6 +994,7 @@ def _record_librarian_schema_failure(
     metrics_mode: str,
     batch_number: int,
     schema_attempt: int,
+    structural_issue: str,
     prompt: str,
     started_at: float,
     response: object | None,
@@ -866,7 +1005,7 @@ def _record_librarian_schema_failure(
             inference_run_id=inference_run_id,
             metrics_mode=metrics_mode,
             batch_number=batch_number,
-            suffix=f"schema-{schema_attempt}",
+            suffix=f"attempt-{schema_attempt}",
         ),
         model_client=model_client,
         prompt=prompt,
@@ -880,7 +1019,10 @@ def _record_librarian_schema_failure(
         prompt_tokens=getattr(response, "prompt_tokens", None),
         completion_tokens=getattr(response, "completion_tokens", None),
         tokens_per_sec=getattr(response, "tokens_per_sec", None),
-        error_detail="Librarian response failed schema validation",
+        error_detail=(
+            "Librarian response schema issue: "
+            f"{structural_issue}"
+        ),
     )
 
 

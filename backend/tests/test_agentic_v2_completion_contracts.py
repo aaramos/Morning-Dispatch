@@ -20,7 +20,11 @@ from backend.agents.librarian.enrichment import (
     enrich_articles,
     refine_ranked_articles_with_model,
 )
-from backend.agents.model import ModelClient, ModelClientError
+from backend.agents.model import (
+    ModelClient,
+    ModelClientError,
+    ModelResponse,
+)
 from backend.agents.research.evaluator import (
     evaluate_completed_brief,
     evaluation_has_experiment_evidence,
@@ -43,6 +47,7 @@ from backend.app.services.explore import (
 )
 from backend.app.services.pipeline_budget import (
     activate_model_call_budget,
+    consume_model_call,
     reset_model_call_budget,
 )
 from backend.app.services.strategy_learning import (
@@ -399,18 +404,44 @@ async def test_librarian_invalid_response_repairs_once_then_fails_closed() -> No
 
 
 @pytest.mark.anyio
+async def test_optional_librarian_model_error_keeps_deterministic_batch():
+    class FailedModel:
+        config = type("Config", (), {"model": "failed-model"})()
+
+        async def complete_json(self, **_kwargs):
+            raise ModelClientError("temporary failure", status="model_error")
+
+    original = [_article("First story"), _article("Second story")]
+    refined = await refine_ranked_articles_with_model(
+        original,
+        model_client=FailedModel(),
+        model_max_items=2,
+        batch_size=2,
+        required_inference=False,
+    )
+
+    assert [item.title for item in refined] == [
+        "First story",
+        "Second story",
+    ]
+    assert all(item.enrichment_source != "model" for item in refined)
+
+
+@pytest.mark.anyio
 async def test_librarian_parse_error_uses_one_batch_schema_repair() -> None:
     class ParseThenValidModel:
         def __init__(self) -> None:
             self.calls = 0
             self.system_prompts: list[str] = []
             self.user_prompts: list[str] = []
+            self.max_tokens: list[int] = []
             self.config = type("Config", (), {"model": "batch-model"})()
 
         async def complete_json(self, **kwargs):
             self.calls += 1
             self.system_prompts.append(str(kwargs["system"]))
             self.user_prompts.append(str(kwargs["prompt"]))
+            self.max_tokens.append(int(kwargs["max_tokens"]))
             if self.calls == 1:
                 raise ModelClientError("truncated JSON", status="parse_error")
             return {
@@ -422,16 +453,16 @@ async def test_librarian_parse_error_uses_one_batch_schema_repair() -> None:
                         "keywords": ["AI", "infrastructure"],
                         "content_type": "article",
                     }
-                    for index in range(6)
+                    for index in range(4)
                 ]
             }
 
     model = ParseThenValidModel()
     refined = await refine_ranked_articles_with_model(
-        [_article(f"Story {index}") for index in range(6)],
+        [_article(f"Story {index}") for index in range(4)],
         model_client=model,
-        model_max_items=6,
-        batch_size=6,
+        model_max_items=4,
+        batch_size=4,
         required_inference=True,
     )
 
@@ -441,9 +472,20 @@ async def test_librarian_parse_error_uses_one_batch_schema_repair() -> None:
         LIBRARIAN_BATCH_SYSTEM_PROMPT,
     ]
     assert "single top-level field named \"items\"" in model.system_prompts[0]
-    assert "previous response failed" in model.user_prompts[1]
+    repair = json.loads(model.user_prompts[1])
+    assert repair["repair"] == {
+        "issue": "model_parse_error",
+        "required_ids": ["0", "1", "2", "3"],
+        "instruction": (
+            "Return exactly one schema-valid item per required id, "
+            "in order. Return JSON only."
+        ),
+    }
+    assert len(model.user_prompts[1]) < 12_000
+    assert "truncated JSON" not in model.user_prompts[1]
+    assert model.max_tokens == [1440, 1440]
     assert [item.title for item in refined] == [
-        f"Clean title {index}" for index in range(6)
+        f"Clean title {index}" for index in range(4)
     ]
 
 
@@ -544,6 +586,201 @@ async def test_required_librarian_cannot_skip_eligible_items_with_zero_budget():
 
     assert error.value.stage == "librarian"
     assert error.value.code == "budget_exhausted"
+
+
+@pytest.mark.anyio
+async def test_required_librarian_cannot_skip_any_eligible_item():
+    class NeverCalledModel:
+        config = type("Config", (), {"model": "unused-model"})()
+
+        async def complete_json(self, **_kwargs):
+            raise AssertionError("partial required batch must not run")
+
+    with pytest.raises(RequiredInferenceError) as error:
+        await refine_ranked_articles_with_model(
+            [_article("First"), _article("Second")],
+            model_client=NeverCalledModel(),
+            model_max_items=1,
+            batch_size=4,
+            required_inference=True,
+        )
+
+    assert error.value.stage == "librarian"
+    assert error.value.code == "budget_exhausted"
+
+
+@pytest.mark.anyio
+async def test_librarian_records_each_physical_repair_call_exactly_once():
+    class ParseThenValidModel:
+        config = type(
+            "Config",
+            (),
+            {
+                "model": "metrics-model",
+                "route_name": "librarian",
+                "provider": "local",
+            },
+        )()
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete_json_with_metrics(self, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise ModelClientError(
+                    "invalid JSON",
+                    status="parse_error",
+                    total_ms=100,
+                    prompt_tokens=500,
+                    completion_tokens=1440,
+                )
+            payload = {
+                "items": [
+                    {
+                        "id": "0",
+                        "title": "Clean title",
+                        "summary": "Complete summary.",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                ]
+            }
+            return (
+                ModelResponse(
+                    content=json.dumps(payload),
+                    queue_wait_ms=1,
+                    ttft_ms=2,
+                    generation_ms=20,
+                    total_ms=30,
+                    prompt_tokens=450,
+                    completion_tokens=90,
+                    tokens_per_sec=4.5,
+                ),
+                payload,
+            )
+
+    model = ParseThenValidModel()
+    refined = await refine_ranked_articles_with_model(
+        [_article("Story")],
+        model_client=model,
+        model_max_items=1,
+        inference_run_id="librarian-physical-calls",
+        metrics_mode="agentic_v2",
+        batch_size=4,
+        required_inference=True,
+    )
+
+    assert refined[0].title == "Clean title"
+    assert model.calls == 2
+    assert inference_token_summary("librarian-physical-calls") == {
+        "prompt_tokens": 950,
+        "completion_tokens": 1530,
+        "total_tokens": 2480,
+        "model_call_count": 2,
+        "model_success_count": 1,
+        "model_failure_count": 1,
+        "completion_unavailable_count": 0,
+    }
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT article_id, status, schema_valid
+            FROM inference_metrics
+            WHERE run_id = ?
+            ORDER BY rowid
+            """,
+            ("librarian-physical-calls",),
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("librarian-batch-1-attempt-1", "parse_error", 0),
+        ("librarian-batch-1-attempt-2", "success", 1),
+    ]
+
+
+@pytest.mark.anyio
+async def test_librarian_allows_only_one_repair_across_all_batches():
+    class RepairThenSecondBatchInvalid:
+        config = type("Config", (), {"model": "bounded-repair"})()
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            if self.calls in {1, 3}:
+                return {"items": []}
+            return {
+                "items": [
+                    {
+                        "id": str(index),
+                        "title": f"Clean {index}",
+                        "summary": "Complete summary.",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                    for index in range(4)
+                ]
+            }
+
+    model = RepairThenSecondBatchInvalid()
+    with pytest.raises(RequiredInferenceError) as error:
+        await refine_ranked_articles_with_model(
+            [_article(f"Story {index}") for index in range(8)],
+            model_client=model,
+            model_max_items=8,
+            batch_size=4,
+            required_inference=True,
+        )
+
+    assert model.calls == 3
+    assert error.value.stage == "librarian"
+    assert error.value.code == "invalid_response"
+    assert error.value.attempts == 1
+
+
+@pytest.mark.anyio
+async def test_librarian_preflights_batches_repair_and_downstream_calls():
+    class BudgetedValidModel:
+        config = type("Config", (), {"model": "budgeted-model"})()
+
+        async def complete_json(self, *, prompt, **_kwargs):
+            consume_model_call(stage="librarian")
+            request = json.loads(prompt)
+            return {
+                "items": [
+                    {
+                        "id": item["id"],
+                        "title": f"Clean {item['id']}",
+                        "summary": "Complete summary.",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                    for item in request["items"]
+                ]
+            }
+
+    tracker, token = activate_model_call_budget(20)
+    try:
+        await refine_ranked_articles_with_model(
+            [_article(f"Story {index}") for index in range(8)],
+            model_client=BudgetedValidModel(),
+            model_max_items=8,
+            batch_size=4,
+            required_inference=True,
+        )
+    finally:
+        reset_model_call_budget(token)
+
+    assert tracker.current_model_calls == 2
+    assert tracker.stage_planned_model_calls["librarian"] == 2
+    assert tracker.stage_model_call_limits["librarian"] == 3
+    assert tracker.stage_model_repair_limits["librarian"] == 1
+    assert tracker.stage_model_call_reservations == {
+        "source_audit": 3,
+        "editorial": 2,
+        "critic": 2,
+    }
 
 
 @pytest.mark.anyio
