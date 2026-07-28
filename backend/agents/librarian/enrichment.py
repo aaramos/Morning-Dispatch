@@ -31,8 +31,9 @@ MAX_MODEL_SUMMARY_WORDS = 45
 MAX_MODEL_SUMMARY_CHARS = 500
 MAX_MODEL_KEYWORDS = 5
 MAX_MODEL_KEYWORD_CHARS = 48
-MAX_BATCH_EVIDENCE_CHARS = 4000
+MAX_BATCH_EVIDENCE_CHARS = 1000
 MAX_REPAIR_EVIDENCE_CHARS = 1000
+MAX_BATCH_USER_PROMPT_CHARS = 20_000
 # Per-article enrichment input clip: how much of the article body the librarian model
 # sees when writing the title/summary/keywords. Larger windows improve summary
 # faithfulness and entity coverage; sized for 32k+ context models (Qwen3.6-35B, Gemma-4).
@@ -481,13 +482,13 @@ async def _refine_ranked_articles_batched(
         and (result.fetched or result.link_score >= 0.55)
         for result in output
     )
-    planned_repair_calls = 1 if required_inference and planned_batches else 0
+    planned_repair_calls = planned_batches if required_inference else 0
     if required_inference and planned_batches:
         try:
             configure_model_call_stage(
                 "librarian",
                 planned_calls=planned_batches,
-                repair_calls=1,
+                repair_calls=planned_batches,
                 downstream_reservations={
                     "source_audit": (
                         (audit_candidate_count + 3) // 4
@@ -553,7 +554,6 @@ async def _refine_ranked_articles_batched(
         model_indexes[offset : offset + batch_size]
         for offset in range(0, len(model_indexes), batch_size)
     ]
-    repair_available = True
     for batch_number, indexes in enumerate(batches, start=1):
         active_budget = active_model_call_budget()
         if active_budget is not None:
@@ -561,17 +561,15 @@ async def _refine_ranked_articles_batched(
                 if required_inference:
                     raise required_budget_exhausted("librarian")
                 break
-        batch_results, repair_used = await _enrich_librarian_batch(
+        batch_results, _repair_used = await _enrich_librarian_batch(
             [output[index] for index in indexes],
             model_client=model_client,
             inference_run_id=inference_run_id,
             metrics_mode=metrics_mode,
             batch_number=batch_number,
             required_inference=required_inference,
-            allow_repair=repair_available,
+            allow_repair=required_inference,
         )
-        if repair_used:
-            repair_available = False
         for index, result in zip(indexes, batch_results, strict=True):
             output[index] = result
     return output
@@ -595,7 +593,7 @@ async def _enrich_librarian_batch(
         _librarian_batch_input(result, index=index)
         for index, result in enumerate(results)
     ]
-    prompt = json.dumps(
+    prompt = _bounded_librarian_batch_prompt(
         {
             "instruction": (
                 "Enrich every article independently. Return one item for every "
@@ -604,8 +602,6 @@ async def _enrich_librarian_batch(
             "response_schema": _librarian_batch_response_schema(),
             "items": items,
         },
-        sort_keys=True,
-        separators=(",", ":"),
     )
     response = None
     raw_items: list[object] | None = None
@@ -826,9 +822,9 @@ def _librarian_batch_input(
     index: int,
 ) -> dict[str, str]:
     evidence = str(
-        result.text
+        result.editor_summary
         or result.excerpt
-        or result.editor_summary
+        or result.text
         or result.payload.raw_text
         or ""
     )[:MAX_BATCH_EVIDENCE_CHARS]
@@ -869,7 +865,7 @@ def _librarian_batch_repair_prompt(
         }
         for index, result in enumerate(results)
     ]
-    return json.dumps(
+    return _bounded_librarian_batch_prompt(
         {
             "repair": {
                 "issue": structural_issue,
@@ -886,9 +882,49 @@ def _librarian_batch_repair_prompt(
             "response_schema": _librarian_batch_response_schema(),
             "items": items,
         },
+    )
+
+
+def _bounded_librarian_batch_prompt(payload: dict[str, object]) -> str:
+    """Serialize a complete batch while bounding only its evidence fields."""
+    prompt = json.dumps(
+        payload,
+        ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     )
+    if len(prompt) <= MAX_BATCH_USER_PROMPT_CHARS:
+        return prompt
+
+    compact_payload = dict(payload)
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list):
+        return prompt
+    compact_items = [
+        dict(item) if isinstance(item, dict) else item
+        for item in raw_items
+    ]
+    compact_payload["items"] = compact_items
+    while len(prompt) > MAX_BATCH_USER_PROMPT_CHARS:
+        evidence_items = [
+            item
+            for item in compact_items
+            if isinstance(item, dict) and str(item.get("evidence") or "")
+        ]
+        if not evidence_items:
+            break
+        excess = len(prompt) - MAX_BATCH_USER_PROMPT_CHARS
+        reduction = max(1, (excess + len(evidence_items) - 1) // len(evidence_items))
+        for item in evidence_items:
+            evidence = str(item.get("evidence") or "")
+            item["evidence"] = evidence[: max(0, len(evidence) - reduction)]
+        prompt = json.dumps(
+            compact_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    return prompt
 
 
 def _librarian_batch_payload_issue(
