@@ -405,6 +405,103 @@ def _backup_database(source_path: Path, destination_path: Path) -> None:
             destination.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
+def _verify_database_backup(
+    database_snapshot: Path,
+    expected_scheduled_assignments: dict[str, int],
+) -> dict[str, Any]:
+    with _readonly_connection(database_snapshot) as connection:
+        integrity_rows = connection.execute("PRAGMA integrity_check").fetchall()
+        integrity_check = [str(row[0]) for row in integrity_rows]
+        scheduled_assignments = _scheduled_assignment_counts(
+            connection,
+            _table_names(connection),
+        )
+    if integrity_check != ["ok"]:
+        raise RolloutError(
+            "database backup failed SQLite integrity verification: "
+            + ", ".join(integrity_check)
+        )
+    if scheduled_assignments != expected_scheduled_assignments:
+        raise RolloutError(
+            "database backup does not match the pre-normalization scheduled "
+            "assignment audit"
+        )
+    return {
+        "integrity_check": "ok",
+        "scheduled_assignments": scheduled_assignments,
+        "matches_preparation_report": True,
+    }
+
+
+def _normalize_unversioned_schedules(
+    database_path: Path,
+    *,
+    expected_count: int,
+) -> int:
+    connection = sqlite3.connect(database_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        tables = _table_names(connection)
+        if "topic_profiles" not in tables:
+            raise RolloutError("topic_profiles table is missing")
+        if "scheduled_research_version" not in _columns(
+            connection,
+            "topic_profiles",
+        ):
+            raise RolloutError(
+                "topic_profiles.scheduled_research_version column is missing"
+            )
+        before = _scheduled_assignment_counts(connection, tables)
+        invalid = int(before["invalid"])
+        unversioned = int(before["unversioned"])
+        if invalid:
+            raise RolloutError(
+                "scheduled topics contain invalid explicit research versions "
+                f"(invalid={invalid})"
+            )
+        if unversioned != expected_count:
+            raise RolloutError(
+                "scheduled assignments changed after backup; refusing "
+                f"normalization (expected={expected_count}, actual={unversioned})"
+            )
+        cursor = connection.execute(
+            """
+            UPDATE topic_profiles
+            SET scheduled_research_version = 1
+            WHERE schedule IS NOT NULL
+              AND trim(schedule) <> ''
+              AND scheduled_research_version IS NULL
+            """
+        )
+        if int(cursor.rowcount) != expected_count:
+            raise RolloutError(
+                "scheduled assignment normalization updated an unexpected "
+                f"number of rows (expected={expected_count}, actual={cursor.rowcount})"
+            )
+        after = _scheduled_assignment_counts(connection, tables)
+        if int(after["invalid"]) or int(after["unversioned"]):
+            raise RolloutError(
+                "scheduled assignment normalization did not produce explicit "
+                "V1/V2 assignments"
+            )
+        if (
+            int(after["v1"]) != int(before["v1"]) + expected_count
+            or int(after["v2"]) != int(before["v2"])
+        ):
+            raise RolloutError(
+                "scheduled assignment normalization changed explicit V1/V2 "
+                "assignments"
+            )
+        connection.commit()
+        return expected_count
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def _validate_release_id(release_id: str) -> None:
     if not RELEASE_ID_PATTERN.fullmatch(release_id) or ".." in release_id:
         raise RolloutError(
@@ -435,7 +532,10 @@ def _prepare_plan(
         explicit_pid=explicit_pid,
         pid_file=pid_file,
     )
-    _require_ui_selectable_v1_default(report)
+    unversioned_schedules = _require_ui_selectable_v1_default(
+        report,
+        allow_unversioned=True,
+    )
     if int(report["active_builds"]["count"]) != 0:
         raise RolloutError(
             f"prepare refuses while {report['active_builds']['count']} builds are active"
@@ -460,12 +560,23 @@ def _prepare_plan(
         "ui_selectable_versions": [1, 2],
         "ui_selection_requires_activation": False,
         "scheduled_assignments": report["scheduled_assignments"],
+        "scheduled_normalization": {
+            "planned": unversioned_schedules > 0,
+            "from": None,
+            "to": 1,
+            "count": unversioned_schedules,
+            "applied": False,
+        },
         "restart_performed": False,
     }
     return plan, report
 
 
-def _require_ui_selectable_v1_default(report: dict[str, Any]) -> None:
+def _require_ui_selectable_v1_default(
+    report: dict[str, Any],
+    *,
+    allow_unversioned: bool = False,
+) -> int:
     runtime_default = int(
         report.get("runtime", {}).get("configured_research_version") or 0
     )
@@ -479,11 +590,17 @@ def _require_ui_selectable_v1_default(report: dict[str, Any]) -> None:
         raise RolloutError("scheduled research-version evidence is missing")
     invalid = int(scheduled.get("invalid") or 0)
     unversioned = int(scheduled.get("unversioned") or 0)
-    if invalid or unversioned:
+    if invalid:
+        raise RolloutError(
+            "scheduled topics contain invalid explicit research versions "
+            f"(invalid={invalid})"
+        )
+    if unversioned and not allow_unversioned:
         raise RolloutError(
             "scheduled topics must have explicit V1/V2 assignments before "
-            f"prepare (invalid={invalid}, unversioned={unversioned})"
+            f"prepare (unversioned={unversioned})"
         )
+    return unversioned
 
 
 def prepare_release(
@@ -524,6 +641,10 @@ def prepare_release(
         database_snapshot = temporary_path / "database.sqlite3"
         _backup_database(database_path, database_snapshot)
         os.chmod(database_snapshot, 0o600)
+        backup_verification = _verify_database_backup(
+            database_snapshot,
+            report["scheduled_assignments"],
+        )
 
         env_snapshot: str | None = None
         if env_file.exists():
@@ -546,22 +667,49 @@ def prepare_release(
             shutil.copytree(frontend_dist, target)
             frontend_snapshot = target.name
 
-        second_report = build_report(
+        pre_normalization_report = build_report(
             project_root=project_root,
             database_path=database_path,
             env_file=env_file,
             explicit_pid=explicit_pid,
             pid_file=pid_file,
         )
-        _require_ui_selectable_v1_default(second_report)
-        if int(second_report["active_builds"]["count"]) != 0:
+        expected_unversioned = int(plan["scheduled_normalization"]["count"])
+        observed_unversioned = _require_ui_selectable_v1_default(
+            pre_normalization_report,
+            allow_unversioned=True,
+        )
+        if observed_unversioned != expected_unversioned:
+            raise RolloutError(
+                "scheduled assignments changed after backup; release was not created"
+            )
+        if int(pre_normalization_report["active_builds"]["count"]) != 0:
             raise RolloutError("a build became active during prepare; release was not created")
         dirty_paths = _dirty_paths(project_root)
         if dirty_paths:
             raise RolloutError("the Git worktree changed during prepare; release was not created")
-        if second_report["git_revision"] != report["git_revision"]:
+        if pre_normalization_report["git_revision"] != report["git_revision"]:
             raise RolloutError("the Git revision changed during prepare; release was not created")
 
+        normalized_count = _normalize_unversioned_schedules(
+            database_path,
+            expected_count=expected_unversioned,
+        )
+        qualification_report = build_report(
+            project_root=project_root,
+            database_path=database_path,
+            env_file=env_file,
+            explicit_pid=explicit_pid,
+            pid_file=pid_file,
+        )
+        _require_ui_selectable_v1_default(qualification_report)
+        if int(qualification_report["active_builds"]["count"]) != 0:
+            raise RolloutError("a build became active during prepare; release was not created")
+        scheduled_normalization = {
+            **plan["scheduled_normalization"],
+            "applied": True,
+            "count": normalized_count,
+        }
         manifest = {
             "format_version": FORMAT_VERSION,
             "release_id": release_id,
@@ -574,6 +722,7 @@ def prepare_release(
                 "source_path": str(database_path),
                 "snapshot": database_snapshot.name,
                 "restore_policy": "disaster-recovery-only",
+                "backup_verification": backup_verification,
             },
             "environment": {
                 "source_path": str(env_file),
@@ -587,7 +736,8 @@ def prepare_release(
                 "source_tree_sha256": frontend_digest,
                 "snapshot": frontend_snapshot,
             },
-            "qualification_report": second_report,
+            "scheduled_normalization": scheduled_normalization,
+            "qualification_report": qualification_report,
         }
         manifest["artifacts"] = _artifact_checksums(temporary_path)
         _atomic_json_write(temporary_path / "manifest.json", manifest)
@@ -600,6 +750,7 @@ def prepare_release(
     return {
         **plan,
         "apply": True,
+        "scheduled_normalization": scheduled_normalization,
         "manifest": str(release_root / release_id / "manifest.json"),
     }
 

@@ -182,7 +182,7 @@ def test_prepare_dry_run_has_no_side_effects(tmp_path: Path) -> None:
     assert not paths["release_root"].exists()
 
 
-def test_prepare_requires_v1_default_and_explicit_scheduled_versions(
+def test_prepare_plans_then_normalizes_null_schedules_after_verified_backup(
     tmp_path: Path,
 ) -> None:
     paths = _create_checkout(tmp_path)
@@ -191,21 +191,103 @@ def test_prepare_requires_v1_default_and_explicit_scheduled_versions(
             """
             UPDATE topic_profiles
             SET scheduled_research_version = NULL
-            WHERE topic_id IN ('scheduled-v1', 'scheduled-v2')
+            WHERE topic_id = 'scheduled-v1'
             """
         )
 
-    with pytest.raises(RolloutError, match="explicit V1/V2 assignments"):
-        _prepare(paths, apply=False)
+    dry_run = _prepare(paths, apply=False)
 
+    assert dry_run["scheduled_normalization"] == {
+        "planned": True,
+        "from": None,
+        "to": 1,
+        "count": 1,
+        "applied": False,
+    }
+    with sqlite3.connect(paths["database"]) as connection:
+        assert connection.execute(
+            """
+            SELECT scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = 'scheduled-v1'
+            """
+        ).fetchone()[0] is None
+
+    result = _prepare(paths, apply=True)
+    manifest_path = Path(str(result["manifest"]))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert result["scheduled_normalization"]["applied"] is True
+    assert manifest["scheduled_normalization"]["count"] == 1
+    assert manifest["database"]["backup_verification"] == {
+        "integrity_check": "ok",
+        "scheduled_assignments": {
+            "v1": 0,
+            "v2": 1,
+            "invalid": 0,
+            "unversioned": 1,
+            "scheduled_total": 2,
+        },
+        "matches_preparation_report": True,
+    }
+    with sqlite3.connect(manifest_path.parent / "database.sqlite3") as connection:
+        assert connection.execute(
+            """
+            SELECT scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = 'scheduled-v1'
+            """
+        ).fetchone()[0] is None
+        assert connection.execute(
+            """
+            SELECT scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = 'scheduled-v2'
+            """
+        ).fetchone()[0] == 2
+    with sqlite3.connect(paths["database"]) as connection:
+        assert connection.execute(
+            """
+            SELECT scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = 'scheduled-v1'
+            """
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            """
+            SELECT scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = 'scheduled-v2'
+            """
+        ).fetchone()[0] == 2
+
+
+def test_prepare_requires_v1_default_and_rejects_invalid_scheduled_versions(
+    tmp_path: Path,
+) -> None:
+    paths = _create_checkout(tmp_path)
     with sqlite3.connect(paths["database"]) as connection:
         connection.execute(
             """
             UPDATE topic_profiles
-            SET scheduled_research_version = 1
-            WHERE scheduled_research_version IS NULL
+            SET scheduled_research_version = 9
+            WHERE topic_id = 'scheduled-v1'
             """
         )
+
+    with pytest.raises(RolloutError, match="invalid explicit"):
+        _prepare(paths, apply=False)
+    with pytest.raises(RolloutError, match="invalid explicit"):
+        _prepare(paths, apply=True)
+    assert not paths["release_root"].exists()
+    with sqlite3.connect(paths["database"]) as connection:
+        assert connection.execute(
+            """
+            SELECT scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = 'scheduled-v1'
+            """
+        ).fetchone()[0] == 9
+
     paths["env_file"].write_text(
         "MORNING_DISPATCH_RESEARCH_VERSION=2\n",
         encoding="utf-8",
@@ -294,6 +376,14 @@ def test_rollback_restores_v1_and_frontend_but_preserves_v2_database_rows(
     tmp_path: Path,
 ) -> None:
     paths = _create_checkout(tmp_path)
+    with sqlite3.connect(paths["database"]) as connection:
+        connection.execute(
+            """
+            UPDATE topic_profiles
+            SET scheduled_research_version = NULL
+            WHERE topic_id = 'scheduled-v1'
+            """
+        )
     prepared = _prepare(paths, apply=True)
     manifest_path = Path(str(prepared["manifest"]))
     activate_release(manifest_path=manifest_path, target=2, apply=True)
@@ -342,6 +432,20 @@ def test_rollback_restores_v1_and_frontend_but_preserves_v2_database_rows(
             WHERE session_id = 'post-activate-v2' AND research_version = 2
             """
         ).fetchone()[0] == 1
+        assert connection.execute(
+            """
+            SELECT scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = 'scheduled-v1'
+            """
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            """
+            SELECT scheduled_research_version
+            FROM topic_profiles
+            WHERE topic_id = 'scheduled-v2'
+            """
+        ).fetchone()[0] == 2
 
 
 def test_rollback_requires_explicit_v1_acknowledgement(tmp_path: Path) -> None:
