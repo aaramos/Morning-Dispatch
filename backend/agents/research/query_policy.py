@@ -2,9 +2,60 @@
 
 from __future__ import annotations
 
+import re
 from typing import List
 
 from backend.agents.research.observations import ProductionSourceObservation
+
+_MARKET_TICKER_RE = re.compile(
+    r"^(?:[A-Z]{1,5}|[0-9]{3,6}[A-Z]?)(?:\.[A-Z]{1,4})?$"
+)
+
+
+def market_tickers_from_query(
+    value: str,
+    *,
+    allowed_tickers: List[str] | None = None,
+) -> List[str]:
+    """Parse a ticker-only query without resolving prose into new symbols."""
+    allowed = (
+        {
+            str(ticker).strip().lstrip("$").upper()
+            for ticker in allowed_tickers
+            if str(ticker).strip()
+        }
+        if allowed_tickers is not None
+        else None
+    )
+    tickers: List[str] = []
+    seen: set[str] = set()
+    for raw_token in re.split(r"[\s,|]+", str(value or "").strip()):
+        if not raw_token or raw_token.upper() == "OR":
+            continue
+        ticker = raw_token.lstrip("$").upper()
+        if (
+            not _MARKET_TICKER_RE.fullmatch(ticker)
+            or ticker.isdigit()
+            or (allowed is not None and ticker not in allowed)
+        ):
+            raise ValueError("Markets query revisions must contain approved tickers only.")
+        if ticker not in seen:
+            tickers.append(ticker)
+            seen.add(ticker)
+    if not tickers:
+        raise ValueError("Markets query revisions must retain at least one approved ticker.")
+    return tickers
+
+
+def canonical_market_ticker_query(
+    value: str,
+    *,
+    allowed_tickers: List[str] | None = None,
+) -> str:
+    """Return the canonical persisted form of a validated ticker-only query."""
+    return ", ".join(
+        market_tickers_from_query(value, allowed_tickers=allowed_tickers)
+    )
 
 
 def narrow_query(original_query: str, add_terms: List[str]) -> str:

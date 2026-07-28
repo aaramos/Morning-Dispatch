@@ -14,6 +14,8 @@ from backend.agents.research.observations import (
     observe_production_source_results,
 )
 from backend.agents.research.query_policy import (
+    canonical_market_ticker_query,
+    market_tickers_from_query,
     production_stop_reason,
     should_continue_probing,
 )
@@ -106,6 +108,7 @@ async def _model_production_query_revision(
     *,
     required_terms: list[str],
     forbidden_terms: list[str],
+    allowed_market_tickers: list[str] | None = None,
 ) -> Dict[str, Any]:
     from backend.app.services.model_routing import client_for_agent
 
@@ -122,7 +125,15 @@ async def _model_production_query_revision(
                 "immutable_constraints": {
                     "required_terms": required_terms,
                     "forbidden_terms": forbidden_terms,
+                    "allowed_market_tickers": allowed_market_tickers or [],
                 },
+                "market_query_contract": (
+                    "Return a comma-separated non-empty subset of "
+                    "allowed_market_tickers only. Never return company names, prose, "
+                    "or an unlisted ticker."
+                    if source == "markets"
+                    else None
+                ),
             },
             sort_keys=True,
         ),
@@ -138,11 +149,43 @@ def _validated_revision(
     required_terms: List[str],
     forbidden_terms: List[str],
     minimum_year: int | None = None,
+    source: str | None = None,
+    allowed_market_tickers: List[str] | None = None,
 ) -> tuple[str, str]:
     query = str(payload.get("query") or "").strip()
     mutation_type = str(payload.get("mutation_type") or "").strip().lower()
     if mutation_type not in {"broaden", "narrow", "diversify"}:
         raise ValueError("Query revision returned an invalid mutation_type.")
+    if source == "markets":
+        current_tickers = market_tickers_from_query(
+            current_query,
+            allowed_tickers=allowed_market_tickers,
+        )
+        revised_tickers = market_tickers_from_query(
+            query,
+            allowed_tickers=allowed_market_tickers,
+        )
+        current_set = set(current_tickers)
+        revised_set = set(revised_tickers)
+        if revised_set == current_set:
+            raise ValueError("Markets query revision did not change the ticker set.")
+        if mutation_type == "narrow" and not revised_set < current_set:
+            raise ValueError("Markets narrow revision must remove only approved tickers.")
+        if mutation_type == "broaden" and not current_set < revised_set:
+            raise ValueError("Markets broaden revision must add only approved tickers.")
+        if mutation_type == "diversify" and (
+            revised_set < current_set or current_set < revised_set
+        ):
+            raise ValueError(
+                "Markets diversify revision must exchange approved tickers."
+            )
+        return (
+            canonical_market_ticker_query(
+                query,
+                allowed_tickers=allowed_market_tickers,
+            ),
+            mutation_type,
+        )
     if not query or query.casefold() == current_query.casefold():
         raise ValueError("Query revision did not produce a new query.")
     folded_query = query.casefold()
@@ -238,6 +281,7 @@ async def run_production_adaptive_source_search(
     max_elapsed_ms: int = 30_000,
     minimum_year: int | None = None,
     query_revision_call: QueryRevisionCall | None = None,
+    allowed_market_tickers: list[str] | None = None,
 ) -> ProductionAdaptiveSearchResult[CandidateT]:
     """Run bounded adaptive probes against one real production source adapter."""
     required_terms = _clean_constraints(required_terms)
@@ -246,6 +290,12 @@ async def run_production_adaptive_source_search(
     max_model_calls = max(0, min(int(max_model_calls), max_rounds - 1))
     max_elapsed_ms = max(100, int(max_elapsed_ms))
     current_query = initial_query.strip()[:500]
+    if source == "markets":
+        allowed_market_tickers = _clean_constraints(allowed_market_tickers)
+        current_query = canonical_market_ticker_query(
+            current_query,
+            allowed_tickers=allowed_market_tickers,
+        )
     if not current_query:
         raise ValueError("An initial production source query is required.")
 
@@ -345,6 +395,7 @@ async def run_production_adaptive_source_search(
                         observation,
                         required_terms=required_terms,
                         forbidden_terms=forbidden_terms,
+                        allowed_market_tickers=allowed_market_tickers,
                     )
                 else:
                     revision_call = query_revision_call(
@@ -366,6 +417,8 @@ async def run_production_adaptive_source_search(
                     required_terms=required_terms,
                     forbidden_terms=forbidden_terms,
                     minimum_year=minimum_year,
+                    source=source,
+                    allowed_market_tickers=allowed_market_tickers,
                 )
                 reason = "revision_requested"
             except TimeoutError:

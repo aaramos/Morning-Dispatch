@@ -4,6 +4,8 @@ import asyncio
 from datetime import UTC, datetime
 import sqlite3
 
+import pytest
+
 from backend.agents.digestor.base import NormalizedPayload
 from backend.agents.discovery.registry import SourceRegistry
 from backend.agents.discovery.runner import DiscoveryRunner
@@ -75,6 +77,44 @@ class AdaptiveFakeAdapter:
         return candidate.payload
 
 
+class AdaptiveFamilyFakeAdapter:
+    cost_profile = CostProfile(label="test", timeout_seconds=2.0)
+    good_for = ("broad_discovery",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.profiles: list[TopicProfile] = []
+        self.queries: list[str] = []
+
+    async def query(
+        self,
+        profile: TopicProfile,
+        _context: SourceAdapterContext,
+    ) -> list[Candidate]:
+        self.profiles.append(profile)
+        query = profile.query_for_source(self.name)
+        self.queries.append(query)
+        count = 1 if len(self.queries) == 1 else 5
+        ticker = (
+            profile.source_queries.get("markets", ("NVDA",))[0]
+            if self.name == "markets"
+            else None
+        )
+        return [
+            _family_candidate(
+                self.name,
+                index,
+                query=query,
+                ticker=ticker,
+                score=0.2 if count == 1 else 0.9,
+            )
+            for index in range(count)
+        ]
+
+    async def fetch(self, candidate: Candidate) -> NormalizedPayload:
+        return candidate.payload
+
+
 def _candidate(index: int, *, score: float, query: str) -> Candidate:
     payload = NormalizedPayload(
         id=f"candidate-{query}-{index}",
@@ -100,6 +140,38 @@ def _candidate(index: int, *, score: float, query: str) -> Candidate:
         payload=payload,
         score=score,
         reason="Matches Acme safety regulation.",
+    )
+
+
+def _family_candidate(
+    source: str,
+    index: int,
+    *,
+    query: str,
+    ticker: str | None,
+    score: float,
+) -> Candidate:
+    metadata = {
+        "title": f"Acme market evidence {index}",
+        "story_cluster_id": f"{source}-cluster-{index}",
+        "authority_tier": "primary",
+        "search_query": query,
+    }
+    if ticker:
+        metadata["ticker"] = ticker
+    return Candidate(
+        adapter=source,
+        payload=NormalizedPayload(
+            id=f"{source}-{len(query)}-{index}",
+            source_type="market_snapshot" if source == "markets" else source,
+            source_name="Primary source",
+            original_url=f"https://{source}.example/item/{len(query)}/{index}",
+            published_at=datetime.now(UTC).isoformat(),
+            raw_text=f"Acme market evidence {index} from an approved source.",
+            metadata=metadata,
+        ),
+        score=score,
+        reason="Matches the requested evidence.",
     )
 
 
@@ -335,6 +407,336 @@ def test_discovery_runner_adopts_real_adaptive_query_and_persists_lineage(
     assert attempts[1]["adopted"] is True
     assert attempts[1]["observation"]["cluster_count"] == 5
     assert attempts[1]["budget"]["query_rounds_limit"] == 3
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "web_search",
+        "google_news",
+        "reddit",
+        "podcasts",
+        "foreign_media",
+        "academic",
+        "regulatory",
+        "hacker_news",
+        "youtube",
+        "markets",
+        "collections",
+        "gmail",
+    ],
+)
+def test_every_adaptive_source_family_revises_with_truthful_lineage(
+    source,
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    adapter = AdaptiveFamilyFakeAdapter(source)
+    source_queries = (
+        {"markets": ["NVDA", "TSM"]}
+        if source == "markets"
+        else {source: ["Acme market"]}
+    )
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": f"topic-{source}",
+            "statement": "Track Acme market evidence",
+            "scope": "Acme market evidence",
+            "source_queries": source_queries,
+            "source_selection": {
+                source: True,
+                "gmail": source == "gmail",
+                "collections": source == "collections",
+            },
+            "gmail_rules": {
+                "include_senders": ["approved@example.com"],
+                "approval_required": True,
+            },
+            "requested_sources": [
+                {
+                    "adapter": "collections",
+                    "ref": "approved-private-collection",
+                }
+            ],
+        }
+    )
+
+    async def revise(source_name, current_query, _observation, **_kwargs):
+        if source_name == "markets":
+            assert current_query == "NVDA, TSM"
+            return {
+                "query": "NVDA",
+                "mutation_type": "narrow",
+                "reason": "TSM returned low-relevance evidence.",
+            }
+        return {
+            "query": f"{current_query} primary evidence",
+            "mutation_type": "narrow",
+            "reason": "The first probe was sparse.",
+        }
+
+    async def keep_candidates(_profile, candidates, **_kwargs):
+        return candidates
+
+    monkeypatch.setattr(
+        "backend.agents.research.search_controller._model_production_query_revision",
+        revise,
+    )
+    monkeypatch.setattr(
+        "backend.agents.discovery.query_refiner.screen_candidates",
+        keep_candidates,
+    )
+
+    exploration_id = f"family-{source}"
+    result = asyncio.run(
+        DiscoveryRunner(SourceRegistry([adapter])).run(
+            profile,
+            source_selection=profile.source_selection,
+            context=SourceAdapterContext(
+                exploration_id=exploration_id,
+                lookback_hours=24,
+                candidate_limit=20,
+            ),
+            adaptive_search=True,
+        )
+    )
+
+    assert len(adapter.queries) == 2
+    assert len(result.candidates) == 6
+    assert all(
+        candidate.payload.metadata.get("adaptive_query_attempt_id")
+        for candidate in result.candidates
+    )
+    attempts = list_query_attempt_records(exploration_id)
+    assert [attempt["stop_reason"] for attempt in attempts] == [
+        "revision_requested",
+        "sufficient_evidence",
+    ]
+    assert attempts[1]["parent_attempt_id"] == attempts[0]["attempt_id"]
+    assert attempts[1]["mutation_type"] == "narrow"
+    assert attempts[1]["adopted"] is True
+    assert attempts[1]["observation"]["result_count"] == 5
+    if source == "markets":
+        assert adapter.queries == ["NVDA TSM", "NVDA"]
+        assert result.profile.source_queries["markets"] == ("NVDA",)
+        assert {candidate.payload.metadata["ticker"] for candidate in result.candidates} == {
+            "NVDA"
+        }
+    if source in {"gmail", "collections"}:
+        for observed_profile in adapter.profiles:
+            assert observed_profile.gmail_rules == profile.gmail_rules
+            assert observed_profile.requested_sources == profile.requested_sources
+            assert observed_profile.source_selection == profile.source_selection
+
+
+def test_unselected_private_sources_never_probe_or_persist_lineage(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    gmail = AdaptiveFamilyFakeAdapter("gmail")
+    collections = AdaptiveFamilyFakeAdapter("collections")
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "topic-private-disabled",
+            "statement": "Track Acme market evidence",
+            "source_queries": {
+                "gmail": ["Acme market"],
+                "collections": ["Acme market"],
+            },
+            "source_selection": {"gmail": False, "collections": False},
+            "gmail_rules": {
+                "include_senders": ["approved@example.com"],
+                "approval_required": True,
+            },
+        }
+    )
+
+    result = asyncio.run(
+        DiscoveryRunner(SourceRegistry([gmail, collections])).run(
+            profile,
+            source_selection=profile.source_selection,
+            context=SourceAdapterContext(
+                exploration_id="private-disabled",
+                lookback_hours=24,
+                candidate_limit=20,
+            ),
+            adaptive_search=True,
+        )
+    )
+
+    assert gmail.queries == []
+    assert collections.queries == []
+    assert result.candidates == ()
+    assert {status.status for status in result.statuses} == {"skipped"}
+    assert list_query_attempt_records("private-disabled") == []
+
+
+def test_markets_rejects_prose_and_unapproved_ticker_without_invention(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    adapter = AdaptiveFamilyFakeAdapter("markets")
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "topic-market-safe",
+            "statement": "Track Nvidia and TSMC market evidence",
+            "scope": "Nvidia and TSMC market evidence",
+            "source_queries": {"markets": ["NVDA", "TSM"]},
+            "source_selection": {"markets": True},
+        }
+    )
+
+    async def unsafe_revision(*_args, **_kwargs):
+        return {
+            "query": "AAPL Apple growth opportunity",
+            "mutation_type": "diversify",
+            "reason": "Invent a different company.",
+        }
+
+    async def keep_candidates(_profile, candidates, **_kwargs):
+        return candidates
+
+    monkeypatch.setattr(
+        "backend.agents.research.search_controller._model_production_query_revision",
+        unsafe_revision,
+    )
+    monkeypatch.setattr(
+        "backend.agents.discovery.query_refiner.screen_candidates",
+        keep_candidates,
+    )
+
+    result = asyncio.run(
+        DiscoveryRunner(SourceRegistry([adapter])).run(
+            profile,
+            source_selection=profile.source_selection,
+            context=SourceAdapterContext(
+                exploration_id="market-safe",
+                lookback_hours=24,
+                candidate_limit=20,
+            ),
+            adaptive_search=True,
+        )
+    )
+
+    assert adapter.queries == ["NVDA TSM"]
+    assert result.profile.source_queries["markets"] == ("NVDA", "TSM")
+    assert all(
+        candidate.payload.metadata["ticker"] in {"NVDA", "TSM"}
+        for candidate in result.candidates
+    )
+    attempts = list_query_attempt_records("market-safe")
+    assert len(attempts) == 1
+    assert attempts[0]["query"] == "NVDA, TSM"
+    assert attempts[0]["stop_reason"] == "constraint_preservation_blocked"
+    assert attempts[0]["adopted"] is True
+
+
+def test_markets_never_probe_when_constraints_remove_all_approved_tickers(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    adapter = AdaptiveFamilyFakeAdapter("markets")
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "topic-market-excluded",
+            "statement": "Track Nvidia market evidence",
+            "source_queries": {"markets": ["NVDA"]},
+            "source_selection": {"markets": True},
+            "exclusions": ["NVDA"],
+        }
+    )
+
+    result = asyncio.run(
+        DiscoveryRunner(SourceRegistry([adapter])).run(
+            profile,
+            source_selection=profile.source_selection,
+            context=SourceAdapterContext(
+                exploration_id="market-excluded",
+                lookback_hours=24,
+                candidate_limit=20,
+            ),
+            adaptive_search=True,
+        )
+    )
+
+    assert adapter.queries == []
+    assert result.candidates == ()
+    assert result.statuses[0].reason_code == "constraint_preservation_blocked"
+    assert list_query_attempt_records("market-excluded") == []
+
+
+def test_markets_never_substitutes_a_canned_ticker_basket(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    adapter = AdaptiveFamilyFakeAdapter("markets")
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "topic-market-no-ticker",
+            "statement": "Track broad public market conditions",
+            "source_selection": {"markets": True},
+        }
+    )
+
+    result = asyncio.run(
+        DiscoveryRunner(SourceRegistry([adapter])).run(
+            profile,
+            source_selection=profile.source_selection,
+            context=SourceAdapterContext(
+                exploration_id="market-no-ticker",
+                lookback_hours=24,
+                candidate_limit=20,
+            ),
+            adaptive_search=True,
+        )
+    )
+
+    assert adapter.queries == []
+    assert result.candidates == ()
+    assert result.statuses[0].reason_code == "query_unavailable"
+    assert "no canned ticker basket" in str(result.statuses[0].message)
+    assert list_query_attempt_records("market-no-ticker") == []
+
+
+def test_failed_market_probe_persists_terminal_error_lineage(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+
+    async def fail(_query: str) -> ProductionQueryExecution[dict]:
+        return ProductionQueryExecution(
+            error="provider failed token=never-persist",
+            elapsed_time_ms=7,
+        )
+
+    result = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="market-failed",
+            source="markets",
+            initial_query="NVDA, TSM",
+            execute_query=fail,
+            allowed_market_tickers=["NVDA", "TSM"],
+        )
+    )
+
+    assert result.stop_reason == "source_error"
+    assert result.final_attempt_id is None
+    attempt = list_query_attempt_records("market-failed")[0]
+    assert attempt["stop_reason"] == "source_error"
+    assert attempt["adopted"] is False
+    assert "never-persist" not in str(attempt["error_detail"])
 
 
 def test_unsafe_revision_is_rejected_without_mutating_constraints(

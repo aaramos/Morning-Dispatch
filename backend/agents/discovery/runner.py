@@ -33,6 +33,10 @@ from backend.agents.research.search_controller import (
     ProductionQueryExecution,
     run_production_adaptive_source_search,
 )
+from backend.agents.research.query_policy import (
+    canonical_market_ticker_query,
+    market_tickers_from_query,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +48,7 @@ _ADAPTIVE_SOURCE_FAMILIES = {
     "gmail",
     "google_news",
     "hacker_news",
+    "markets",
     "podcasts",
     "reddit",
     "regulatory",
@@ -411,7 +416,41 @@ class DiscoveryRunner:
         context: SourceAdapterContext,
         callback: Callable[[AdapterStatus], None] | None = None,
     ) -> tuple[list[Candidate], AdapterStatus, str | None]:
-        initial_query = _initial_source_query(profile, adapter.name)
+        market_tickers = (
+            _market_ticker_allowlist(profile)
+            if adapter.name == "markets"
+            else None
+        )
+        if adapter.name == "markets" and not market_tickers:
+            resolved_tickers = _resolved_market_tickers(profile)
+            constraints_removed_tickers = bool(resolved_tickers)
+            status = AdapterStatus(
+                name=adapter.name,
+                status="skipped",
+                candidate_count=0,
+                elapsed_ms=0,
+                timeout_seconds=adapter.cost_profile.timeout_seconds,
+                message=(
+                    "Markets search stopped because no approved ticker remained "
+                    "after applying user constraints."
+                    if constraints_removed_tickers
+                    else "Markets search requires a user-named company or ticker; "
+                    "no canned ticker basket was substituted."
+                ),
+                reason_code=(
+                    "constraint_preservation_blocked"
+                    if constraints_removed_tickers
+                    else "query_unavailable"
+                ),
+            )
+            if callback is not None:
+                callback(status)
+            return [], status, None
+        initial_query = _initial_source_query(
+            profile,
+            adapter.name,
+            market_tickers=market_tickers,
+        )
         if not initial_query:
             return await self._run_adapter_without_adaptation(
                 adapter,
@@ -427,6 +466,7 @@ class DiscoveryRunner:
                 profile,
                 adapter.name,
                 query,
+                market_tickers=market_tickers,
             )
             try:
                 candidates = await asyncio.wait_for(
@@ -438,6 +478,12 @@ class DiscoveryRunner:
                     adapter=adapter,
                     candidates=candidates,
                 )
+                if adapter.name == "markets":
+                    candidates = _market_candidates_for_query(
+                        candidates,
+                        query,
+                        allowed_tickers=market_tickers or [],
+                    )
                 return ProductionQueryExecution(
                     candidates=candidates,
                     observation_records=[
@@ -471,7 +517,11 @@ class DiscoveryRunner:
             source=adapter.name,
             initial_query=initial_query,
             execute_query=execute_query,
-            required_terms=list(profile.must_have_terms),
+            required_terms=(
+                []
+                if adapter.name == "markets"
+                else list(profile.must_have_terms)
+            ),
             forbidden_terms=[
                 *profile.exclusions,
                 *profile.negative_constraints,
@@ -493,13 +543,35 @@ class DiscoveryRunner:
                 and context.lookback_hours <= 24 * 90
                 else None
             ),
+            allowed_market_tickers=market_tickers,
         )
-        candidates: list[Candidate] = []
-        for candidate, attempt_id in zip(
+        candidate_pairs = list(zip(
             result.candidates,
             result.candidate_attempt_ids,
             strict=True,
-        ):
+        ))
+        if adapter.name == "markets":
+            final_tickers = set(
+                market_tickers_from_query(
+                    result.final_query,
+                    allowed_tickers=market_tickers,
+                )
+            )
+            candidate_pairs = [
+                (candidate, attempt_id)
+                for candidate, attempt_id in candidate_pairs
+                if (
+                    not str(
+                        (candidate.payload.metadata or {}).get("ticker") or ""
+                    ).strip()
+                    or str(
+                        (candidate.payload.metadata or {}).get("ticker") or ""
+                    ).strip().upper()
+                    in final_tickers
+                )
+            ]
+        candidates: list[Candidate] = []
+        for candidate, attempt_id in candidate_pairs:
             candidate.payload.metadata = {
                 **dict(candidate.payload.metadata or {}),
                 "adaptive_query_attempt_id": attempt_id,
@@ -580,7 +652,17 @@ class DiscoveryRunner:
         return candidates, status
 
 
-def _initial_source_query(profile: TopicProfile, source: str) -> str:
+def _initial_source_query(
+    profile: TopicProfile,
+    source: str,
+    *,
+    market_tickers: list[str] | None = None,
+) -> str:
+    if source == "markets" and market_tickers:
+        return canonical_market_ticker_query(
+            ", ".join(market_tickers),
+            allowed_tickers=market_tickers,
+        )
     configured = [
         str(query).strip()
         for query in profile.source_queries.get(source, ())
@@ -602,12 +684,23 @@ def _profile_for_adaptive_query(
     profile: TopicProfile,
     source: str,
     query: str,
+    *,
+    market_tickers: list[str] | None = None,
 ) -> TopicProfile:
     source_queries = {
         key: tuple(values)
         for key, values in profile.source_queries.items()
     }
-    source_queries[source] = (query,)
+    source_queries[source] = (
+        tuple(
+            market_tickers_from_query(
+                query,
+                allowed_tickers=market_tickers,
+            )
+        )
+        if source == "markets"
+        else (query,)
+    )
     return replace(profile, source_queries=source_queries)
 
 
@@ -624,6 +717,9 @@ def _adopt_adaptive_source_queries(
         query = str(raw_query or "").strip()
         if not query:
             continue
+        if source == "markets":
+            source_queries[source] = tuple(market_tickers_from_query(query))
+            continue
         existing = list(source_queries.get(source, ()))
         seen = {value.strip().casefold() for value in existing}
         if query.casefold() not in seen:
@@ -637,6 +733,54 @@ def _adopt_adaptive_source_queries(
         source_queries=source_queries,
         adjacent_terms=derive_adjacent_terms(profile, adopted),
     )
+
+
+def _market_ticker_allowlist(profile: TopicProfile) -> list[str]:
+    """Resolve user-named tickers without admitting canned market baskets."""
+    forbidden: set[str] = set()
+    for value in (*profile.exclusions, *profile.negative_constraints):
+        try:
+            forbidden.update(market_tickers_from_query(str(value)))
+        except ValueError:
+            continue
+    return [
+        ticker
+        for ticker in _resolved_market_tickers(profile)
+        if ticker not in forbidden
+    ]
+
+
+def _resolved_market_tickers(profile: TopicProfile) -> list[str]:
+    from backend.agents.discovery.markets import _explicit_tickers
+
+    return _explicit_tickers(profile)
+
+
+def _market_candidates_for_query(
+    candidates: list[Candidate],
+    query: str,
+    *,
+    allowed_tickers: list[str],
+) -> list[Candidate]:
+    selected = set(
+        market_tickers_from_query(
+            query,
+            allowed_tickers=allowed_tickers,
+        )
+    )
+    return [
+        candidate
+        for candidate in candidates
+        if (
+            not str(
+                (candidate.payload.metadata or {}).get("ticker") or ""
+            ).strip()
+            or str(
+                (candidate.payload.metadata or {}).get("ticker") or ""
+            ).strip().upper()
+            in selected
+        )
+    ]
 
 
 def _candidate_observation_record(
