@@ -123,6 +123,201 @@ test("shows a retryable V2 blocker when startup fails before session creation", 
   await expect(page.getByRole("button", { name: "Retry V2" })).toBeVisible();
 });
 
+test("starts a clear V2 request without rendering an interview question", async ({ page }) => {
+  let buildPayload: Record<string, unknown> | null = null;
+  const profile = {
+    statement: "AI infrastructure launches in the last 24 hours",
+    scope: "AI infrastructure launches in the last 24 hours",
+    source_selection: { web_search: true },
+    lookback_hours: 24,
+  };
+  await page.route("**/api/explore/refinement-sessions/stream", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: [
+        {
+          event: "session_started",
+          session_id: "clear-session",
+          research_version: 2,
+          statement: profile.statement,
+          status: "active",
+          profile,
+        },
+        {
+          event: "build_started",
+          session_id: "clear-session",
+          research_version: 2,
+          action_kind: "start_build",
+          summary: "The request is clear and ready to build.",
+          profile,
+        },
+        {
+          event: "done",
+          session_id: "clear-session",
+          research_version: 2,
+          status: "ready",
+          profile,
+        },
+      ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+    });
+  });
+  await page.route("**/api/explore/topic-profiles/build", async (route) => {
+    buildPayload = route.request().postDataJSON() as Record<string, unknown>;
+    await route.fulfill({
+      status: 202,
+      contentType: "application/json",
+      body: JSON.stringify({
+        topic_profile: {
+          topic_id: "clear-topic",
+          statement: profile.statement,
+          profile: buildPayload,
+          schedule: null,
+          created_at: "2026-07-27T12:00:00Z",
+          updated_at: "2026-07-27T12:00:00Z",
+        },
+        exploration: {
+          ...exploration,
+          exploration_id: "clear-exploration",
+          topic_id: "clear-topic",
+          status: "queued",
+          progress: { queue: { status: "queued" } },
+        },
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /V2 Preview/i }).click();
+  await expect(page.getByRole("button", { name: "🌐 Web" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByPlaceholder("Describe what you're interested in?").fill(profile.statement);
+  await page.getByRole("button", { name: "Submit" }).click();
+
+  await expect.poll(() => buildPayload).not.toBeNull();
+  await expect(page.getByText(/answer will materially change/i)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Submit Answer" })).toHaveCount(0);
+  expect(buildPayload?.refinement_session_id).toBe("clear-session");
+});
+
+test("does not render a paraphrased duplicate uncertainty on the next V2 turn", async ({ page }) => {
+  let streamCalls = 0;
+  let buildPayload: Record<string, unknown> | null = null;
+  const profile = {
+    statement: "Quantum computing progress",
+    scope: "Quantum computing progress",
+    source_selection: { web_search: true },
+  };
+  await page.route("**/api/explore/refinement-sessions/stream", async (route) => {
+    streamCalls += 1;
+    const events = streamCalls === 1
+      ? [
+          {
+            event: "session_started",
+            session_id: "dedupe-session",
+            research_version: 2,
+            statement: profile.statement,
+            status: "active",
+            profile,
+          },
+          {
+            event: "question_asked",
+            session_id: "dedupe-session",
+            research_version: 2,
+            action_kind: "ask",
+            uncertainty_id: "uncertainty-depth",
+            kind: "depth_preference",
+            target: "depth",
+            purpose_key: "depth_preference",
+            question: "Should the brief favor technical depth or a concise overview?",
+            reason: "The answer changes retrieval depth.",
+            expected_information_gain: 0.8,
+          },
+        ]
+      : [
+          {
+            event: "question_answered",
+            session_id: "dedupe-session",
+            research_version: 2,
+            uncertainty_id: "uncertainty-depth",
+            summary: "The depth preference was answered.",
+            profile: { ...profile, depth: "technical" },
+          },
+          {
+            event: "question_blocked_duplicate",
+            session_id: "dedupe-session",
+            research_version: 2,
+            uncertainty_id: "different-id-same-purpose",
+            summary: "A paraphrased duplicate uncertainty was blocked.",
+            profile: { ...profile, depth: "technical" },
+          },
+          {
+            event: "build_started",
+            session_id: "dedupe-session",
+            research_version: 2,
+            action_kind: "start_build",
+            summary: "The plan is ready after the answer.",
+            profile: { ...profile, depth: "technical" },
+          },
+        ];
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+    });
+  });
+  await page.route("**/api/explore/topic-profiles/build", async (route) => {
+    buildPayload = route.request().postDataJSON() as Record<string, unknown>;
+    await route.fulfill({
+      status: 202,
+      contentType: "application/json",
+      body: JSON.stringify({
+        topic_profile: {
+          topic_id: "dedupe-topic",
+          statement: profile.statement,
+          profile: buildPayload,
+          schedule: null,
+          created_at: "2026-07-27T12:00:00Z",
+          updated_at: "2026-07-27T12:00:00Z",
+        },
+        exploration: {
+          ...exploration,
+          exploration_id: "dedupe-exploration",
+          topic_id: "dedupe-topic",
+          status: "queued",
+          progress: { queue: { status: "queued" } },
+        },
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /V2 Preview/i }).click();
+  await expect(page.getByRole("button", { name: "🌐 Web" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByPlaceholder("Describe what you're interested in?").fill(profile.statement);
+  await page.getByRole("button", { name: "Submit" }).click();
+  await expect(
+    page.getByTestId("agentic-research-workspace").getByText(
+      "Should the brief favor technical depth or a concise overview?",
+    ).first(),
+  ).toBeVisible();
+
+  await page.getByPlaceholder("Type your response...").fill("Use technical depth.");
+  await page.getByRole("button", { name: "Submit Answer" }).click();
+
+  await expect.poll(() => buildPayload).not.toBeNull();
+  await expect(page.getByText("Which technical depth should it use?")).toHaveCount(0);
+  await expect(
+    page.getByText("A paraphrased duplicate uncertainty was blocked."),
+  ).toBeVisible();
+  expect(streamCalls).toBe(2);
+});
+
 test("rolls back to an exact prior strategy version and refreshes history", async ({ page }) => {
   const topicId = "e2e-strategy-topic";
   let activeVersionId = "strategy-v2";
