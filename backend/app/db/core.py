@@ -124,6 +124,17 @@ def _ensure_scheduled_research_columns(connection: sqlite3.Connection) -> None:
             CHECK(scheduled_research_version IN (1, 2))
             """
         )
+    if topic_columns:
+        # Older intermediate V2 schemas allowed NULL here. Preserve their
+        # production behavior explicitly as V1 instead of letting a later
+        # process-wide default silently change scheduled delivery behavior.
+        connection.execute(
+            """
+            UPDATE topic_profiles
+            SET scheduled_research_version = 1
+            WHERE scheduled_research_version IS NULL
+            """
+        )
     exploration_columns = {
         str(row["name"])
         for row in connection.execute("PRAGMA table_info(explorations)").fetchall()

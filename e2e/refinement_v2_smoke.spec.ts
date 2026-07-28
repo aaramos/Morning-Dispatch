@@ -202,6 +202,38 @@ test("starts a clear V2 request without rendering an interview question", async 
   expect(buildPayload?.refinement_session_id).toBe("clear-session");
 });
 
+test("persists an explicit V2 choice while the deployment default remains V1", async ({ page }) => {
+  await page.route("**/api/admin/status", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        system: {
+          research_version: 1,
+          supported_research_versions: [1, 2],
+          per_request_research_version: true,
+        },
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: /V1 Stable/i })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByRole("button", { name: /V2 Preview/i }).click();
+  await page.reload();
+
+  await expect(page.getByRole("button", { name: /V2 Preview/i })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("morning_dispatch_research_version")))
+    .toBe("2");
+});
+
 test("does not render a paraphrased duplicate uncertainty on the next V2 turn", async ({ page }) => {
   let streamCalls = 0;
   let buildPayload: Record<string, unknown> | null = null;

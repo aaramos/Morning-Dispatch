@@ -66,3 +66,62 @@ def test_session_version_consistency():
     r_fetched = get_research_session(r_session["session_id"])
     assert r_fetched is not None
     assert r_fetched.get("research_version") == 2
+
+
+def test_nullable_scheduled_topics_are_migrated_to_explicit_v1(
+    tmp_path,
+    monkeypatch,
+):
+    database_path = tmp_path / "nullable-scheduled.db"
+    with sqlite3.connect(database_path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE topic_profiles (
+              topic_id TEXT PRIMARY KEY,
+              statement TEXT NOT NULL,
+              profile_json TEXT NOT NULL,
+              schedule TEXT,
+              scheduled_research_version INTEGER,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            INSERT INTO topic_profiles
+              (topic_id, statement, profile_json, schedule,
+               scheduled_research_version, created_at, updated_at)
+            VALUES
+              ('scheduled-1', 'One', '{}', 'daily', NULL, 'now', 'now'),
+              ('scheduled-2', 'Two', '{}', 'weekly', NULL, 'now', 'now'),
+              ('scheduled-3', 'Three', '{}', 'daily', NULL, 'now', 'now'),
+              ('scheduled-4', 'Four', '{}', 'monthly', NULL, 'now', 'now');
+            """
+        )
+    from backend.app.core.config import Settings
+
+    settings = Settings(
+        home_dir=tmp_path,
+        database_path=database_path,
+        data_dir=tmp_path,
+        secrets_dir=tmp_path,
+        gmail_client_secret_path=tmp_path / "gmail-client.json",
+        gmail_credentials_path=tmp_path / "gmail-credentials.json",
+        gmail_oauth_state_path=tmp_path / "gmail-oauth.json",
+        model_settings_path=tmp_path / "models.json",
+        brief_settings_path=tmp_path / "brief-settings.json",
+    )
+    monkeypatch.setattr(
+        "backend.app.db.core.database_path",
+        lambda: database_path,
+    )
+    monkeypatch.setattr("backend.app.db.core.get_settings", lambda: settings)
+
+    init_database()
+
+    with sqlite3.connect(database_path) as connection:
+        versions = connection.execute(
+            """
+            SELECT scheduled_research_version, COUNT(*)
+            FROM topic_profiles
+            GROUP BY scheduled_research_version
+            """
+        ).fetchall()
+    assert versions == [(1, 4)]

@@ -176,7 +176,43 @@ def test_prepare_dry_run_has_no_side_effects(tmp_path: Path) -> None:
 
     assert result["apply"] is False
     assert result["restart_performed"] is False
+    assert result["default_research_version"] == 1
+    assert result["ui_selectable_versions"] == [1, 2]
+    assert result["ui_selection_requires_activation"] is False
     assert not paths["release_root"].exists()
+
+
+def test_prepare_requires_v1_default_and_explicit_scheduled_versions(
+    tmp_path: Path,
+) -> None:
+    paths = _create_checkout(tmp_path)
+    with sqlite3.connect(paths["database"]) as connection:
+        connection.execute(
+            """
+            UPDATE topic_profiles
+            SET scheduled_research_version = NULL
+            WHERE topic_id IN ('scheduled-v1', 'scheduled-v2')
+            """
+        )
+
+    with pytest.raises(RolloutError, match="explicit V1/V2 assignments"):
+        _prepare(paths, apply=False)
+
+    with sqlite3.connect(paths["database"]) as connection:
+        connection.execute(
+            """
+            UPDATE topic_profiles
+            SET scheduled_research_version = 1
+            WHERE scheduled_research_version IS NULL
+            """
+        )
+    paths["env_file"].write_text(
+        "MORNING_DISPATCH_RESEARCH_VERSION=2\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RolloutError, match="requires V1"):
+        _prepare(paths, apply=False)
 
 
 @pytest.mark.parametrize("active_status", ["queued", "running"])

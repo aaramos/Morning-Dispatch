@@ -246,6 +246,8 @@ export type AdminStatus = {
   system?: {
     environment?: string;
     research_version?: 1 | 2;
+    supported_research_versions?: Array<1 | 2>;
+    per_request_research_version?: boolean;
     release?: {
       timestamp?: string | null;
       revision?: string | null;

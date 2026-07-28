@@ -9,6 +9,11 @@ Typical safe sequence::
     uv run python scripts/agentic_v2_rollout.py report
     uv run python scripts/agentic_v2_rollout.py prepare --release-id v2-rc1
     uv run python scripts/agentic_v2_rollout.py prepare --release-id v2-rc1 --apply
+
+The prepared release keeps V1 as the process default while the UI can select
+V2 per request. No ``activate`` command is needed for that posture. A later,
+explicit global-default cutover can use::
+
     uv run python scripts/agentic_v2_rollout.py activate \
       --manifest runtime/releases/v2-rc1/manifest.json --target 2
     uv run python scripts/agentic_v2_rollout.py activate \
@@ -430,6 +435,7 @@ def _prepare_plan(
         explicit_pid=explicit_pid,
         pid_file=pid_file,
     )
+    _require_ui_selectable_v1_default(report)
     if int(report["active_builds"]["count"]) != 0:
         raise RolloutError(
             f"prepare refuses while {report['active_builds']['count']} builds are active"
@@ -450,9 +456,34 @@ def _prepare_plan(
         "git_revision": report["git_revision"],
         "active_builds": 0,
         "runtime_pids": report["runtime"]["pids"],
+        "default_research_version": 1,
+        "ui_selectable_versions": [1, 2],
+        "ui_selection_requires_activation": False,
+        "scheduled_assignments": report["scheduled_assignments"],
         "restart_performed": False,
     }
     return plan, report
+
+
+def _require_ui_selectable_v1_default(report: dict[str, Any]) -> None:
+    runtime_default = int(
+        report.get("runtime", {}).get("configured_research_version") or 0
+    )
+    if runtime_default != 1:
+        raise RolloutError(
+            "UI-selectable rollout preparation requires V1 to remain the "
+            "configured default"
+        )
+    scheduled = report.get("scheduled_assignments")
+    if not isinstance(scheduled, dict):
+        raise RolloutError("scheduled research-version evidence is missing")
+    invalid = int(scheduled.get("invalid") or 0)
+    unversioned = int(scheduled.get("unversioned") or 0)
+    if invalid or unversioned:
+        raise RolloutError(
+            "scheduled topics must have explicit V1/V2 assignments before "
+            f"prepare (invalid={invalid}, unversioned={unversioned})"
+        )
 
 
 def prepare_release(
@@ -522,6 +553,7 @@ def prepare_release(
             explicit_pid=explicit_pid,
             pid_file=pid_file,
         )
+        _require_ui_selectable_v1_default(second_report)
         if int(second_report["active_builds"]["count"]) != 0:
             raise RolloutError("a build became active during prepare; release was not created")
         dirty_paths = _dirty_paths(project_root)

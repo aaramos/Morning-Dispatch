@@ -231,6 +231,8 @@ async def admin_status(request: Request) -> dict[str, Any]:
         "system": {
             "environment": settings.environment,
             "research_version": settings.research_version,
+            "supported_research_versions": [1, 2],
+            "per_request_research_version": True,
             "database_path": str(settings.database_path),
             "data_dir": str(settings.data_dir),
             "secrets_dir": str(settings.secrets_dir),
