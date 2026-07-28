@@ -27,6 +27,7 @@ from backend.app.db.research import (
     create_research_session,
     get_active_strategy_version,
     get_research_session,
+    list_agent_actions,
     list_uncertainties,
     record_agent_action,
     save_strategy_version,
@@ -451,6 +452,40 @@ async def resume_research_session_service(
     if not session:
         raise ValueError("Research session not found.")
     session = update_research_session(session_id, status="active") or session
+    open_uncertainty = next(
+        (
+            uncertainty
+            for uncertainty in list_uncertainties(session_id)
+            if uncertainty.state in {
+                UncertaintyState.OPEN,
+                UncertaintyState.REOPENED,
+            }
+        ),
+        None,
+    )
+    if open_uncertainty is not None:
+        prior_ask = next(
+            (
+                action
+                for action in reversed(list_agent_actions(session_id))
+                if action.get("action_kind") == PlannerActionKind.ASK.value
+                and action.get("uncertainty_id") == open_uncertainty.id
+            ),
+            None,
+        )
+        action = PlannerAction(
+            id=str((prior_ask or {}).get("id") or new_id()),
+            session_id=session_id,
+            action_kind=PlannerActionKind.ASK,
+            uncertainty=open_uncertainty,
+            metrics={"event_type": "question_replayed"},
+            confidence=float((prior_ask or {}).get("confidence") or 1.0),
+            summary=str(
+                (prior_ask or {}).get("summary")
+                or "I still need your answer to the question below before I continue."
+            ),
+        )
+        return _response(session, action, first=False, actions=[action])
     session, action, actions = await _run_autonomous_cycle(
         session=session,
         llm_call=llm_call,

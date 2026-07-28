@@ -87,6 +87,45 @@ async def test_user_response_attaches_directly_to_uncertainty_id():
 
 
 @pytest.mark.anyio
+async def test_resume_replays_one_open_question_without_replanning():
+    async def ask_once(system: str, user: str) -> str:
+        return json.dumps(
+            {
+                "action": "ask",
+                "uncertainty": {
+                    "kind": "subtopic_focus",
+                    "target": "trip_scope",
+                    "question": "Are you planning a short border trip or the full peninsula?",
+                    "reason": "The route changes the useful budget advice.",
+                    "expected_information_gain": 0.8,
+                },
+                "summary": "I can tailor this around the route you have in mind.",
+            }
+        )
+
+    started = await start_research_session_service(
+        statement="Budget travel through Baja California",
+        llm_call=ask_once,
+    )
+    session_id = started["session"]["session_id"]
+    original_action = started["first_action"]
+
+    async def fail_if_called(system: str, user: str) -> str:
+        raise AssertionError("resume must not call the model with an open question")
+
+    resumed = await resume_research_session_service(
+        session_id,
+        llm_call=fail_if_called,
+    )
+
+    assert resumed["action"].action_kind == "ask"
+    assert resumed["action"].id == original_action.id
+    assert resumed["action"].uncertainty.id == original_action.uncertainty.id
+    assert resumed["action"].metrics["event_type"] == "question_replayed"
+    assert len(list_agent_actions(session_id)) == 1
+
+
+@pytest.mark.anyio
 async def test_inference_continues_without_waiting_for_user():
     calls = 0
 
