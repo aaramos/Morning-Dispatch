@@ -846,6 +846,7 @@ async def _run_exploration(
                 inference_run_id=exploration_id,
                 max_candidates=pipeline_limits["date_adjudication_candidates"],
                 low_yield=low_yield_mode,
+                required_inference=is_agentic_v2,
             )
             _raise_if_cancelled(exploration_id)
             if date_review_summary:
@@ -2069,6 +2070,7 @@ async def _run_v2_source_only_retry_pipeline(
             inference_run_id=exploration_id,
             max_candidates=pipeline_limits["date_adjudication_candidates"],
             low_yield=False,
+            required_inference=True,
         )
     )
     retry_fetched, retry_window_issues, retry_reserve = (

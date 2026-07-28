@@ -7,12 +7,13 @@ from inspect import Parameter, signature
 from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable, Mapping
 
+from backend.agents.research.evaluator import evaluation_has_experiment_evidence
 from backend.agents.research.experiments import StrategyExperimentManager
 from backend.agents.research.strategy_memory import (
     evaluate_memory_evolution,
     record_strategy_evidence,
 )
-from backend.agents.research.types import SearchStrategyVersion
+from backend.agents.research.types import BriefEvaluation, SearchStrategyVersion
 from backend.app.db.explorations import get_exploration
 from backend.app.db.research import (
     activate_strategy_version,
@@ -283,7 +284,7 @@ def record_brief_feedback(
 def _activate_learning_from_feedback(
     *,
     exploration: Mapping[str, Any],
-    evaluation: object | None,
+    evaluation: BriefEvaluation | None,
     topic_id: str,
 ) -> dict[str, Any]:
     """Idempotently turn eligible V2 feedback evidence into an experiment."""
@@ -291,6 +292,8 @@ def _activate_learning_from_feedback(
         return {"status": "not_eligible", "reason": "legacy_research_version"}
     if evaluation is None:
         return {"status": "not_eligible", "reason": "evaluation_not_available"}
+    if not evaluation_has_experiment_evidence(evaluation):
+        return {"status": "not_eligible", "reason": "evaluation_not_measured"}
     topic = get_topic_profile(topic_id)
     if topic is None or not isinstance(topic.get("profile"), Mapping):
         return {"status": "not_eligible", "reason": "topic_profile_not_available"}

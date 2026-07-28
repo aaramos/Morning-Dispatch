@@ -122,12 +122,16 @@ class StrategyExperimentManager:
         topic_id: str,
         evaluation: BriefEvaluation,
         *,
-        champion_score: float = 0.70,
+        champion_score: float,
     ) -> None:
-        """Compatibility wrapper for callers that already measured the champion."""
+        """Persist legacy single-sided evidence only when every score is measured."""
         experiment = get_active_strategy_experiment(topic_id)
         if experiment is None:
             return
+        if not evaluation_has_experiment_evidence(evaluation):
+            raise ValueError(
+                "Challenger evaluation requires measured experiment evidence"
+            )
         save_strategy_experiment_result(
             topic_id=topic_id,
             champion_version_id=str(experiment["champion_version_id"]),

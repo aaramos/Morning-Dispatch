@@ -13,6 +13,7 @@ from backend.app.db.core import connect
 from backend.app.db.database import init_database
 from backend.app.db.explorations import create_exploration
 from backend.app.db.research import (
+    get_active_strategy_experiment,
     get_active_strategy_version,
     list_brief_feedback,
     save_strategy_version,
@@ -135,6 +136,45 @@ def test_feedback_is_bounded_and_becomes_evidence_for_a_challenger() -> None:
     assert applied == ["Removed keyword: repetitive"]
     assert rejected == []
     assert get_active_strategy_version(topic_id).version_id == champion.version_id
+
+
+def test_unmeasured_feedback_cannot_self_activate_an_experiment() -> None:
+    topic_id = "topic_unmeasured_feedback"
+    profile = {
+        "topic_id": topic_id,
+        "statement": "Unmeasured feedback",
+        "keywords": ["repetitive"],
+    }
+    upsert_topic_profile(profile)
+    save_strategy_version(_version(topic_id, 1, "repetitive", active=True))
+
+    outcomes = []
+    for index in range(3):
+        exploration = create_exploration(
+            topic_id=topic_id,
+            mode="show_now",
+            source_selection={"web_search": True},
+            research_version=2,
+        )
+        evaluate_completed_brief(
+            exploration["exploration_id"],
+            [{"title": f"Unmeasured story {index}", "source_name": "Web"}],
+        )
+        outcomes.append(
+            record_brief_feedback(
+                exploration["exploration_id"],
+                rating=1,
+                reason="too_repetitive",
+                target="repetitive",
+            )["strategy_learning"]
+        )
+
+    assert outcomes == [
+        {"status": "not_eligible", "reason": "evaluation_not_measured"},
+        {"status": "not_eligible", "reason": "evaluation_not_measured"},
+        {"status": "not_eligible", "reason": "evaluation_not_measured"},
+    ]
+    assert get_active_strategy_experiment(topic_id) is None
 
 
 def test_strategy_versions_are_immutable() -> None:

@@ -117,6 +117,7 @@ async def _adjudicate_dates_before_source_window_filter(
     inference_run_id: str,
     max_candidates: int | None,
     low_yield: bool = False,
+    required_inference: bool = False,
 ) -> tuple[list[ArticleFetchResult], dict[str, Any]]:
     if lookback_hours is None:
         return article_results, {}
@@ -170,6 +171,7 @@ async def _adjudicate_dates_before_source_window_filter(
         inference_run_id=inference_run_id,
         max_candidates=limit,
         low_yield=low_yield,
+        required_inference=required_inference,
     )
     updated = list(article_results)
     resolved_count = 0

@@ -99,6 +99,7 @@ def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
     discovery_calls: list[dict[str, bool]] = []
     fetch_calls: list[list[str]] = []
     core_calls: list[list[str]] = []
+    date_required_flags: list[bool] = []
     web_candidate = _candidate("web_search", 1)
     reddit_candidate = _candidate("reddit", 1)
 
@@ -146,7 +147,8 @@ def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
         fetch_calls.append([payload.id for payload in payload_list])
         return [_article(payload) for payload in payload_list]
 
-    async def fake_dates(_profile, results, **_kwargs):
+    async def fake_dates(_profile, results, **kwargs):
+        date_required_flags.append(bool(kwargs.get("required_inference")))
         return results, {}
 
     async def fake_core(*, fetched_articles, progress, **_kwargs):
@@ -223,6 +225,7 @@ def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
     ]
     assert fetch_calls == [["web_search-1"], ["reddit-1"]]
     assert core_calls == [["web_search-1"], ["reddit-1"]]
+    assert date_required_flags == [True, True]
     progress = result["exploration"]["progress"]
     executor = progress["agentic_executor"]
     assert executor["retry_scope"] == "source_only"

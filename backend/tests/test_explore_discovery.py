@@ -21,6 +21,7 @@ from backend.agents.discovery.types import (
     SourceAdapterContext,
     TopicProfile,
 )
+from backend.agents.inference_contract import RequiredInferenceError
 from backend.app.db import database
 from backend.app.main import create_app
 from backend.app.services import email_delivery, explore, refinement, refinement_session
@@ -347,7 +348,59 @@ def test_pre_window_date_adjudication_still_rejects_stale_model_date(monkeypatch
     assert issues[0]["reason"].startswith("Published outside the requested source window")
 
 
+def test_pre_window_date_adjudication_blocks_v2_but_keeps_v1_fallback(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "topic-date-required",
+            "statement": "Track current local AI tooling.",
+            "scope": "Local AI tooling",
+        }
+    )
+    undated = article_for_window(
+        title="Undated local AI story",
+        url="https://example.com/news/undated-ai-story",
+        source_type="gmail_link",
+    )
+    monkeypatch.setattr(
+        explore.model_routing,
+        "client_for_agent",
+        lambda *_args, **_kwargs: type("Resolution", (), {"client": None})(),
+    )
+    monkeypatch.setattr(
+        "backend.agents.source_audit.ModelClient.from_settings",
+        classmethod(lambda _cls, _settings, **_kwargs: None),
+    )
 
+    legacy_results, legacy_summary = asyncio.run(
+        explore._adjudicate_dates_before_source_window_filter(
+            profile,
+            [undated],
+            lookback_hours=24 * 7,
+            inference_run_id="date-v1-fallback",
+            max_candidates=10,
+        )
+    )
+    assert legacy_results == [undated]
+    assert legacy_summary["status"] == "fallback"
+
+    with pytest.raises(RequiredInferenceError) as error:
+        asyncio.run(
+            explore._adjudicate_dates_before_source_window_filter(
+                profile,
+                [undated],
+                lookback_hours=24 * 7,
+                inference_run_id="date-v2-required",
+                max_candidates=10,
+                required_inference=True,
+            )
+        )
+    assert error.value.stage == "source_audit"
+    assert error.value.code == "model_unavailable"
 
 
 def test_podcast_adapter_rejects_web_fallback_when_directory_is_empty(monkeypatch) -> None:
