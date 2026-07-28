@@ -1372,30 +1372,194 @@ def _source_retry_evidence(progress: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _required_source_recovery_succeeded(
+def _valid_sha256(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value.casefold())
+    )
+
+
+def _strict_configured_source_list(
+    value: object,
     *,
-    required: bool,
-    source_retry_evidence: Mapping[str, Any],
-    completed_sources: Iterable[str],
+    configured_sources: set[str],
+    allow_empty: bool,
+) -> set[str] | None:
+    if (
+        not isinstance(value, list)
+        or (not allow_empty and not value)
+        or any(not isinstance(source, str) or not source for source in value)
+        or len(set(value)) != len(value)
+    ):
+        return None
+    sources = set(value)
+    return sources if sources <= configured_sources else None
+
+
+def _derive_required_source_recovery_success(
+    build: Mapping[str, Any],
+    configured_sources: Iterable[str],
 ) -> bool:
-    if not required or source_retry_evidence.get("retry_scope") != "source_only":
+    """Derive required recovery only from strict, raw per-build evidence."""
+    configured = {
+        str(source)
+        for source in configured_sources
+        if isinstance(source, str) and str(source)
+    }
+    if (
+        build.get("research_version") != 2
+        or build.get("status") != "success"
+        or build.get("production_orchestration") is not True
+        or build.get("qualifying_output") is not True
+        or build.get("scenario_id") != "live_hn_recovery_drill"
+        or build.get("required_source_recovery") is not True
+        or not _valid_sha256(build.get("constraint_profile_sha256"))
+        or "hacker_news" not in configured
+    ):
         return False
-    retried_sources = {
-        str(source)
-        for source in source_retry_evidence.get("retried_sources", [])
-        if isinstance(source, str)
-    }
-    reused_sources = {
-        str(source)
-        for source in source_retry_evidence.get("reused_sources", [])
-        if isinstance(source, str)
-    }
-    completed = {str(source) for source in completed_sources}
-    return bool(
-        retried_sources
-        and retried_sources.intersection(completed)
-        and reused_sources.difference(retried_sources)
-        and int(source_retry_evidence.get("measured_gain") or 0) > 0
+
+    adapters = build.get("adapters")
+    hacker_news = (
+        [
+            adapter
+            for adapter in adapters
+            if isinstance(adapter, dict)
+            and adapter.get("source") == "hacker_news"
+        ]
+        if isinstance(adapters, list)
+        else []
+    )
+    if len(hacker_news) != 1:
+        return False
+    hacker_news_adapter = hacker_news[0]
+    candidate_count = hacker_news_adapter.get("candidate_count")
+    if not (
+        hacker_news_adapter.get("lane_priority") == "required"
+        and hacker_news_adapter.get("status") in {"completed", "partial"}
+        and hacker_news_adapter.get("reason_code") == "productive"
+        and isinstance(candidate_count, int)
+        and not isinstance(candidate_count, bool)
+        and candidate_count > 0
+    ):
+        return False
+
+    source_only_retries = build.get("source_only_retries")
+    full_pipeline_retries = build.get("full_pipeline_retries")
+    if not (
+        isinstance(source_only_retries, int)
+        and not isinstance(source_only_retries, bool)
+        and source_only_retries == 1
+        and isinstance(full_pipeline_retries, int)
+        and not isinstance(full_pipeline_retries, bool)
+        and full_pipeline_retries == 0
+    ):
+        return False
+    revisions = build.get("query_revisions")
+    if (
+        not isinstance(revisions, list)
+        or any(not isinstance(revision, dict) for revision in revisions)
+        or sum(
+            revision.get("retry_scope") == "source_only"
+            for revision in revisions
+        )
+        != source_only_retries
+        or any(
+            revision.get("retry_scope") == "full_pipeline"
+            for revision in revisions
+        )
+    ):
+        return False
+
+    retry = build.get("source_retry_evidence")
+    if not isinstance(retry, dict) or retry.get("retry_scope") != "source_only":
+        return False
+    retried = _strict_configured_source_list(
+        retry.get("retried_sources"),
+        configured_sources=configured,
+        allow_empty=False,
+    )
+    reused = _strict_configured_source_list(
+        retry.get("reused_sources"),
+        configured_sources=configured,
+        allow_empty=False,
+    )
+    if (
+        retried is None
+        or reused is None
+        or "hacker_news" not in retried
+        or retried.intersection(reused)
+    ):
+        return False
+
+    attempt_scope = retry.get("attempt_two_source_scope")
+    if not isinstance(attempt_scope, dict):
+        return False
+    attempt_two = _strict_configured_source_list(
+        attempt_scope.get("enabled_sources"),
+        configured_sources=configured,
+        allow_empty=False,
+    )
+    excluded_reused = _strict_configured_source_list(
+        attempt_scope.get("excluded_reused_sources"),
+        configured_sources=configured,
+        allow_empty=False,
+    )
+    if (
+        attempt_two != retried
+        or excluded_reused != reused
+        or attempt_scope.get("disjoint_from_reused_sources") is not True
+    ):
+        return False
+
+    raw_artifacts = retry.get("reused_artifacts")
+    if (
+        not isinstance(raw_artifacts, dict)
+        or not raw_artifacts
+        or any(
+            not isinstance(group, list)
+            or any(not isinstance(artifact, dict) for artifact in group)
+            for group in raw_artifacts.values()
+        )
+    ):
+        return False
+    artifacts = [
+        artifact
+        for group in raw_artifacts.values()
+        for artifact in group
+    ]
+    proof_sources: set[str] = set()
+    for artifact in artifacts:
+        source = artifact.get("source")
+        before = artifact.get("before_sha256")
+        after = artifact.get("after_sha256")
+        artifact_count = artifact.get("artifact_count")
+        if not (
+            isinstance(source, str)
+            and source in reused
+            and _valid_sha256(before)
+            and _valid_sha256(after)
+            and before == after
+            and artifact.get("byte_for_byte") is True
+            and isinstance(artifact_count, int)
+            and not isinstance(artifact_count, bool)
+            and artifact_count > 0
+        ):
+            return False
+        proof_sources.add(source)
+    if proof_sources != reused:
+        return False
+
+    measured_gain = retry.get("measured_gain")
+    final_included_gain = retry.get("final_included_gain")
+    return (
+        isinstance(measured_gain, int)
+        and not isinstance(measured_gain, bool)
+        and measured_gain > 0
+        and isinstance(final_included_gain, int)
+        and not isinstance(final_included_gain, bool)
+        and final_included_gain > 0
+        and retry.get("stop_reason") == "retry_completed"
     )
 
 
@@ -1821,11 +1985,6 @@ async def _run_production_build(
             for item in repairs
         )
         source_coverage = _source_coverage(source_names, adapter_evidence)
-        required_source_recovery_succeeded = _required_source_recovery_succeeded(
-            required=required_source_recovery,
-            source_retry_evidence=source_retry_evidence,
-            completed_sources=source_coverage["completed_sources"],
-        )
         qualification_failure_codes = []
         if included <= 0:
             qualification_failure_codes.append("zero_included_articles")
@@ -1837,7 +1996,7 @@ async def _run_production_build(
             and isinstance(discovery.get("topic_profile"), dict)
             else {}
         )
-        return {
+        build_record = {
             **build_identity,
             "status": "success",
             "production_orchestration": True,
@@ -1847,7 +2006,7 @@ async def _run_production_build(
             "failure_code": None,
             "qualifying_output": not qualification_failure_codes,
             "qualification_failure_codes": qualification_failure_codes,
-            "required_source_recovery_succeeded": (required_source_recovery_succeeded),
+            "required_source_recovery_succeeded": False,
             "canonical_exploration": (
                 str(persisted.get("exploration_id") or "")
                 == exploration_id
@@ -1909,6 +2068,13 @@ async def _run_production_build(
                 default=0,
             ),
         }
+        build_record["required_source_recovery_succeeded"] = (
+            _derive_required_source_recovery_success(
+                build_record,
+                source_names,
+            )
+        )
+        return build_record
     except Exception as exc:
         persisted = database.get_exploration(exploration_id) or {}
         progress = persisted.get("progress")
@@ -2034,6 +2200,7 @@ def summarize_live_source_evidence(
     admin_measurement: Mapping[str, Any],
     *,
     adapters_requested: int,
+    configured_sources: Iterable[str] | None = None,
 ) -> Dict[str, Any]:
     """Derive every gate metric exclusively from observed build records."""
     completed = [
@@ -2043,6 +2210,35 @@ def summarize_live_source_evidence(
         and build.get("production_orchestration") is True
     ]
     v2_builds = [build for build in builds if build.get("research_version") == 2]
+    resolved_configured_sources = {
+        str(source)
+        for source in (configured_sources or [])
+        if isinstance(source, str) and str(source)
+    }
+    if not resolved_configured_sources:
+        resolved_configured_sources = {
+            str(source)
+            for build in v2_builds
+            for source in (
+                (build.get("source_coverage") or {}).get("requested_sources", [])
+                if isinstance(build.get("source_coverage"), dict)
+                else []
+            )
+            if isinstance(source, str) and source
+        }
+    if not resolved_configured_sources:
+        resolved_configured_sources = {
+            str(adapter.get("source"))
+            for build in v2_builds
+            for adapter in (
+                build.get("adapters")
+                if isinstance(build.get("adapters"), list)
+                else []
+            )
+            if isinstance(adapter, dict)
+            and isinstance(adapter.get("source"), str)
+            and adapter.get("source")
+        }
     status_completed_v2 = [
         build for build in completed if build.get("research_version") == 2
     ]
@@ -2054,10 +2250,29 @@ def summarize_live_source_evidence(
     required_recovery_builds = [
         build for build in v2_builds if build.get("required_source_recovery") is True
     ]
+    recovery_evidence_builds = [
+        build
+        for build in v2_builds
+        if build.get("required_source_recovery") is True
+        or build.get("scenario_id") == "live_hn_recovery_drill"
+        or build.get("required_source_recovery_succeeded") is True
+    ]
+    required_recovery_evidence_mismatches = sum(
+        build.get("required_source_recovery_succeeded")
+        is not _derive_required_source_recovery_success(
+            build,
+            resolved_configured_sources,
+        )
+        for build in recovery_evidence_builds
+    )
     completed_required_recovery_builds = [
         build
-        for build in required_recovery_builds
-        if build.get("required_source_recovery_succeeded") is True
+        for build in completed_v2
+        if build.get("required_source_recovery") is True
+        and _derive_required_source_recovery_success(
+            build,
+            resolved_configured_sources,
+        )
     ]
     durations = [float(build["duration_s"]) for build in completed_v2]
     version_scores = {
@@ -2160,6 +2375,7 @@ def summarize_live_source_evidence(
         and len(completed_v2) == len(v2_builds)
         and len(required_recovery_builds) == 1
         and len(completed_required_recovery_builds) == 1
+        and required_recovery_evidence_mismatches == 0
         and len(requested_pair_ids) >= PRODUCTION_PAIRED_BUILD_COUNT
         and completed_pair_count >= PRODUCTION_PAIRED_BUILD_COUNT
     )
@@ -2176,6 +2392,9 @@ def summarize_live_source_evidence(
         "required_source_recovery_builds_requested": len(required_recovery_builds),
         "required_source_recovery_builds_completed": len(
             completed_required_recovery_builds
+        ),
+        "required_source_recovery_evidence_mismatches": (
+            required_recovery_evidence_mismatches
         ),
         "paired_builds_requested": len(requested_pair_ids),
         "paired_builds_completed": completed_pair_count,
@@ -2327,6 +2546,7 @@ async def _run_live_sources(
             builds,
             admin_measurement,
             adapters_requested=len(source_names),
+            configured_sources=source_names,
         ),
         "builds": builds,
         "admin_payload": admin_measurement,

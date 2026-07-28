@@ -493,6 +493,7 @@ def _validate_live_source_evidence(
         normalized,
         admin_measurement,
         adapters_requested=adapters_requested,
+        configured_sources=report.get("configured_sources"),
     )
     for key, expected_value in derived.items():
         matches = (
@@ -669,7 +670,10 @@ def _validate_source_retry_record(
 ) -> tuple[bool, bool, bool]:
     """Return (valid_reuse_proof, required_source_recovery, reuse_applicable)."""
     label = f"Gate 6: live-sources V2 build {build_index} source-only retry"
+    record_valid = True
+
     def source_set(field: str, *, allow_empty: bool) -> set[str] | None:
+        nonlocal record_valid
         raw = record.get(field)
         if (
             not isinstance(raw, list)
@@ -678,10 +682,12 @@ def _validate_source_retry_record(
             or len(set(raw)) != len(raw)
         ):
             failures.append(f"{label} has malformed {field}")
+            record_valid = False
             return None
         sources = set(raw)
         if not sources <= configured:
             failures.append(f"{label} has unconfigured source(s) in {field}")
+            record_valid = False
         return sources
 
     retried = source_set("retried_sources", allow_empty=False)
@@ -690,9 +696,11 @@ def _validate_source_retry_record(
         return False, False, False
     if retried & reused:
         failures.append(f"{label} retried_sources and reused_sources overlap")
+        record_valid = False
     attempt_scope = record.get("attempt_two_source_scope")
     if not isinstance(attempt_scope, dict):
         failures.append(f"{label} lacks attempt_two_source_scope")
+        record_valid = False
         attempt_two: set[str] | None = None
         excluded_reused: set[str] | None = None
     else:
@@ -702,12 +710,14 @@ def _validate_source_retry_record(
             set(raw_enabled)
             if isinstance(raw_enabled, list)
             and all(isinstance(source, str) for source in raw_enabled)
+            and len(set(raw_enabled)) == len(raw_enabled)
             else None
         )
         excluded_reused = (
             set(raw_excluded)
             if isinstance(raw_excluded, list)
             and all(isinstance(source, str) for source in raw_excluded)
+            and len(set(raw_excluded)) == len(raw_excluded)
             else None
         )
     if (
@@ -719,20 +729,33 @@ def _validate_source_retry_record(
         failures.append(
             f"{label} attempt-two activity is not limited to retried_sources"
         )
+        record_valid = False
 
     if not isinstance(required_recovery, bool):
         failures.append(f"{label} lacks required_source_recovery evidence")
+        record_valid = False
         required_recovery = False
     if (
         required_recovery
-        and not retried <= required_sources
+        and "hacker_news" not in retried.intersection(required_sources)
     ):
         failures.append(
-            f"{label} marks recovery required without binding all retried sources"
+            f"{label} required recovery does not bind retried Hacker News"
         )
+        record_valid = False
 
     raw_artifacts = record.get("reused_artifacts")
     artifact_groups = raw_artifacts if isinstance(raw_artifacts, dict) else {}
+    if (
+        not isinstance(raw_artifacts, dict)
+        or any(
+            not isinstance(group, list)
+            or any(not isinstance(artifact, dict) for artifact in group)
+            for group in artifact_groups.values()
+        )
+    ):
+        failures.append(f"{label} has malformed reused_artifacts")
+        record_valid = False
     artifacts = [
         artifact
         for group in artifact_groups.values()
@@ -746,6 +769,7 @@ def _validate_source_retry_record(
             source = artifact.get("source")
             if not isinstance(source, str) or source not in reused:
                 failures.append(f"{label} has artifact proof for an unexpected source")
+                record_valid = False
                 continue
             before = artifact.get("before_sha256")
             after = artifact.get("after_sha256")
@@ -762,14 +786,15 @@ def _validate_source_retry_record(
                 failures.append(
                     f"{label} has invalid byte-for-byte proof for {source}"
                 )
+                record_valid = False
                 continue
             proof_sources.add(source)
         if proof_sources != reused:
             failures.append(
                 f"{label} lacks matching before/after fingerprints for every reused source"
             )
-            return False, bool(required_recovery), True
-        return True, bool(required_recovery), True
+            record_valid = False
+        return record_valid, bool(required_recovery), True
 
     reason = record.get("stop_reason")
     if not isinstance(reason, str) or not reason.strip():
@@ -778,6 +803,7 @@ def _validate_source_retry_record(
         )
     if artifacts:
         failures.append(f"{label} has artifact proofs while reuse is not applicable")
+        record_valid = False
     return False, bool(required_recovery), False
 
 
@@ -1073,11 +1099,23 @@ def _live_v2_gate_metrics(
                 f"Gate 6: live-sources V2 build {index} lacks structured retry evidence"
             )
             continue
+        revisions_valid = all(isinstance(revision, dict) for revision in revisions)
+        if not revisions_valid:
+            failures.append(
+                f"Gate 6: live-sources V2 build {index} has malformed "
+                "structured retry evidence"
+            )
         full_retries = [
             revision
             for revision in revisions
             if isinstance(revision, dict)
             and revision.get("retry_scope") == "full_pipeline"
+        ]
+        structured_source_query_retries = [
+            revision
+            for revision in revisions
+            if isinstance(revision, dict)
+            and revision.get("retry_scope") == "source_only"
         ]
         source_retry_evidence = build.get("source_retry_evidence")
         if not isinstance(source_retry_evidence, dict):
@@ -1098,6 +1136,8 @@ def _live_v2_gate_metrics(
             or not scalar_source_retries.is_integer()
             or scalar_source_retries < 0
             or int(scalar_source_retries) != len(source_retries)
+            or int(scalar_source_retries)
+            != len(structured_source_query_retries)
         ):
             failures.append(
                 f"Gate 6: live-sources V2 build {index} source-only retry "
@@ -1162,6 +1202,7 @@ def _live_v2_gate_metrics(
                 len(hacker_news) == 1
                 and hacker_news[0].get("lane_priority") == "required"
                 and hacker_news[0].get("status") in PRODUCTIVE_ADAPTER_STATUSES
+                and hacker_news[0].get("reason_code") == "productive"
                 and isinstance(hacker_news[0].get("candidate_count"), int)
                 and not isinstance(hacker_news[0].get("candidate_count"), bool)
                 and int(hacker_news[0]["candidate_count"]) > 0
@@ -1184,7 +1225,13 @@ def _live_v2_gate_metrics(
                 and not isinstance(final_included_gain, bool)
                 and final_included_gain > 0
                 and retry.get("stop_reason") == "retry_completed"
-                and scalar_full_retries == 0
+                and isinstance(build.get("source_only_retries"), int)
+                and not isinstance(build.get("source_only_retries"), bool)
+                and build.get("source_only_retries") == 1
+                and isinstance(build.get("full_pipeline_retries"), int)
+                and not isinstance(build.get("full_pipeline_retries"), bool)
+                and build.get("full_pipeline_retries") == 0
+                and revisions_valid
                 and not full_retries
                 and reuse_proved
             )

@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from scripts import benchmark_agentic_v2 as benchmark
 from scripts import release_gate_v2 as release_gate
 from scripts.benchmark_agentic_v2 import REPORT_VERSION, summarize_live_source_evidence
 from scripts.release_gate_v2 import check_release_gates
@@ -928,7 +929,13 @@ def test_required_recovery_success_boolean_cannot_hide_no_gain():
     )
     assert recovery["required_source_recovery_succeeded"] is True
     _refresh_live_summary(reports)
-    assert reports["live-sources"]["summary"]["qualification_eligible"] is True
+    assert reports["live-sources"]["summary"]["qualification_eligible"] is False
+    assert (
+        reports["live-sources"]["summary"][
+            "required_source_recovery_evidence_mismatches"
+        ]
+        == 1
+    )
 
     passed, failures = check_release_gates(reports)
 
@@ -944,6 +951,168 @@ def test_required_recovery_success_boolean_cannot_hide_no_gain():
     )
 
 
+def _required_recovery_build(reports: dict[str, dict]) -> dict:
+    return next(
+        build
+        for build in reports["live-sources"]["builds"]
+        if build.get("required_source_recovery") is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("condition", "mutate"),
+    [
+        ("scenario", lambda build: build.update(scenario_id="other")),
+        (
+            "constraint_hash",
+            lambda build: build.update(constraint_profile_sha256="bad"),
+        ),
+        (
+            "hn_required",
+            lambda build: build["adapters"][0].update(lane_priority="preferred"),
+        ),
+        (
+            "hn_reason",
+            lambda build: build["adapters"][0].update(reason_code="zero_yield"),
+        ),
+        (
+            "hn_candidates",
+            lambda build: build["adapters"][0].update(candidate_count=0),
+        ),
+        (
+            "retried_hn",
+            lambda build: build["source_retry_evidence"].update(
+                retried_sources=["google_news"]
+            ),
+        ),
+        (
+            "retried_unique",
+            lambda build: build["source_retry_evidence"].update(
+                retried_sources=["hacker_news", "hacker_news"]
+            ),
+        ),
+        (
+            "reused_nonempty",
+            lambda build: build["source_retry_evidence"].update(reused_sources=[]),
+        ),
+        (
+            "reuse_disjoint",
+            lambda build: build["source_retry_evidence"].update(
+                reused_sources=["google_news", "hacker_news"]
+            ),
+        ),
+        (
+            "attempt_scope",
+            lambda build: build["source_retry_evidence"][
+                "attempt_two_source_scope"
+            ].update(enabled_sources=["google_news"]),
+        ),
+        (
+            "artifact_proof",
+            lambda build: build["source_retry_evidence"]["reused_artifacts"][
+                "discovery"
+            ][0].update(after_sha256="d" * 64),
+        ),
+        (
+            "measured_gain",
+            lambda build: build["source_retry_evidence"].update(measured_gain=0),
+        ),
+        (
+            "final_gain",
+            lambda build: build["source_retry_evidence"].update(
+                final_included_gain=0
+            ),
+        ),
+        (
+            "stop_reason",
+            lambda build: build["source_retry_evidence"].update(
+                stop_reason="no_measured_gain"
+            ),
+        ),
+        (
+            "source_retry_scalar",
+            lambda build: build.update(source_only_retries=0),
+        ),
+        (
+            "full_retry_scalar",
+            lambda build: build.update(full_pipeline_retries=1),
+        ),
+        (
+            "full_retry_record",
+            lambda build: build["query_revisions"].append(
+                {"retry_scope": "full_pipeline"}
+            ),
+        ),
+    ],
+)
+def test_summary_and_gate_reject_the_same_invalid_recovery_evidence(
+    condition,
+    mutate,
+):
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    recovery = _required_recovery_build(reports)
+    configured = reports["live-sources"]["configured_sources"]
+    assert benchmark._derive_required_source_recovery_success(
+        recovery,
+        configured,
+    )
+
+    mutate(recovery)
+
+    assert not benchmark._derive_required_source_recovery_success(
+        recovery,
+        configured,
+    ), condition
+    _refresh_live_summary(reports)
+    assert (
+        reports["live-sources"]["summary"][
+            "required_source_recovery_builds_completed"
+        ]
+        == 0
+    )
+    assert (
+        reports["live-sources"]["summary"][
+            "required_source_recovery_evidence_mismatches"
+        ]
+        == 1
+    )
+    passed, failures = check_release_gates(reports)
+    assert passed is False
+    assert any(
+        "required_source_recovery_succeeded disagrees with raw recovery evidence"
+        in failure
+        for failure in failures
+    )
+
+
+def test_gate_allows_additional_retried_lane_with_disjoint_reuse():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    recovery = copy.deepcopy(_required_recovery_build(reports))
+    configured = {"hacker_news", "google_news", "academic"}
+    recovery["source_retry_evidence"]["retried_sources"].append("academic")
+    recovery["source_retry_evidence"]["attempt_two_source_scope"][
+        "enabled_sources"
+    ].append("academic")
+
+    assert benchmark._derive_required_source_recovery_success(
+        recovery,
+        configured,
+    )
+    failures: list[str] = []
+    reuse_proved, required, reuse_applicable = (
+        release_gate._validate_source_retry_record(
+            recovery["source_retry_evidence"],
+            build_index=0,
+            configured=configured,
+            required_recovery=True,
+            required_sources={"hacker_news"},
+            failures=failures,
+        )
+    )
+    assert (reuse_proved, required, reuse_applicable) == (True, True, True)
+    assert failures == []
+
+
 def test_retry_not_applicable_is_excluded_but_incidental_retry_cannot_qualify():
     reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
     unpaired = next(
@@ -955,6 +1124,7 @@ def test_retry_not_applicable_is_excluded_but_incidental_retry_cannot_qualify():
     unpaired["source_artifact_reuse_observed"] = False
     unpaired["required_source_recovery"] = False
     unpaired["required_source_recovery_succeeded"] = False
+    unpaired["query_revisions"] = [{"retry_scope": "source_only"}]
     unpaired["source_retry_evidence"] = {
         "retry_scope": "source_only",
         "retried_sources": ["hacker_news", "google_news"],

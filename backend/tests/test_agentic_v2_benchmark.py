@@ -27,7 +27,7 @@ def _observed_live_build(
     required_source_recovery: bool = False,
     required_source_recovery_succeeded: bool = False,
 ) -> dict:
-    return {
+    build = {
         "research_version": version,
         "scenario_id": "live_ai_agents",
         "sample_id": sample_id,
@@ -54,15 +54,72 @@ def _observed_live_build(
         "quality_score": quality_score,
         "max_primary_endpoint_bytes": 10_000,
         "source_coverage": {
+            "requested_sources": ["hacker_news", "google_news"],
             "requested_count": 2,
             "completed_count": 2,
             "uncompleted_count": 0,
         },
         "adapters": [
-            {"source": "hacker_news", "status": "completed"},
-            {"source": "academic", "status": "completed"},
+            {
+                "source": "hacker_news",
+                "status": "completed",
+                "reason_code": "productive",
+                "candidate_count": 3,
+                "lane_priority": "preferred",
+            },
+            {
+                "source": "google_news",
+                "status": "completed",
+                "reason_code": "productive",
+                "candidate_count": 3,
+                "lane_priority": "preferred",
+            },
         ],
+        "constraint_profile_sha256": "b" * 64,
+        "query_revisions": [],
+        "source_retry_evidence": {
+            "retry_scope": "none",
+            "retried_sources": [],
+            "reused_sources": [],
+        },
     }
+    if required_source_recovery:
+        fingerprint = "c" * 64
+        build.update(
+            {
+                "scenario_id": "live_hn_recovery_drill",
+                "source_only_retries": 1,
+                "source_artifact_reuse_observed": True,
+                "successful_artifact_reuse": True,
+                "query_revisions": [{"retry_scope": "source_only"}],
+                "source_retry_evidence": {
+                    "retry_scope": "source_only",
+                    "retried_sources": ["hacker_news"],
+                    "reused_sources": ["google_news"],
+                    "attempt_two_source_scope": {
+                        "enabled_sources": ["hacker_news"],
+                        "excluded_reused_sources": ["google_news"],
+                        "disjoint_from_reused_sources": True,
+                    },
+                    "measured_gain": 3,
+                    "final_included_gain": 2,
+                    "stop_reason": "retry_completed",
+                    "reused_artifacts": {
+                        "discovery": [
+                            {
+                                "source": "google_news",
+                                "artifact_count": 3,
+                                "before_sha256": fingerprint,
+                                "after_sha256": fingerprint,
+                                "byte_for_byte": True,
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+        build["adapters"][0]["lane_priority"] = "required"
+    return build
 
 
 def test_load_benchmark_scenarios():
@@ -156,34 +213,143 @@ def test_live_source_smoke_profile_is_bounded():
         )
 
 
-def test_required_recovery_needs_disjoint_reused_lane_and_measured_gain():
-    evidence = {
-        "retry_scope": "source_only",
-        "retried_sources": ["hacker_news"],
-        "reused_sources": ["google_news"],
-        "measured_gain": 2,
-    }
+def _valid_required_recovery_build() -> dict:
+    return _observed_live_build(
+        version=2,
+        sample_id="recovery-sample",
+        pair_id=None,
+        duration_s=20.0,
+        model_calls=2,
+        quality_score=0.8,
+        required_source_recovery=True,
+        required_source_recovery_succeeded=True,
+    )
 
-    assert benchmark._required_source_recovery_succeeded(
-        required=True,
-        source_retry_evidence=evidence,
-        completed_sources=["google_news", "hacker_news"],
+
+def _invalidate_recovery_condition(build: dict, condition: str) -> None:
+    retry = build["source_retry_evidence"]
+    artifact = retry["reused_artifacts"]["discovery"][0]
+    mutations = {
+        "scenario": lambda: build.update(scenario_id="other"),
+        "constraint_hash": lambda: build.update(constraint_profile_sha256="bad"),
+        "hn_required": lambda: build["adapters"][0].update(
+            lane_priority="preferred"
+        ),
+        "hn_status": lambda: build["adapters"][0].update(status="failed"),
+        "hn_reason": lambda: build["adapters"][0].update(reason_code="zero_yield"),
+        "hn_candidates": lambda: build["adapters"][0].update(candidate_count=0),
+        "retry_scope": lambda: retry.update(retry_scope="none"),
+        "retried_hn": lambda: retry.update(retried_sources=["google_news"]),
+        "retried_unique": lambda: retry.update(
+            retried_sources=["hacker_news", "hacker_news"]
+        ),
+        "reused_nonempty": lambda: retry.update(reused_sources=[]),
+        "reused_unique": lambda: retry.update(
+            reused_sources=["google_news", "google_news"]
+        ),
+        "reuse_disjoint": lambda: retry.update(
+            reused_sources=["google_news", "hacker_news"]
+        ),
+        "attempt_enabled": lambda: retry["attempt_two_source_scope"].update(
+            enabled_sources=["google_news"]
+        ),
+        "attempt_excluded": lambda: retry["attempt_two_source_scope"].update(
+            excluded_reused_sources=["hacker_news"]
+        ),
+        "attempt_disjoint": lambda: retry["attempt_two_source_scope"].update(
+            disjoint_from_reused_sources=False
+        ),
+        "proof_source": lambda: artifact.update(source="hacker_news"),
+        "proof_before": lambda: artifact.update(before_sha256="bad"),
+        "proof_equal": lambda: artifact.update(after_sha256="d" * 64),
+        "proof_byte": lambda: artifact.update(byte_for_byte=False),
+        "proof_count": lambda: artifact.update(artifact_count=0),
+        "measured_gain": lambda: retry.update(measured_gain=0),
+        "measured_gain_type": lambda: retry.update(measured_gain=True),
+        "final_gain": lambda: retry.update(final_included_gain=0),
+        "final_gain_type": lambda: retry.update(final_included_gain="2"),
+        "stop_reason": lambda: retry.update(stop_reason="no_measured_gain"),
+        "source_retry_scalar": lambda: build.update(source_only_retries=0),
+        "full_retry_scalar": lambda: build.update(full_pipeline_retries=1),
+        "full_retry_record": lambda: build["query_revisions"].append(
+            {"retry_scope": "full_pipeline"}
+        ),
+    }
+    mutations[condition]()
+
+
+def test_required_recovery_derives_from_strict_raw_evidence():
+    build = _valid_required_recovery_build()
+
+    assert benchmark._derive_required_source_recovery_success(
+        build,
+        ["hacker_news", "google_news"],
     )
-    assert not benchmark._required_source_recovery_succeeded(
-        required=True,
-        source_retry_evidence={
-            **evidence,
-            "reused_sources": ["hacker_news"],
-        },
-        completed_sources=["hacker_news"],
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "scenario",
+        "constraint_hash",
+        "hn_required",
+        "hn_status",
+        "hn_reason",
+        "hn_candidates",
+        "retry_scope",
+        "retried_hn",
+        "retried_unique",
+        "reused_nonempty",
+        "reused_unique",
+        "reuse_disjoint",
+        "attempt_enabled",
+        "attempt_excluded",
+        "attempt_disjoint",
+        "proof_source",
+        "proof_before",
+        "proof_equal",
+        "proof_byte",
+        "proof_count",
+        "measured_gain",
+        "measured_gain_type",
+        "final_gain",
+        "final_gain_type",
+        "stop_reason",
+        "source_retry_scalar",
+        "full_retry_scalar",
+        "full_retry_record",
+    ],
+)
+def test_required_recovery_rejects_each_invalid_condition(condition):
+    build = _valid_required_recovery_build()
+    _invalidate_recovery_condition(build, condition)
+
+    assert not benchmark._derive_required_source_recovery_success(
+        build,
+        ["hacker_news", "google_news"],
     )
-    assert not benchmark._required_source_recovery_succeeded(
-        required=True,
-        source_retry_evidence={
-            **evidence,
-            "measured_gain": 0,
-        },
-        completed_sources=["google_news", "hacker_news"],
+
+
+def test_required_recovery_allows_additional_retry_with_third_reused_lane():
+    build = _valid_required_recovery_build()
+    build["source_coverage"]["requested_sources"].append("academic")
+    build["adapters"].append(
+        {
+            "source": "academic",
+            "status": "completed",
+            "reason_code": "productive",
+            "candidate_count": 2,
+            "lane_priority": "preferred",
+        }
+    )
+    build["source_retry_evidence"]["retried_sources"].append("academic")
+    build["source_retry_evidence"]["attempt_two_source_scope"][
+        "enabled_sources"
+    ].append("academic")
+
+    assert benchmark._derive_required_source_recovery_success(
+        build,
+        ["hacker_news", "google_news", "academic"],
     )
 
 
