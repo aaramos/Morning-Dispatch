@@ -28,6 +28,10 @@ MAX_CRITIC_ARTICLES = 250
 MAX_NEWSLETTER_RECORDS = 20
 MAX_CRITIC_SUMMARY_CHARS = 280
 MAX_CRITIC_REASON_CHARS = 280
+MIN_REQUIRED_CRITIC_MAX_TOKENS = 1400
+MAX_REQUIRED_CRITIC_MAX_TOKENS = 8000
+REQUIRED_CRITIC_BASE_TOKENS = 400
+REQUIRED_CRITIC_TOKENS_PER_FINDING = 180
 AUTO_REPAIR_ACTIONS = {"drop_article", "demote_article", "replace_lead", "clean_text"}
 CRITIC_FINDING_TYPES = {
     "duplicate",
@@ -99,6 +103,11 @@ async def apply_critic_repairs(
         max_articles=max_articles,
     )
     response_schema = _critic_response_schema(active_indexes)
+    max_tokens = (
+        _required_critic_max_tokens(len(active_indexes))
+        if required_inference
+        else 1400
+    )
     started_at = perf_counter()
     system_prompt = load_prompt("critic")
     payload: dict[str, Any] = {}
@@ -116,7 +125,7 @@ async def apply_critic_repairs(
             request_kwargs: dict[str, Any] = {
                 "system": system_prompt,
                 "prompt": attempt_prompt,
-                "max_tokens": 1400,
+                "max_tokens": max_tokens,
                 "on_token": reasoning_callback,
             }
             if required_inference:
@@ -345,6 +354,20 @@ def _critic_response_schema(active_indexes: list[int]) -> dict[str, Any]:
         "required": ["publishable", "summary", "findings"],
         "additionalProperties": False,
     }
+
+
+def _required_critic_max_tokens(active_article_count: int) -> int:
+    return min(
+        MAX_REQUIRED_CRITIC_MAX_TOKENS,
+        max(
+            MIN_REQUIRED_CRITIC_MAX_TOKENS,
+            REQUIRED_CRITIC_BASE_TOKENS
+            + (
+                max(0, int(active_article_count))
+                * REQUIRED_CRITIC_TOKENS_PER_FINDING
+            ),
+        ),
+    )
 
 
 def _deterministic_repairs(results: list[ArticleFetchResult]) -> list[ArticleFetchResult]:

@@ -13,6 +13,11 @@ from backend.agents.critic import (
     MAX_CRITIC_ARTICLES,
     MAX_CRITIC_REASON_CHARS,
     MAX_CRITIC_SUMMARY_CHARS,
+    MAX_REQUIRED_CRITIC_MAX_TOKENS,
+    MIN_REQUIRED_CRITIC_MAX_TOKENS,
+    REQUIRED_CRITIC_BASE_TOKENS,
+    REQUIRED_CRITIC_TOKENS_PER_FINDING,
+    _required_critic_max_tokens,
     _valid_critic_payload,
     apply_critic_repairs,
 )
@@ -92,6 +97,10 @@ async def test_required_critic_sends_same_strict_schema_on_initial_and_repair(
     assert decisions[-1].decision == "publishable"
     assert len(model.requests) == 2
     assert "previous response failed" in model.requests[1]["prompt"]
+    assert all(
+        request["max_tokens"] == _required_critic_max_tokens(2)
+        for request in model.requests
+    )
     assert model.requests[0]["response_schema"] == model.requests[1]["response_schema"]
     schema = model.requests[0]["response_schema"]
     assert schema["required"] == ["publishable", "summary", "findings"]
@@ -158,6 +167,7 @@ async def test_optional_critic_does_not_send_provider_response_schema() -> None:
 
     assert model.request is not None
     assert "response_schema" not in model.request
+    assert model.request["max_tokens"] == 1400
 
 
 @pytest.mark.parametrize(
@@ -256,6 +266,19 @@ def test_required_critic_validator_bounds_summary_and_finding_count() -> None:
     assert _valid_critic_payload(too_many_findings, [0, 1]) is False
 
 
+def test_required_critic_output_budget_scales_from_active_article_count() -> None:
+    assert _required_critic_max_tokens(1) == MIN_REQUIRED_CRITIC_MAX_TOKENS
+    multi_article_count = 12
+    assert _required_critic_max_tokens(multi_article_count) == (
+        REQUIRED_CRITIC_BASE_TOKENS
+        + multi_article_count * REQUIRED_CRITIC_TOKENS_PER_FINDING
+    )
+    assert (
+        _required_critic_max_tokens(MAX_CRITIC_ARTICLES)
+        == MAX_REQUIRED_CRITIC_MAX_TOKENS
+    )
+
+
 @pytest.mark.anyio
 async def test_required_critic_repairs_once_then_fails_invalid_index() -> None:
     class InvalidIndexModel:
@@ -318,7 +341,10 @@ async def test_required_critic_caps_schema_and_prompt_to_active_article_limit() 
     )
 
     assert model.request is not None
-    assert model.request["max_tokens"] == 1400
+    assert (
+        model.request["max_tokens"]
+        == MAX_REQUIRED_CRITIC_MAX_TOKENS
+    )
     schema = model.request["response_schema"]
     findings = schema["properties"]["findings"]
     assert findings["maxItems"] == MAX_CRITIC_ARTICLES
