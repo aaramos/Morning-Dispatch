@@ -27,6 +27,15 @@ export function isInternalResearchFailureMessage(content: string): boolean {
   );
 }
 
+export function userSafeAgentActivitySummary(
+  actionKind: string,
+  summary: string,
+): string {
+  return actionKind === "report_blocker" || isInternalResearchFailureMessage(summary)
+    ? "Planning attempt paused"
+    : summary;
+}
+
 export function loadResearchVersionPreference(): 1 | 2 | null {
   try {
     const value = window.localStorage.getItem(researchVersionPreferenceKey);
@@ -156,7 +165,15 @@ export function loadActiveConversationDraft(): ActiveConversationSnapshot | null
           ).slice(-40)
         : [],
       agenticProfileEdits: payload.agenticProfileEdits ?? {},
-      agentActivity: Array.isArray(payload.agentActivity) ? payload.agentActivity : [],
+      agentActivity: Array.isArray(payload.agentActivity)
+        ? payload.agentActivity.map((activity) => ({
+            ...activity,
+            summary: userSafeAgentActivitySummary(
+              String(activity.action_kind || ""),
+              String(activity.summary || ""),
+            ),
+          }))
+        : [],
       strategyVersions: Array.isArray(payload.strategyVersions) ? payload.strategyVersions : [],
       answer: typeof payload.answer === "string" ? payload.answer : "",
       topicProfile: payload.topicProfile ?? null,
@@ -189,7 +206,13 @@ export function loadResearchContinuity(): ResearchContinuitySnapshot | null {
     return {
       statement: typeof payload.statement === "string" ? payload.statement : "",
       topicId: typeof payload.topicId === "string" ? payload.topicId : null,
-      agentActivity: payload.agentActivity,
+      agentActivity: payload.agentActivity.map((activity) => ({
+        ...activity,
+        summary: userSafeAgentActivitySummary(
+          String(activity.action_kind || ""),
+          String(activity.summary || ""),
+        ),
+      })),
       strategyVersions: payload.strategyVersions,
     };
   } catch {

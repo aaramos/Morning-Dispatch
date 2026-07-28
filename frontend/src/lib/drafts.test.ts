@@ -4,6 +4,7 @@ import {
   isInternalResearchFailureMessage,
   loadResearchVersionPreference,
   saveResearchVersionPreference,
+  userSafeAgentActivitySummary,
 } from "./drafts";
 
 describe("research version preference", () => {
@@ -53,5 +54,9 @@ describe("research version preference", () => {
     expect(isInternalResearchFailureMessage(
       "Are you planning a short border trip or the full peninsula?",
     )).toBe(false);
+    expect(userSafeAgentActivitySummary(
+      "report_blocker",
+      "The research agent reached its autonomous action limit.",
+    )).toBe("Planning attempt paused");
   });
 });

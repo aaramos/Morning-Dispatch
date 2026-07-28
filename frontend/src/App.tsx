@@ -51,6 +51,7 @@ import {
   saveInterestDraft,
   saveResearchContinuity,
   saveResearchVersionPreference,
+  userSafeAgentActivitySummary,
 } from "./lib/drafts";
 import { BrandMark } from "./components/BrandMark";
 import { BuildStartingPanel } from "./components/BuildStartingPanel";
@@ -843,7 +844,10 @@ function DispatchApp() {
             const activity: ActivityItem = {
               id: `${researchEvent.event}-${researchEvent.session_id}-${Date.now()}-${Math.random()}`,
               timestamp: new Date().toISOString(),
-              summary: researchEvent.summary || researchEvent.question || researchEvent.event.replaceAll("_", " "),
+              summary: userSafeAgentActivitySummary(
+                researchEvent.action_kind || researchEvent.event,
+                researchEvent.summary || researchEvent.question || researchEvent.event.replaceAll("_", " "),
+              ),
               action_kind: researchEvent.action_kind || researchEvent.event,
               uncertainty_id: researchEvent.uncertainty_id,
             };
@@ -2420,7 +2424,6 @@ function DispatchApp() {
 
 
 void ConfirmationPanel;
-
 
 
 
