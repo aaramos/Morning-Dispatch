@@ -154,12 +154,14 @@ class ModelClient:
         prompt: str,
         max_tokens: int = 900,
         on_token: Callable[[str], None] | None = None,
+        response_schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         response, parsed = await self.complete_json_with_metrics(
             system=system,
             prompt=prompt,
             max_tokens=max_tokens,
             on_token=on_token,
+            response_schema=response_schema,
         )
         return parsed
 
@@ -170,12 +172,14 @@ class ModelClient:
         prompt: str,
         max_tokens: int = 900,
         on_token: Callable[[str], None] | None = None,
+        response_schema: dict[str, Any] | None = None,
     ) -> tuple[ModelResponse, dict[str, Any]]:
         response = await self.complete_response(
             system=system,
             prompt=prompt,
             max_tokens=max_tokens,
             on_token=on_token,
+            response_schema=response_schema,
         )
         try:
             parsed = _parse_json_object(response.content)
@@ -217,6 +221,7 @@ class ModelClient:
         max_tokens: int = 900,
         on_token: Callable[[str], None] | None = None,
         json_mode: bool = True,
+        response_schema: dict[str, Any] | None = None,
     ) -> ModelResponse:
         attempts = _retry_attempts(self.config)
         for attempt in range(attempts):
@@ -227,6 +232,7 @@ class ModelClient:
                     max_tokens=max_tokens,
                     on_token=on_token,
                     json_mode=json_mode,
+                    response_schema=response_schema,
                 )
             except ModelClientError as exc:
                 if attempt >= attempts - 1 or not _should_retry(exc):
@@ -242,19 +248,39 @@ class ModelClient:
         max_tokens: int,
         on_token: Callable[[str], None] | None,
         json_mode: bool = True,
+        response_schema: dict[str, Any] | None = None,
     ) -> ModelResponse:
         if self.config.api_mode == "ollama":
             if on_token is None:
-                return await self._complete_response_ollama_nonstream(system=system, prompt=prompt, max_tokens=max_tokens)
+                return await self._complete_response_ollama_nonstream(
+                    system=system,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    response_schema=response_schema,
+                )
             return await self._complete_response_ollama_stream(
                 system=system,
                 prompt=prompt,
                 max_tokens=max_tokens,
                 on_token=on_token,
+                response_schema=response_schema,
             )
         if on_token is None:
-            return await self._complete_response_nonstream(system=system, prompt=prompt, max_tokens=max_tokens, json_mode=json_mode)
-        return await self._complete_response_stream(system=system, prompt=prompt, max_tokens=max_tokens, on_token=on_token, json_mode=json_mode)
+            return await self._complete_response_nonstream(
+                system=system,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                json_mode=json_mode,
+                response_schema=response_schema,
+            )
+        return await self._complete_response_stream(
+            system=system,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            on_token=on_token,
+            json_mode=json_mode,
+            response_schema=response_schema,
+        )
 
     async def _complete_response_ollama_nonstream(
         self,
@@ -262,6 +288,7 @@ class ModelClient:
         system: str,
         prompt: str,
         max_tokens: int = 900,
+        response_schema: dict[str, Any] | None = None,
     ) -> ModelResponse:
         url = f"{self.config.base_url.rstrip('/')}/chat"
         headers = {"Content-Type": "application/json"}
@@ -274,7 +301,7 @@ class ModelClient:
                 {"role": "user", "content": prompt},
             ],
             "stream": False,
-            "format": "json",
+            "format": response_schema if response_schema is not None else "json",
             "options": {"temperature": 0, "num_predict": max_tokens},
         }
 
@@ -348,6 +375,7 @@ class ModelClient:
         prompt: str,
         max_tokens: int = 900,
         on_token: Callable[[str], None],
+        response_schema: dict[str, Any] | None = None,
     ) -> ModelResponse:
         url = f"{self.config.base_url.rstrip('/')}/chat"
         headers = {"Content-Type": "application/json"}
@@ -360,7 +388,7 @@ class ModelClient:
                 {"role": "user", "content": prompt},
             ],
             "stream": True,
-            "format": "json",
+            "format": response_schema if response_schema is not None else "json",
             "options": {"temperature": 0, "num_predict": max_tokens},
         }
 
@@ -451,6 +479,7 @@ class ModelClient:
         prompt: str,
         max_tokens: int = 900,
         json_mode: bool = True,
+        response_schema: dict[str, Any] | None = None,
     ) -> ModelResponse:
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
         headers = {"Content-Type": "application/json"}
@@ -466,7 +495,11 @@ class ModelClient:
             "max_tokens": max_tokens,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        if json_mode:
+        if response_schema is not None:
+            payload["response_format"] = _strict_json_response_format(
+                response_schema
+            )
+        elif json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         submitted_at = perf_counter()
@@ -552,6 +585,7 @@ class ModelClient:
         max_tokens: int = 900,
         on_token: Callable[[str], None],
         json_mode: bool = True,
+        response_schema: dict[str, Any] | None = None,
     ) -> ModelResponse:
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
         headers = {"Content-Type": "application/json"}
@@ -569,7 +603,11 @@ class ModelClient:
             "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        if json_mode:
+        if response_schema is not None:
+            payload["response_format"] = _strict_json_response_format(
+                response_schema
+            )
+        elif json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         submitted_at = perf_counter()
@@ -665,6 +703,19 @@ class ModelClient:
             completion_tokens=completion_tokens,
             tokens_per_sec=_token_rate(completion_tokens, generation_ms),
         )
+
+
+def _strict_json_response_format(
+    response_schema: dict[str, Any],
+) -> dict[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "structured_response",
+            "strict": True,
+            "schema": response_schema,
+        },
+    }
 
 
 def _repair_json_string(s: str) -> str:

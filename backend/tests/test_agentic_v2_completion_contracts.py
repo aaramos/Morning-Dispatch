@@ -436,6 +436,7 @@ async def test_librarian_parse_error_uses_one_batch_schema_repair() -> None:
             self.system_prompts: list[str] = []
             self.user_prompts: list[str] = []
             self.max_tokens: list[int] = []
+            self.response_schemas: list[dict[str, object]] = []
             self.config = type("Config", (), {"model": "batch-model"})()
 
         async def complete_json(self, **kwargs):
@@ -443,6 +444,7 @@ async def test_librarian_parse_error_uses_one_batch_schema_repair() -> None:
             self.system_prompts.append(str(kwargs["system"]))
             self.user_prompts.append(str(kwargs["prompt"]))
             self.max_tokens.append(int(kwargs["max_tokens"]))
+            self.response_schemas.append(kwargs["response_schema"])
             if self.calls == 1:
                 raise ModelClientError("truncated JSON", status="parse_error")
             return {
@@ -501,6 +503,54 @@ async def test_librarian_parse_error_uses_one_batch_schema_repair() -> None:
     assert len(model.user_prompts[1]) < 12_000
     assert "truncated JSON" not in model.user_prompts[1]
     assert model.max_tokens == [2400, 2400]
+    assert model.response_schemas[0] == model.response_schemas[1]
+    strict_schema = model.response_schemas[0]
+    assert strict_schema["type"] == "object"
+    assert strict_schema["required"] == ["items"]
+    assert strict_schema["additionalProperties"] is False
+    item_array = strict_schema["properties"]["items"]
+    assert item_array["minItems"] == 2
+    assert item_array["maxItems"] == 2
+    assert item_array["items"] is False
+    assert [
+        item["properties"]["id"]
+        for item in item_array["prefixItems"]
+    ] == [
+        {"type": "string", "const": "0"},
+        {"type": "string", "const": "1"},
+    ]
+    for item_schema in item_array["prefixItems"]:
+        assert item_schema["additionalProperties"] is False
+        assert item_schema["required"] == [
+            "id",
+            "title",
+            "summary",
+            "keywords",
+            "content_type",
+        ]
+        assert item_schema["properties"]["title"] == {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180,
+        }
+        assert item_schema["properties"]["keywords"] == {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 5,
+            "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 48,
+            },
+        }
+        assert item_schema["properties"]["content_type"]["enum"] == [
+            "article",
+            "opinion",
+            "tutorial",
+            "podcast",
+            "newsletter_fallback",
+            "discussion",
+        ]
     assert [item.title for item in refined] == [
         f"Clean title {index}" for index in range(2)
     ]

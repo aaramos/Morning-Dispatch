@@ -612,6 +612,7 @@ async def _enrich_librarian_batch(
         2 if required_inference and allow_repair else 1
     )
     max_tokens = _librarian_batch_max_tokens(len(results))
+    response_schema = _librarian_batch_json_schema(len(results))
     for schema_attempt in range(1, max_attempts + 1):
         if schema_attempt == 2:
             from backend.app.services.pipeline_budget import (
@@ -635,12 +636,14 @@ async def _enrich_librarian_batch(
                     system=LIBRARIAN_BATCH_SYSTEM_PROMPT,
                     prompt=attempt_prompt,
                     max_tokens=max_tokens,
+                    response_schema=response_schema,
                 )
             else:
                 payload = await model_client.complete_json(
                     system=LIBRARIAN_BATCH_SYSTEM_PROMPT,
                     prompt=attempt_prompt,
                     max_tokens=max_tokens,
+                    response_schema=response_schema,
                 )
         except TimeoutError as exc:
             if required_inference:
@@ -813,6 +816,78 @@ def _librarian_batch_response_schema() -> dict[str, list[dict[str, object]]]:
                 ),
             }
         ]
+    }
+
+
+def _librarian_batch_json_schema(
+    candidate_count: int,
+) -> dict[str, object]:
+    content_types = [
+        "article",
+        "opinion",
+        "tutorial",
+        "podcast",
+        "newsletter_fallback",
+        "discussion",
+    ]
+    item_schemas = [
+        {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "const": str(index)},
+                "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_MODEL_TITLE_CHARS,
+                },
+                "summary": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_MODEL_SUMMARY_CHARS,
+                    "description": (
+                        f"Concise summary with at most "
+                        f"{MAX_MODEL_SUMMARY_WORDS} words."
+                    ),
+                },
+                "keywords": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_MODEL_KEYWORDS,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_MODEL_KEYWORD_CHARS,
+                    },
+                },
+                "content_type": {
+                    "type": "string",
+                    "enum": content_types,
+                },
+            },
+            "required": [
+                "id",
+                "title",
+                "summary",
+                "keywords",
+                "content_type",
+            ],
+            "additionalProperties": False,
+        }
+        for index in range(candidate_count)
+    ]
+    return {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": candidate_count,
+                "maxItems": candidate_count,
+                "prefixItems": item_schemas,
+                "items": False,
+            }
+        },
+        "required": ["items"],
+        "additionalProperties": False,
     }
 
 

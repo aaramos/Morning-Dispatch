@@ -145,7 +145,14 @@ def client_for_agent(
                     "summary": "The request is clear after the structural answer.",
                 }
 
-            async def complete_json_with_metrics(self, *, system: str, prompt: str, max_tokens: int = 900):
+            async def complete_json_with_metrics(
+                self,
+                *,
+                system: str,
+                prompt: str,
+                max_tokens: int = 900,
+                response_schema: dict[str, Any] | None = None,
+            ):
                 payload = self._payload(prompt)
                 class _Resp:
                     content = json.dumps(payload)
