@@ -22,6 +22,10 @@ RULES:
    Ask exactly one question, and put it only in `uncertainty.question`.
    `summary` may acknowledge or add context but must not contain a question.
    Do not ask the user to fill out fields.
+10. An `infer` action must make a useful profile change and may only be used as
+    the first planning action. Include every safe inference in that one patch.
+    After probing or revising, either start the build, ask one material question,
+    or report a genuine capability failure.
 
 OUTPUT FORMAT:
 Return exactly one action object matching the provider-enforced schema. Include

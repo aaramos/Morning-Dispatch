@@ -24,6 +24,7 @@ from backend.agents.research.types import (
     UncertaintyState,
 )
 from backend.app.db.research import (
+    list_agent_actions,
     list_uncertainties,
     record_agent_action,
     save_uncertainty,
@@ -258,9 +259,31 @@ def planner_response_schema(
 def _allowed_planner_actions(
     profile: Dict[str, Any],
     budget: ResearchExecutionBudget,
+    prior_actions: Iterable[Dict[str, Any]] = (),
 ) -> set[PlannerActionKind]:
     """Return actions that can actually execute during this planner turn."""
     allowed = set(PlannerActionKind)
+    prior_action_kinds = {
+        str(action.get("action_kind") or "")
+        for action in prior_actions
+        if isinstance(action, dict)
+    }
+    if prior_action_kinds:
+        # One initial inference can populate every supported profile field.
+        # Repeating infer after another action produced no-op loops in live use.
+        allowed.discard(PlannerActionKind.INFER)
+
+    final_action_turn = (
+        budget.actions >= budget.limits.max_actions
+        or budget.planner_calls >= budget.limits.max_planner_calls
+    )
+    if final_action_turn:
+        return {
+            PlannerActionKind.ASK,
+            PlannerActionKind.START_BUILD,
+            PlannerActionKind.REPORT_BLOCKER,
+        }
+
     selection = profile.get("source_selection")
     enabled_sources = {
         str(source)
@@ -559,8 +582,8 @@ def _budget_blocker(
             "budget": budget.snapshot(),
         },
         summary=(
-            "The research planner reached its configured "
-            f"{counter.replace('_', ' ')} budget. Review its activity and resume."
+            "I couldn't complete this planning step in one attempt. "
+            "Try again without changing your request."
         ),
     )
     record_agent_action(session_id, action)
@@ -707,6 +730,7 @@ async def plan_next_action(
         )
 
     persisted = list_uncertainties(session_id)
+    prior_actions = list_agent_actions(session_id)
     seen = _seen_identities(persisted)
     resolved_ids = {
         *resolved_uncertainty_ids,
@@ -716,7 +740,11 @@ async def plan_next_action(
             if uncertainty.state != UncertaintyState.REOPENED
         ),
     }
-    allowed_actions = _allowed_planner_actions(profile, budget)
+    allowed_actions = _allowed_planner_actions(
+        profile,
+        budget,
+        prior_actions,
+    )
 
     if llm_call is None:
         llm_call, unavailable_summary = await _production_llm_call(

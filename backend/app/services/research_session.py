@@ -260,8 +260,8 @@ async def _run_autonomous_cycle(
                     action = _runtime_blocker(
                         session["session_id"],
                         (
-                            "The research planner reached its configured search probe "
-                            "budget. Review its activity and resume."
+                            "I couldn't complete this planning step in one attempt. "
+                            "Try again without changing your request."
                         ),
                         stop_reason="probe_actions_budget_exhausted",
                         budget=budget,
@@ -293,7 +293,7 @@ async def _run_autonomous_cycle(
 
     action = _runtime_blocker(
         session["session_id"],
-        "The research agent reached its autonomous action limit. Review its activity and resume the session.",
+        "I couldn't settle on a research plan in this attempt. Try again without changing your request.",
         stop_reason="actions_budget_exhausted",
         budget=budget,
     )

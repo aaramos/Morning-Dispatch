@@ -99,6 +99,11 @@ async def test_inference_continues_without_waiting_for_user():
                 "profile_patch": {"depth": "practitioner"},
                 "summary": "Technical depth inferred from the request.",
             })
+        allowed_line = next(
+            line for line in user.splitlines()
+            if line.startswith("Allowed actions for this turn:")
+        )
+        assert "infer" not in allowed_line
         return json.dumps({
             "action": "start_build",
             "summary": "Plan is ready.",
@@ -137,6 +142,7 @@ async def test_probe_executes_and_replans_without_user_turn(monkeypatch):
             if line.startswith("Allowed actions for this turn:")
         )
         assert "probe_search" not in allowed_line
+        assert "infer" not in allowed_line
         return json.dumps({
             "action": "start_build",
             "summary": "The source probe found sufficient evidence.",
@@ -214,17 +220,23 @@ async def test_hard_user_constraints_survive_model_profile_patches():
 
 
 @pytest.mark.anyio
-async def test_action_budget_stops_autonomous_cycle_without_extra_model_call():
+async def test_final_action_turn_requires_a_terminal_action():
     calls = 0
 
     async def mock_llm(system: str, user: str) -> str:
         nonlocal calls
         calls += 1
+        allowed_line = next(
+            line for line in user.splitlines()
+            if line.startswith("Allowed actions for this turn:")
+        )
+        assert "infer" not in allowed_line
+        assert "probe_search" not in allowed_line
+        assert "revise_strategy" not in allowed_line
         return json.dumps(
             {
-                "action": "infer",
-                "profile_patch": {"depth": "technical"},
-                "summary": "Inferred depth.",
+                "action": "start_build",
+                "summary": "The request is clear enough to begin.",
             }
         )
 
@@ -240,26 +252,28 @@ async def test_action_budget_stops_autonomous_cycle_without_extra_model_call():
     )
 
     assert calls == 1
-    assert result["first_action"].action_kind == "report_blocker"
-    assert result["first_action"].metrics["stop_reason"] == "actions_budget_exhausted"
-    assert [item.action_kind for item in result["actions"]] == [
-        "infer",
-        "report_blocker",
-    ]
+    assert result["first_action"].action_kind == "start_build"
+    assert result["session"]["status"] == "ready"
 
 
 @pytest.mark.anyio
-async def test_planner_budget_is_shared_across_autonomous_actions():
+async def test_final_planner_turn_requires_a_terminal_action():
     calls = 0
 
     async def mock_llm(system: str, user: str) -> str:
         nonlocal calls
         calls += 1
+        allowed_line = next(
+            line for line in user.splitlines()
+            if line.startswith("Allowed actions for this turn:")
+        )
+        assert "infer" not in allowed_line
+        assert "probe_search" not in allowed_line
+        assert "revise_strategy" not in allowed_line
         return json.dumps(
             {
-                "action": "infer",
-                "profile_patch": {f"inference_{calls}": True},
-                "summary": "Inferred a preference.",
+                "action": "start_build",
+                "summary": "The request is clear enough to begin.",
             }
         )
 
@@ -275,8 +289,8 @@ async def test_planner_budget_is_shared_across_autonomous_actions():
     )
 
     assert calls == 1
-    assert result["first_action"].metrics["stop_reason"] == "planner_calls_budget_exhausted"
-    assert result["first_action"].metrics["budget"]["planner_calls"] == 1
+    assert result["first_action"].action_kind == "start_build"
+    assert result["session"]["status"] == "ready"
 
 
 @pytest.mark.anyio
