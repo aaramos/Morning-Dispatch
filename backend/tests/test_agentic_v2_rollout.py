@@ -511,6 +511,57 @@ def test_prepare_creates_online_backup_and_release_manifest(tmp_path: Path) -> N
         ).fetchone()[0] == 1
 
 
+def test_prepare_wal_database_creates_stable_standalone_backup(
+    tmp_path: Path,
+) -> None:
+    paths = _create_checkout(tmp_path)
+    writer = sqlite3.connect(paths["database"])
+    try:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        writer.execute(
+            "INSERT INTO research_sessions VALUES ('wal-agentic', 2)"
+        )
+        writer.commit()
+
+        prepared = _prepare(paths, apply=True)
+    finally:
+        writer.close()
+
+    manifest_path = Path(str(prepared["manifest"]))
+    release_path = manifest_path.parent
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "database.sqlite3-wal" not in manifest["artifacts"]
+    assert "database.sqlite3-shm" not in manifest["artifacts"]
+    assert not (release_path / "database.sqlite3-wal").exists()
+    assert not (release_path / "database.sqlite3-shm").exists()
+
+    with sqlite3.connect(release_path / "database.sqlite3") as backup:
+        assert backup.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert backup.execute(
+            """
+            SELECT COUNT(*) FROM research_sessions
+            WHERE session_id = 'wal-agentic' AND research_version = 2
+            """
+        ).fetchone()[0] == 1
+
+    assert activate_release(
+        manifest_path=manifest_path,
+        target=2,
+        apply=False,
+    )["apply"] is False
+    assert install_release(
+        manifest_path=manifest_path,
+        apply=False,
+        service_stopped=False,
+    )["apply"] is False
+    assert rollback_release(
+        manifest_path=manifest_path,
+        to_v1=True,
+        restore_frontend=True,
+        apply=False,
+    )["apply"] is False
+
+
 def test_activate_is_dry_run_then_edits_only_version_assignment(
     tmp_path: Path,
 ) -> None:

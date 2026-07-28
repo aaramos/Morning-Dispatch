@@ -556,6 +556,21 @@ def _backup_database(source_path: Path, destination_path: Path) -> None:
         with sqlite3.connect(destination_path) as destination:
             source.backup(destination)
             destination.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            journal_mode = destination.execute(
+                "PRAGMA journal_mode=DELETE"
+            ).fetchone()
+            if (
+                journal_mode is None
+                or str(journal_mode[0]).strip().lower() != "delete"
+            ):
+                raise RolloutError(
+                    "database backup could not be converted to a standalone "
+                    "rollback artifact"
+                )
+    for suffix in ("-wal", "-shm"):
+        sidecar = destination_path.with_name(destination_path.name + suffix)
+        if sidecar.exists():
+            sidecar.unlink()
 
 
 def _verify_database_backup(
