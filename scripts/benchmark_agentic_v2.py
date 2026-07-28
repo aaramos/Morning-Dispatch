@@ -1341,8 +1341,17 @@ def _source_retry_evidence(progress: Mapping[str, Any]) -> Dict[str, Any]:
             "attempt_two_source_scope": {},
             "measured_gain": 0,
             "final_included_gain": 0,
+            "effective_source_floors": {},
+            "initial_included_by_source": {},
+            "final_included_by_source": {},
+            "initial_floor_deficits": {},
+            "final_floor_deficits": {},
+            "net_included_gain_by_source": {},
+            "recovered_sources": [],
+            "required_floors_satisfied": False,
             "stop_reason": "not_run",
         }
+    reused_artifacts = executor.get("reused_artifacts")
     return {
         "retry_scope": str(executor.get("retry_scope") or "none")[:80],
         "retried_sources": [
@@ -1355,7 +1364,11 @@ def _source_retry_evidence(progress: Mapping[str, Any]) -> Dict[str, Any]:
             for source in executor.get("reused_sources", [])
             if isinstance(source, str)
         ],
-        "reused_artifacts": dict(executor.get("reused_artifacts") or {}),
+        "reused_artifacts": (
+            dict(reused_artifacts)
+            if isinstance(reused_artifacts, dict)
+            else reused_artifacts
+        ),
         "reused_artifact_counts": {
             str(key)[:80]: max(0, int(value or 0))
             for key, value in dict(executor.get("reused_artifact_counts") or {}).items()
@@ -1363,10 +1376,27 @@ def _source_retry_evidence(progress: Mapping[str, Any]) -> Dict[str, Any]:
         "attempt_two_source_scope": dict(
             executor.get("attempt_two_source_scope") or {}
         ),
-        "measured_gain": max(0, int(executor.get("measured_gain") or 0)),
-        "final_included_gain": max(
-            0,
-            int(executor.get("final_included_gain") or 0),
+        "measured_gain": executor.get("measured_gain", 0),
+        "final_included_gain": executor.get("final_included_gain", 0),
+        "effective_source_floors": executor.get("effective_source_floors", {}),
+        "initial_included_by_source": executor.get(
+            "initial_included_by_source",
+            {},
+        ),
+        "final_included_by_source": executor.get(
+            "final_included_by_source",
+            {},
+        ),
+        "initial_floor_deficits": executor.get("initial_floor_deficits", {}),
+        "final_floor_deficits": executor.get("final_floor_deficits", {}),
+        "net_included_gain_by_source": executor.get(
+            "net_included_gain_by_source",
+            {},
+        ),
+        "recovered_sources": executor.get("recovered_sources", []),
+        "required_floors_satisfied": executor.get(
+            "required_floors_satisfied",
+            False,
         ),
         "stop_reason": str(executor.get("stop_reason") or "unknown")[:80],
     }
@@ -1395,6 +1425,29 @@ def _strict_configured_source_list(
         return None
     sources = set(value)
     return sources if sources <= configured_sources else None
+
+
+def _strict_source_int_map(
+    value: object,
+    *,
+    configured_sources: set[str],
+    allow_negative: bool,
+) -> dict[str, int] | None:
+    if not isinstance(value, dict):
+        return None
+    result: dict[str, int] = {}
+    for source, count in value.items():
+        if (
+            not isinstance(source, str)
+            or not source
+            or source not in configured_sources
+            or not isinstance(count, int)
+            or isinstance(count, bool)
+            or (not allow_negative and count < 0)
+        ):
+            return None
+        result[source] = count
+    return result
 
 
 def _derive_required_source_recovery_success(
@@ -1488,6 +1541,7 @@ def _derive_required_source_recovery_success(
         retried is None
         or reused is None
         or "hacker_news" not in retried
+        or "google_news" not in reused
         or retried.intersection(reused)
     ):
         return False
@@ -1512,10 +1566,132 @@ def _derive_required_source_recovery_success(
     ):
         return False
 
+    requested_floors = _strict_source_int_map(
+        build.get("required_source_min_items"),
+        configured_sources=configured,
+        allow_negative=False,
+    )
+    effective_floors = _strict_source_int_map(
+        retry.get("effective_source_floors"),
+        configured_sources=configured,
+        allow_negative=False,
+    )
+    initial_included = _strict_source_int_map(
+        retry.get("initial_included_by_source"),
+        configured_sources=configured,
+        allow_negative=False,
+    )
+    final_included = _strict_source_int_map(
+        retry.get("final_included_by_source"),
+        configured_sources=configured,
+        allow_negative=False,
+    )
+    initial_deficits = _strict_source_int_map(
+        retry.get("initial_floor_deficits"),
+        configured_sources=configured,
+        allow_negative=False,
+    )
+    final_deficits = _strict_source_int_map(
+        retry.get("final_floor_deficits"),
+        configured_sources=configured,
+        allow_negative=False,
+    )
+    net_gain = _strict_source_int_map(
+        retry.get("net_included_gain_by_source"),
+        configured_sources=configured,
+        allow_negative=True,
+    )
+    recovered = _strict_configured_source_list(
+        retry.get("recovered_sources"),
+        configured_sources=configured,
+        allow_empty=False,
+    )
+    if any(
+        value is None
+        for value in (
+            requested_floors,
+            effective_floors,
+            initial_included,
+            final_included,
+            initial_deficits,
+            final_deficits,
+            net_gain,
+            recovered,
+        )
+    ):
+        return False
+    assert requested_floors is not None
+    assert effective_floors is not None
+    assert initial_included is not None
+    assert final_included is not None
+    assert initial_deficits is not None
+    assert final_deficits is not None
+    assert net_gain is not None
+    assert recovered is not None
+    if (
+        not effective_floors
+        or any(floor <= 0 for floor in effective_floors.values())
+        or set(initial_included) != set(final_included)
+        or set(initial_included) != set(net_gain)
+        or set(initial_deficits) != set(effective_floors)
+        or set(final_deficits) != set(effective_floors)
+    ):
+        return False
+    floor = effective_floors.get("hacker_news")
+    initial_hn = initial_included.get("hacker_news")
+    final_hn = final_included.get("hacker_news")
+    hn_gain = net_gain.get("hacker_news")
+    if not (
+        isinstance(floor, int)
+        and floor > 0
+        and requested_floors.get("hacker_news") == floor
+        and isinstance(initial_hn, int)
+        and initial_hn < floor
+        and isinstance(final_hn, int)
+        and final_hn >= floor
+        and isinstance(hn_gain, int)
+        and hn_gain == final_hn - initial_hn
+        and hn_gain > 0
+        and initial_deficits.get("hacker_news") == floor - initial_hn
+        and final_deficits.get("hacker_news") == 0
+        and "hacker_news" in recovered
+        and retry.get("required_floors_satisfied") is True
+    ):
+        return False
+    if not retried <= set(initial_included).intersection(final_included, net_gain):
+        return False
+    for source, source_floor in effective_floors.items():
+        if (
+            initial_deficits.get(source)
+            != max(0, source_floor - initial_included.get(source, 0))
+            or final_deficits.get(source)
+            != max(0, source_floor - final_included.get(source, 0))
+        ):
+            return False
+    if not all(
+        final_included.get(source, 0) >= source_floor
+        for source, source_floor in effective_floors.items()
+    ):
+        return False
+    expected_recovered = {
+        source
+        for source, source_floor in effective_floors.items()
+        if initial_deficits.get(source, 0) > 0
+        and final_deficits.get(source) == 0
+        and net_gain.get(source, 0) > 0
+        and final_included.get(source, 0) >= source_floor
+    }
+    if recovered != expected_recovered:
+        return False
+    for source in set(initial_included).intersection(final_included, net_gain):
+        if net_gain[source] != final_included[source] - initial_included[source]:
+            return False
+
     raw_artifacts = retry.get("reused_artifacts")
+    required_stages = {"discovery", "fetch", "enrichment", "audit"}
     if (
         not isinstance(raw_artifacts, dict)
-        or not raw_artifacts
+        or set(raw_artifacts) != required_stages
         or any(
             not isinstance(group, list)
             or any(not isinstance(artifact, dict) for artifact in group)
@@ -1523,32 +1699,28 @@ def _derive_required_source_recovery_success(
         )
     ):
         return False
-    artifacts = [
-        artifact
-        for group in raw_artifacts.values()
-        for artifact in group
-    ]
-    proof_sources: set[str] = set()
-    for artifact in artifacts:
-        source = artifact.get("source")
-        before = artifact.get("before_sha256")
-        after = artifact.get("after_sha256")
-        artifact_count = artifact.get("artifact_count")
-        if not (
-            isinstance(source, str)
-            and source in reused
-            and _valid_sha256(before)
-            and _valid_sha256(after)
-            and before == after
-            and artifact.get("byte_for_byte") is True
-            and isinstance(artifact_count, int)
-            and not isinstance(artifact_count, bool)
-            and artifact_count > 0
-        ):
+    for stage in required_stages:
+        proof_sources: set[str] = set()
+        for artifact in raw_artifacts[stage]:
+            source = artifact.get("source")
+            before = artifact.get("before_sha256")
+            after = artifact.get("after_sha256")
+            artifact_count = artifact.get("artifact_count")
+            if not (
+                isinstance(source, str)
+                and source in reused
+                and _valid_sha256(before)
+                and _valid_sha256(after)
+                and before == after
+                and artifact.get("byte_for_byte") is True
+                and isinstance(artifact_count, int)
+                and not isinstance(artifact_count, bool)
+                and artifact_count > 0
+            ):
+                return False
+            proof_sources.add(source)
+        if proof_sources != reused:
             return False
-        proof_sources.add(source)
-    if proof_sources != reused:
-        return False
 
     measured_gain = retry.get("measured_gain")
     final_included_gain = retry.get("final_included_gain")
@@ -1559,6 +1731,8 @@ def _derive_required_source_recovery_success(
         and isinstance(final_included_gain, int)
         and not isinstance(final_included_gain, bool)
         and final_included_gain > 0
+        and final_included_gain
+        == sum(net_gain.get(source, 0) for source in retried)
         and retry.get("stop_reason") == "retry_completed"
     )
 

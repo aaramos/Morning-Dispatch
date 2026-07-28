@@ -20,6 +20,7 @@ if str(project_root) not in sys.path:
 from scripts.benchmark_agentic_v2 import (  # noqa: E402
     DEFAULT_EVIDENCE_DIR,
     REPORT_VERSION,
+    _derive_required_source_recovery_success,
     run_benchmark_suite,
     summarize_live_source_evidence,
 )
@@ -746,6 +747,7 @@ def _validate_source_retry_record(
 
     raw_artifacts = record.get("reused_artifacts")
     artifact_groups = raw_artifacts if isinstance(raw_artifacts, dict) else {}
+    required_reuse_stages = {"discovery", "fetch", "enrichment", "audit"}
     if (
         not isinstance(raw_artifacts, dict)
         or any(
@@ -756,6 +758,11 @@ def _validate_source_retry_record(
     ):
         failures.append(f"{label} has malformed reused_artifacts")
         record_valid = False
+    if required_recovery and set(artifact_groups) != required_reuse_stages:
+        failures.append(
+            f"{label} lacks complete discovery/fetch/enrichment/audit reuse proof"
+        )
+        record_valid = False
     artifacts = [
         artifact
         for group in artifact_groups.values()
@@ -765,6 +772,7 @@ def _validate_source_retry_record(
     ]
     if reused:
         proof_sources: set[str] = set()
+        proof_sources_by_stage: dict[str, set[str]] = {}
         for artifact in artifacts:
             source = artifact.get("source")
             if not isinstance(source, str) or source not in reused:
@@ -789,6 +797,27 @@ def _validate_source_retry_record(
                 record_valid = False
                 continue
             proof_sources.add(source)
+        for stage, stage_artifacts in artifact_groups.items():
+            proof_sources_by_stage[stage] = {
+                str(artifact.get("source"))
+                for artifact in stage_artifacts
+                if isinstance(artifact, dict)
+                and isinstance(artifact.get("source"), str)
+                and _valid_fingerprint(artifact.get("before_sha256"))
+                and artifact.get("before_sha256") == artifact.get("after_sha256")
+                and artifact.get("byte_for_byte") is True
+                and isinstance(artifact.get("artifact_count"), int)
+                and not isinstance(artifact.get("artifact_count"), bool)
+                and int(artifact["artifact_count"]) > 0
+            }
+        if required_recovery and any(
+            proof_sources_by_stage.get(stage) != reused
+            for stage in required_reuse_stages
+        ):
+            failures.append(
+                f"{label} lacks valid proof for every reused source at every stage"
+            )
+            record_valid = False
         if proof_sources != reused:
             failures.append(
                 f"{label} lacks matching before/after fingerprints for every reused source"
@@ -1188,52 +1217,14 @@ def _live_v2_gate_metrics(
                 structured_reuse_count += 1
             if reuse_applicable:
                 structured_reuse_applicable_count += 1
-            hacker_news = [
-                adapter
-                for adapter in (
-                    build.get("adapters")
-                    if isinstance(build.get("adapters"), list)
-                    else []
-                )
-                if isinstance(adapter, dict)
-                and adapter.get("source") == "hacker_news"
-            ]
-            hacker_news_required_and_productive = (
-                len(hacker_news) == 1
-                and hacker_news[0].get("lane_priority") == "required"
-                and hacker_news[0].get("status") in PRODUCTIVE_ADAPTER_STATUSES
-                and hacker_news[0].get("reason_code") == "productive"
-                and isinstance(hacker_news[0].get("candidate_count"), int)
-                and not isinstance(hacker_news[0].get("candidate_count"), bool)
-                and int(hacker_news[0]["candidate_count"]) > 0
-            )
-            measured_gain = retry.get("measured_gain")
-            final_included_gain = retry.get("final_included_gain")
-            retried_sources = retry.get("retried_sources")
             derived_required_recovery_success = (
-                build.get("scenario_id") == "live_hn_recovery_drill"
-                and required_recovery
-                and _valid_fingerprint(build.get("constraint_profile_sha256"))
-                and hacker_news_required_and_productive
-                and retry.get("retry_scope") == "source_only"
-                and isinstance(retried_sources, list)
-                and "hacker_news" in retried_sources
-                and isinstance(measured_gain, int)
-                and not isinstance(measured_gain, bool)
-                and measured_gain > 0
-                and isinstance(final_included_gain, int)
-                and not isinstance(final_included_gain, bool)
-                and final_included_gain > 0
-                and retry.get("stop_reason") == "retry_completed"
-                and isinstance(build.get("source_only_retries"), int)
-                and not isinstance(build.get("source_only_retries"), bool)
-                and build.get("source_only_retries") == 1
-                and isinstance(build.get("full_pipeline_retries"), int)
-                and not isinstance(build.get("full_pipeline_retries"), bool)
-                and build.get("full_pipeline_retries") == 0
+                reuse_proved
                 and revisions_valid
                 and not full_retries
-                and reuse_proved
+                and _derive_required_source_recovery_success(
+                    build,
+                    configured,
+                )
             )
             if derived_required_recovery_success:
                 mandatory_required_reuse_count += 1

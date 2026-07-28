@@ -90,6 +90,7 @@ def _observed_live_build(
             {
                 "scenario_id": "live_hn_recovery_drill",
                 "source_only_retries": 1,
+                "required_source_min_items": {"hacker_news": 2},
                 "source_artifact_reuse_observed": True,
                 "successful_artifact_reuse": True,
                 "query_revisions": [{"retry_scope": "source_only"}],
@@ -103,10 +104,36 @@ def _observed_live_build(
                         "disjoint_from_reused_sources": True,
                     },
                     "measured_gain": 3,
-                    "final_included_gain": 2,
+                    "final_included_gain": 1,
+                    "effective_source_floors": {
+                        "google_news": 1,
+                        "hacker_news": 2,
+                    },
+                    "initial_included_by_source": {
+                        "google_news": 1,
+                        "hacker_news": 1,
+                    },
+                    "final_included_by_source": {
+                        "google_news": 1,
+                        "hacker_news": 2,
+                    },
+                    "initial_floor_deficits": {
+                        "google_news": 0,
+                        "hacker_news": 1,
+                    },
+                    "final_floor_deficits": {
+                        "google_news": 0,
+                        "hacker_news": 0,
+                    },
+                    "net_included_gain_by_source": {
+                        "google_news": 0,
+                        "hacker_news": 1,
+                    },
+                    "recovered_sources": ["hacker_news"],
+                    "required_floors_satisfied": True,
                     "stop_reason": "retry_completed",
                     "reused_artifacts": {
-                        "discovery": [
+                        stage: [
                             {
                                 "source": "google_news",
                                 "artifact_count": 3,
@@ -115,6 +142,7 @@ def _observed_live_build(
                                 "byte_for_byte": True,
                             }
                         ]
+                        for stage in ("discovery", "fetch", "enrichment", "audit")
                     },
                 },
             }
@@ -302,6 +330,39 @@ def _invalidate_recovery_condition(build: dict, condition: str) -> None:
         "proof_equal": lambda: artifact.update(after_sha256="d" * 64),
         "proof_byte": lambda: artifact.update(byte_for_byte=False),
         "proof_count": lambda: artifact.update(artifact_count=0),
+        "proof_stage": lambda: retry["reused_artifacts"].pop("audit"),
+        "requested_floor": lambda: build["required_source_min_items"].update(
+            hacker_news=1
+        ),
+        "effective_floor": lambda: retry["effective_source_floors"].update(
+            hacker_news=1
+        ),
+        "floor_bool": lambda: retry["effective_source_floors"].update(
+            hacker_news=True
+        ),
+        "initial_count": lambda: retry["initial_included_by_source"].update(
+            hacker_news=2
+        ),
+        "initial_deficit": lambda: retry["initial_floor_deficits"].update(
+            hacker_news=0
+        ),
+        "final_count": lambda: retry["final_included_by_source"].update(
+            hacker_news=1
+        ),
+        "final_deficit": lambda: retry["final_floor_deficits"].update(
+            hacker_news=1
+        ),
+        "net_gain": lambda: retry["net_included_gain_by_source"].update(
+            hacker_news=2
+        ),
+        "net_gain_bool": lambda: retry["net_included_gain_by_source"].update(
+            hacker_news=True
+        ),
+        "recovered_sources": lambda: retry.update(recovered_sources=[]),
+        "floors_satisfied": lambda: retry.update(
+            required_floors_satisfied=False
+        ),
+        "aggregate_gain": lambda: retry.update(final_included_gain=2),
         "measured_gain": lambda: retry.update(measured_gain=0),
         "measured_gain_type": lambda: retry.update(measured_gain=True),
         "final_gain": lambda: retry.update(final_included_gain=0),
@@ -348,6 +409,19 @@ def test_required_recovery_derives_from_strict_raw_evidence():
         "proof_equal",
         "proof_byte",
         "proof_count",
+        "proof_stage",
+        "requested_floor",
+        "effective_floor",
+        "floor_bool",
+        "initial_count",
+        "initial_deficit",
+        "final_count",
+        "final_deficit",
+        "net_gain",
+        "net_gain_bool",
+        "recovered_sources",
+        "floors_satisfied",
+        "aggregate_gain",
         "measured_gain",
         "measured_gain_type",
         "final_gain",
@@ -384,6 +458,9 @@ def test_required_recovery_allows_additional_retry_with_third_reused_lane():
     build["source_retry_evidence"]["attempt_two_source_scope"][
         "enabled_sources"
     ].append("academic")
+    build["source_retry_evidence"]["initial_included_by_source"]["academic"] = 0
+    build["source_retry_evidence"]["final_included_by_source"]["academic"] = 0
+    build["source_retry_evidence"]["net_included_gain_by_source"]["academic"] = 0
 
     assert benchmark._derive_required_source_recovery_success(
         build,
@@ -708,6 +785,37 @@ def test_retry_evidence_uses_executor_scope_and_sanitizes_legacy_queries():
     assert evidence[1]["retry_scope"] == "full_pipeline"
     assert evidence[1]["source_artifact_reuse_observed"] is False
     assert "sensitive" not in json.dumps(evidence)
+
+
+def test_source_retry_sanitizer_preserves_floor_and_stage_evidence():
+    build = _valid_required_recovery_build()
+    executor = build["source_retry_evidence"]
+
+    evidence = benchmark._source_retry_evidence(
+        {"agentic_executor": executor}
+    )
+
+    for field in (
+        "effective_source_floors",
+        "initial_included_by_source",
+        "final_included_by_source",
+        "initial_floor_deficits",
+        "final_floor_deficits",
+        "net_included_gain_by_source",
+        "recovered_sources",
+    ):
+        assert evidence[field] == executor[field]
+    assert set(evidence["reused_artifacts"]) == {
+        "discovery",
+        "fetch",
+        "enrichment",
+        "audit",
+    }
+    executor["net_included_gain_by_source"]["hacker_news"] = True
+    malformed = benchmark._source_retry_evidence(
+        {"agentic_executor": executor}
+    )
+    assert malformed["net_included_gain_by_source"]["hacker_news"] is True
 
 
 def test_atomic_report_write_replaces_destination_without_temp_files(tmp_path):

@@ -218,7 +218,20 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
     builds[1]["source_artifact_reuse_observed"] = True
     builds[1]["required_source_recovery"] = True
     builds[1]["required_source_recovery_succeeded"] = True
+    builds[1]["required_source_min_items"] = {"hacker_news": 2}
     fingerprint = "a" * 64
+    reused_artifacts = {
+        stage: [
+            {
+                "source": "google_news",
+                "artifact_count": 8,
+                "before_sha256": fingerprint,
+                "after_sha256": fingerprint,
+                "byte_for_byte": True,
+            }
+        ]
+        for stage in ("discovery", "fetch", "enrichment", "audit")
+    }
     builds[1]["query_revisions"] = [
         {
             "retry_scope": "source_only",
@@ -227,17 +240,7 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
             "reused_sources": ["google_news"],
             "source_artifact_reuse_observed": True,
             "reused_artifact_counts": {"discovery": 8},
-            "reused_artifacts": {
-                "discovery": [
-                    {
-                        "source": "google_news",
-                        "artifact_count": 8,
-                        "before_sha256": fingerprint,
-                        "after_sha256": fingerprint,
-                        "byte_for_byte": True,
-                    }
-                ]
-            },
+            "reused_artifacts": reused_artifacts,
         }
     ]
     builds[1]["source_retry_evidence"] = {
@@ -250,7 +253,33 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
             "disjoint_from_reused_sources": True,
         },
         "measured_gain": 3,
-        "final_included_gain": 2,
+        "final_included_gain": 1,
+        "effective_source_floors": {
+            "google_news": 1,
+            "hacker_news": 2,
+        },
+        "initial_included_by_source": {
+            "google_news": 1,
+            "hacker_news": 1,
+        },
+        "final_included_by_source": {
+            "google_news": 1,
+            "hacker_news": 2,
+        },
+        "initial_floor_deficits": {
+            "google_news": 0,
+            "hacker_news": 1,
+        },
+        "final_floor_deficits": {
+            "google_news": 0,
+            "hacker_news": 0,
+        },
+        "net_included_gain_by_source": {
+            "google_news": 0,
+            "hacker_news": 1,
+        },
+        "recovered_sources": ["hacker_news"],
+        "required_floors_satisfied": True,
         "stop_reason": "retry_completed",
         "reused_artifacts": builds[1]["query_revisions"][0]["reused_artifacts"],
     }
@@ -1014,6 +1043,54 @@ def _required_recovery_build(reports: dict[str, dict]) -> dict:
             ][0].update(after_sha256="d" * 64),
         ),
         (
+            "artifact_stage",
+            lambda build: build["source_retry_evidence"][
+                "reused_artifacts"
+            ].pop("audit"),
+        ),
+        (
+            "requested_floor",
+            lambda build: build["required_source_min_items"].update(
+                hacker_news=1
+            ),
+        ),
+        (
+            "effective_floor",
+            lambda build: build["source_retry_evidence"][
+                "effective_source_floors"
+            ].update(hacker_news=True),
+        ),
+        (
+            "initial_count",
+            lambda build: build["source_retry_evidence"][
+                "initial_included_by_source"
+            ].update(hacker_news=2),
+        ),
+        (
+            "final_count",
+            lambda build: build["source_retry_evidence"][
+                "final_included_by_source"
+            ].update(hacker_news=1),
+        ),
+        (
+            "net_gain",
+            lambda build: build["source_retry_evidence"][
+                "net_included_gain_by_source"
+            ].update(hacker_news=2),
+        ),
+        (
+            "recovered_sources",
+            lambda build: build["source_retry_evidence"].update(
+                recovered_sources=[]
+            ),
+        ),
+        (
+            "aggregate_gain",
+            lambda build: build["source_retry_evidence"].update(
+                final_included_gain=2
+            ),
+        ),
+        (
             "measured_gain",
             lambda build: build["source_retry_evidence"].update(measured_gain=0),
         ),
@@ -1093,6 +1170,9 @@ def test_gate_allows_additional_retried_lane_with_disjoint_reuse():
     recovery["source_retry_evidence"]["attempt_two_source_scope"][
         "enabled_sources"
     ].append("academic")
+    recovery["source_retry_evidence"]["initial_included_by_source"]["academic"] = 0
+    recovery["source_retry_evidence"]["final_included_by_source"]["academic"] = 0
+    recovery["source_retry_evidence"]["net_included_gain_by_source"]["academic"] = 0
 
     assert benchmark._derive_required_source_recovery_success(
         recovery,
