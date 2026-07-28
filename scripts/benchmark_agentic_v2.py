@@ -275,20 +275,28 @@ def _apply_live_hn_recovery_fault(
             }
         )
     )
-    if not stable_candidates:
+    if len(stable_candidates) < 2:
         return result
 
     retained, stable_identity, _attempt_id = stable_candidates[0]
-    fault.capped_candidate_count = 1
-    fault.cap_applied = True
-    fault.retained_identity_sha256 = hashlib.sha256(
-        stable_identity.encode("utf-8")
-    ).hexdigest()
     candidates = tuple(
         candidate
         for candidate in result.candidates
         if candidate.adapter != "hacker_news" or candidate is retained
     )
+    capped_candidate_count = sum(
+        candidate.adapter == "hacker_news" for candidate in candidates
+    )
+    if (
+        capped_candidate_count != 1
+        or capped_candidate_count >= len(hn_candidates)
+    ):
+        return result
+    fault.capped_candidate_count = capped_candidate_count
+    fault.cap_applied = True
+    fault.retained_identity_sha256 = hashlib.sha256(
+        stable_identity.encode("utf-8")
+    ).hexdigest()
     statuses = tuple(
         replace(status, candidate_count=1)
         if status.name == "hacker_news"

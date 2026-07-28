@@ -281,7 +281,7 @@ def test_live_source_production_matrix_has_20_v2_builds_and_only_3_v1_pairs():
         if item.research_version == 2 and item.scenario.required_source_recovery
     ]
     assert len(recovery_drills) == 1
-    assert len(recovery_drills[0].scenario.hacker_news_query.split()) == 6
+    assert recovery_drills[0].scenario.hacker_news_query == "AI agents"
     assert recovery_drills[0].scenario.statement == (
         "Current open-source AI agent framework releases and evaluations"
     )
@@ -348,7 +348,11 @@ def test_recovery_drill_floor_makes_one_hn_item_retry_eligible():
     )
 
 
-def _live_hn_result(*, attempt_id: str) -> DiscoveryResult:
+def _live_hn_result(
+    *,
+    attempt_id: str,
+    candidate_count: int = 3,
+) -> DiscoveryResult:
     profile = TopicProfile(
         topic_id="benchmark-fault",
         statement="agentic systems",
@@ -369,7 +373,7 @@ def _live_hn_result(*, attempt_id: str) -> DiscoveryResult:
                 },
             ),
         )
-        for index in range(3)
+        for index in range(candidate_count)
     )
     google_candidate = Candidate(
         adapter="google_news",
@@ -387,7 +391,7 @@ def _live_hn_result(*, attempt_id: str) -> DiscoveryResult:
             AdapterStatus(
                 name="hacker_news",
                 status="completed",
-                candidate_count=3,
+                candidate_count=candidate_count,
             ),
             AdapterStatus(
                 name="google_news",
@@ -435,6 +439,31 @@ def test_live_hn_fault_caps_real_initial_results_and_releases_retry():
         for status in capped.statuses
         if status.name == "hacker_news"
     ).candidate_count == 1
+
+
+def test_live_hn_fault_cannot_claim_cap_for_single_initial_candidate():
+    initial = _live_hn_result(
+        attempt_id="initial-attempt",
+        candidate_count=1,
+    )
+    fault = benchmark._LiveHnRecoveryFault(
+        enabled=True,
+        configured_scope_sources=("google_news", "hacker_news"),
+    )
+
+    observed = benchmark._apply_live_hn_recovery_fault(
+        initial,
+        source_selection={"google_news": True, "hacker_news": True},
+        fault=fault,
+    )
+
+    assert observed is initial
+    assert fault.initial_adapter_candidate_count == 1
+    assert fault.initial_stable_real_candidate_count == 1
+    assert fault.capped_candidate_count == 0
+    assert fault.cap_applied is False
+    assert fault.retained_identity_sha256 is None
+    assert fault.evidence()["active"] is False
 
 
 def test_live_hn_fault_wraps_initial_progress_and_counts_extra_retry():
