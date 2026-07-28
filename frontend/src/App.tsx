@@ -42,6 +42,7 @@ import {
   clearInterestDraft,
   clearResearchContinuity,
   interestDraftTtlMs,
+  isInternalResearchFailureMessage,
   loadActiveConversationDraft,
   loadInterestDraft,
   loadResearchContinuity,
@@ -877,13 +878,23 @@ function DispatchApp() {
               });
             }
             setAgenticBlocker(null);
-          } else if (researchEvent.event === "assistant_message" && researchEvent.content?.trim()) {
+          } else if (
+            researchEvent.event === "assistant_message"
+            && researchEvent.action_kind !== "report_blocker"
+            && researchEvent.content?.trim()
+          ) {
             appendAgenticMessage({
               id: researchEvent.message_id || `assistant-${researchEvent.session_id}-${Date.now()}`,
               role: "assistant",
               content: researchEvent.content.trim(),
             });
           } else if (researchEvent.event === "question_asked") {
+            setAgenticMessages((current) => current.filter(
+              (item) => (
+                item.role === "user"
+                || !isInternalResearchFailureMessage(item.content)
+              ),
+            ));
             setAgenticUncertainty({
               id: researchEvent.uncertainty_id || "",
               kind: (researchEvent.kind || "subtopic_focus") as ResearchUncertainty["kind"],
@@ -899,15 +910,16 @@ function DispatchApp() {
             setMessage("Your answer will materially change the research plan");
           } else if (researchEvent.event === "blocker") {
             const blockerSummary = researchEvent.summary || "The research planner is blocked.";
-            appendAgenticMessage({
-              id: `blocker-${researchEvent.session_id}-${Date.now()}`,
-              role: "assistant",
-              content: blockerSummary,
-            });
             setAgenticBlocker(blockerSummary);
             setFlow("refining");
             setMessage("Research paused");
           } else if (researchEvent.event === "build_started") {
+            setAgenticMessages((current) => current.filter(
+              (item) => (
+                item.role === "user"
+                || !isInternalResearchFailureMessage(item.content)
+              ),
+            ));
             setAgenticUncertainty(null);
             setAgenticBlocker(null);
             ready = true;
@@ -2201,6 +2213,12 @@ function DispatchApp() {
                     blockerActionLabel={agenticSession ? "Retry planner" : "Retry V2"}
                     onClearBlocker={() => {
                       setAgenticBlocker(null);
+                      setAgenticMessages((current) => current.filter(
+                        (item) => (
+                          item.role === "user"
+                          || !isInternalResearchFailureMessage(item.content)
+                        ),
+                      ));
                       if (agenticSession) {
                         void runRefinementStream({
                           session_id: agenticSession.session_id,
@@ -2402,7 +2420,6 @@ function DispatchApp() {
 
 
 void ConfirmationPanel;
-
 
 
 

@@ -124,8 +124,10 @@ test("shows a retryable V2 blocker when startup fails before session creation", 
   );
   await expect(workspace.getByRole("alert")).not.toContainText("fallback");
   await expect(
-    workspace.getByText("The V2 planner could not start.").first(),
-  ).toBeVisible();
+    workspace.locator(".research-conversation").getByText(
+      "The V2 planner could not start.",
+    ),
+  ).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Retry V2" })).toBeVisible();
   expect(streamPayload?.research_version).toBe(2);
   await expect(page.getByRole("button", { name: /V2 Preview/i })).toHaveAttribute(

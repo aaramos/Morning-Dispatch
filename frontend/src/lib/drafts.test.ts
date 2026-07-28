@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import {
+  isInternalResearchFailureMessage,
   loadResearchVersionPreference,
   saveResearchVersionPreference,
 } from "./drafts";
@@ -40,5 +41,17 @@ describe("research version preference", () => {
 
     window.localStorage.setItem("morning_dispatch_research_version", "preview");
     expect(loadResearchVersionPreference()).toBeNull();
+  });
+
+  it("identifies internal orchestration failures that must not enter chat", () => {
+    expect(isInternalResearchFailureMessage(
+      "The research agent reached its autonomous action limit.",
+    )).toBe(true);
+    expect(isInternalResearchFailureMessage(
+      "The research planner reached its configured search probe budget.",
+    )).toBe(true);
+    expect(isInternalResearchFailureMessage(
+      "Are you planning a short border trip or the full peninsula?",
+    )).toBe(false);
   });
 });

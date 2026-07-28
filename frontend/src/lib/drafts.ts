@@ -21,6 +21,12 @@ const researchContinuityStorageKey = "morning_dispatch_research_continuity";
 export const activeConversationTtlMs = 15 * 60 * 1000;
 export const researchContinuityTtlMs = 7 * 24 * 60 * 60 * 1000;
 
+export function isInternalResearchFailureMessage(content: string): boolean {
+  return /(?:autonomous action limit|configured .+ budget|probe budget|planner (?:is|was|returned|repeated)|research agent reached)/i.test(
+    content,
+  );
+}
+
 export function loadResearchVersionPreference(): 1 | 2 | null {
   try {
     const value = window.localStorage.getItem(researchVersionPreferenceKey);
@@ -142,6 +148,10 @@ export function loadActiveConversationDraft(): ActiveConversationSnapshot | null
               typeof message?.id === "string"
               && (message?.role === "assistant" || message?.role === "user")
               && typeof message?.content === "string"
+              && (
+                message.role === "user"
+                || !isInternalResearchFailureMessage(message.content)
+              )
             ),
           ).slice(-40)
         : [],
