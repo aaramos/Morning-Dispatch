@@ -124,7 +124,7 @@ def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
                     ),
                     AdapterStatus(
                         name="reddit",
-                        status="completed",
+                        status="partial",
                         candidate_count=0,
                     ),
                 ),
@@ -236,6 +236,58 @@ def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
     }
     assert executor["global_recompute"]["source_balance"] is True
     assert executor["budget"]["attempt_stage_seconds"][0]["stage"] == "discovery"
+
+
+def test_v2_retry_eligibility_includes_zero_candidate_failed_lanes() -> None:
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "retryable-failures",
+            "statement": "Acme safety",
+            "scope": "Acme safety",
+            "source_selection": {
+                "web_search": True,
+                "reddit": True,
+                "academic": True,
+                "regulatory": True,
+            },
+        }
+    )
+    discovery = DiscoveryResult(
+        profile=profile,
+        candidates=(),
+        statuses=(
+            AdapterStatus(
+                name="web_search",
+                status="completed",
+                candidate_count=0,
+            ),
+            AdapterStatus(
+                name="reddit",
+                status="partial",
+                candidate_count=0,
+            ),
+            AdapterStatus(
+                name="academic",
+                status="failed",
+                candidate_count=0,
+            ),
+            AdapterStatus(
+                name="regulatory",
+                status="timed_out",
+                candidate_count=0,
+            ),
+        ),
+    )
+
+    assert explore._selected_sources_missing_candidates(
+        discovery,
+        profile.source_selection,
+    ) == ["web_search"]
+    assert explore._selected_sources_missing_candidates(
+        discovery,
+        profile.source_selection,
+        include_retryable_failures=True,
+    ) == ["academic", "reddit", "regulatory", "web_search"]
 
 
 def test_agentic_digest_clusters_and_early_ranks_before_batched_refinement(

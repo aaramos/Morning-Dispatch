@@ -935,6 +935,7 @@ async def _run_exploration(
             missing_sources = _selected_sources_missing_candidates(
                 discovery=discovery,
                 source_selection=merged_selection,
+                include_retryable_failures=is_agentic_v2,
             )
             starved_sources = sorted(set(source_starved) | set(missing_sources))
             _update_strategy_repair_result(
@@ -1570,19 +1571,22 @@ def _fetch_floor_for_adapter(adapter: str, profile: TopicProfile, *, cap: int) -
 def _selected_sources_missing_candidates(
     discovery: DiscoveryResult,
     source_selection: dict[str, bool],
+    *,
+    include_retryable_failures: bool = False,
 ) -> list[str]:
-    """Selected sources that completed discovery but returned zero candidates."""
+    """Selected zero-candidate sources eligible for a bounded query retry."""
     statuses = {status.name: status for status in discovery.statuses}
     missing: list[str] = []
+    retryable_statuses = {"completed"}
+    if include_retryable_failures:
+        retryable_statuses.update({"partial", "failed", "timed_out"})
     for source, enabled in source_selection.items():
         if not enabled or source == "collections":
             continue
         status = statuses.get(source)
         if status is None:
             continue
-        # Only "completed with nothing" is fixable by re-querying; timeouts/failures
-        # are not helped by broadening, so leave them to their own diagnostics.
-        if status.status == "completed" and status.candidate_count <= 0:
+        if status.status in retryable_statuses and status.candidate_count <= 0:
             missing.append(source)
     return sorted(missing)
 
