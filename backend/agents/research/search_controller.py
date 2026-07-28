@@ -4,17 +4,61 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+import asyncio
+from dataclasses import dataclass, field
+from time import perf_counter
+from typing import Any, Awaitable, Callable, Dict, Generic, List, Optional, TypeVar
 
-from backend.agents.research.query_policy import should_continue_probing
+from backend.agents.research.observations import (
+    ProductionSourceObservation,
+    observe_production_source_results,
+)
+from backend.agents.research.query_policy import (
+    production_stop_reason,
+    should_continue_probing,
+)
 from backend.agents.research.search_tools import probe_source_tool
 from backend.agents.research.types import QueryAttempt, SourceObservation
+from backend.app.db.core import new_id
+from backend.app.db.research import (
+    mark_query_attempt_adopted,
+    record_query_attempt,
+)
 
 logger = logging.getLogger(__name__)
 
 QueryRevisionCall = Callable[
     [str, str, SourceObservation],
     Awaitable[Dict[str, Any]],
+]
+CandidateT = TypeVar("CandidateT")
+
+
+@dataclass
+class ProductionQueryExecution(Generic[CandidateT]):
+    candidates: list[CandidateT] = field(default_factory=list)
+    observation_records: list[dict[str, Any]] = field(default_factory=list)
+    elapsed_time_ms: int = 0
+    error: str | None = None
+    timed_out: bool = False
+
+
+@dataclass
+class ProductionAdaptiveSearchResult(Generic[CandidateT]):
+    candidates: list[CandidateT]
+    candidate_attempt_ids: list[str]
+    observations: list[ProductionSourceObservation]
+    attempts: list[QueryAttempt]
+    final_query: str
+    final_attempt_id: str | None
+    stop_reason: str
+    model_calls_used: int
+    elapsed_time_ms: int
+
+
+ProductionQueryCall = Callable[
+    [str],
+    Awaitable[ProductionQueryExecution[CandidateT]],
 ]
 
 _QUERY_REVISION_SYSTEM = """You revise one source-specific research query from measured search results.
@@ -55,12 +99,45 @@ async def _model_query_revision(
     return parsed
 
 
+async def _model_production_query_revision(
+    source: str,
+    query: str,
+    observation: ProductionSourceObservation,
+    *,
+    required_terms: list[str],
+    forbidden_terms: list[str],
+) -> Dict[str, Any]:
+    from backend.app.services.model_routing import client_for_agent
+
+    resolution = client_for_agent("refinement")
+    if resolution.client is None:
+        raise RuntimeError("model_unavailable")
+    _, parsed = await resolution.client.complete_json_with_metrics(
+        system=_QUERY_REVISION_SYSTEM,
+        prompt=json.dumps(
+            {
+                "source": source,
+                "current_query": query,
+                "observation": observation.to_dict(),
+                "immutable_constraints": {
+                    "required_terms": required_terms,
+                    "forbidden_terms": forbidden_terms,
+                },
+            },
+            sort_keys=True,
+        ),
+        max_tokens=300,
+    )
+    return parsed
+
+
 def _validated_revision(
     payload: Dict[str, Any],
     *,
     current_query: str,
     required_terms: List[str],
     forbidden_terms: List[str],
+    minimum_year: int | None = None,
 ) -> tuple[str, str]:
     query = str(payload.get("query") or "").strip()
     mutation_type = str(payload.get("mutation_type") or "").strip().lower()
@@ -79,6 +156,14 @@ def _validated_revision(
         for term in forbidden_terms
     ):
         raise ValueError("Query revision introduced an excluded user term.")
+    if len(query) > 500:
+        raise ValueError("Query revision exceeded the query length limit.")
+    if minimum_year is not None:
+        import re
+
+        years = [int(value) for value in re.findall(r"\b(?:19|20)\d{2}\b", query)]
+        if any(year < minimum_year for year in years):
+            raise ValueError("Query revision violated the active recency window.")
     return query, mutation_type
 
 
@@ -135,3 +220,218 @@ async def run_adaptive_source_search(
             break
 
     return observations, attempts
+
+
+async def run_production_adaptive_source_search(
+    *,
+    session_id: str,
+    source: str,
+    initial_query: str,
+    execute_query: ProductionQueryCall[CandidateT],
+    required_terms: list[str] | None = None,
+    forbidden_terms: list[str] | None = None,
+    expected_entities: list[str] | None = None,
+    expected_facets: list[str] | None = None,
+    expected_regions: list[str] | None = None,
+    max_rounds: int = 3,
+    max_model_calls: int = 2,
+    max_elapsed_ms: int = 30_000,
+    minimum_year: int | None = None,
+    query_revision_call: QueryRevisionCall | None = None,
+) -> ProductionAdaptiveSearchResult[CandidateT]:
+    """Run bounded adaptive probes against one real production source adapter."""
+    required_terms = _clean_constraints(required_terms)
+    forbidden_terms = _clean_constraints(forbidden_terms)
+    max_rounds = max(1, min(int(max_rounds), 5))
+    max_model_calls = max(0, min(int(max_model_calls), max_rounds - 1))
+    max_elapsed_ms = max(100, int(max_elapsed_ms))
+    current_query = initial_query.strip()[:500]
+    if not current_query:
+        raise ValueError("An initial production source query is required.")
+
+    started_at = perf_counter()
+    observations: list[ProductionSourceObservation] = []
+    attempts: list[QueryAttempt] = []
+    all_candidates: list[CandidateT] = []
+    candidate_attempt_ids: list[str] = []
+    parent_attempt_id: str | None = None
+    final_attempt_id: str | None = None
+    final_query = current_query
+    mutation_type: str | None = None
+    model_calls_used = 0
+    terminal_reason = "query_budget_exhausted"
+
+    for round_number in range(1, max_rounds + 1):
+        elapsed_ms = round((perf_counter() - started_at) * 1000)
+        remaining_seconds = max(0.001, (max_elapsed_ms - elapsed_ms) / 1000)
+        attempt_id = new_id()
+        try:
+            execution = await asyncio.wait_for(
+                execute_query(current_query),
+                timeout=remaining_seconds,
+            )
+        except TimeoutError:
+            execution = ProductionQueryExecution[CandidateT](
+                timed_out=True,
+                elapsed_time_ms=max(0, max_elapsed_ms - elapsed_ms),
+                error="Source query timed out.",
+            )
+        except Exception as exc:
+            execution = ProductionQueryExecution[CandidateT](
+                error=_safe_error(exc),
+                elapsed_time_ms=round((perf_counter() - started_at) * 1000)
+                - elapsed_ms,
+            )
+
+        total_elapsed_ms = round((perf_counter() - started_at) * 1000)
+        observation = observe_production_source_results(
+            source,
+            execution.observation_records,
+            execution.elapsed_time_ms,
+            expected_entities=expected_entities,
+            expected_facets=expected_facets,
+            expected_regions=expected_regions,
+            error=execution.error,
+            timed_out=execution.timed_out,
+            budget_consumption={
+                "query_rounds_used": round_number,
+                "query_rounds_limit": max_rounds,
+                "model_calls_used": model_calls_used,
+                "model_calls_limit": max_model_calls,
+                "elapsed_ms": total_elapsed_ms,
+                "elapsed_limit_ms": max_elapsed_ms,
+            },
+        )
+        observations.append(observation)
+        attempt = QueryAttempt(
+            attempt_id=attempt_id,
+            session_id=session_id,
+            source=source,
+            query=current_query,
+            intent=f"production_probe_round_{round_number}",
+            parent_attempt_id=parent_attempt_id,
+            mutation_type=mutation_type,
+            expected_gain=max(0.0, 1.0 - observation.topic_relevance),
+            measured_count=observation.result_count,
+            stop_reason=None,
+            included_count=0,
+        )
+        attempts.append(attempt)
+        for candidate in execution.candidates:
+            all_candidates.append(candidate)
+            candidate_attempt_ids.append(attempt_id)
+        if not execution.error and not execution.timed_out:
+            final_attempt_id = attempt_id
+            final_query = current_query
+
+        reason = production_stop_reason(
+            observation,
+            round_number=round_number,
+            max_rounds=max_rounds,
+            model_calls_used=model_calls_used,
+            max_model_calls=max_model_calls,
+            elapsed_ms=total_elapsed_ms,
+            max_elapsed_ms=max_elapsed_ms,
+        )
+        revised_query: str | None = None
+        next_mutation: str | None = None
+        if reason is None:
+            try:
+                model_calls_used += 1
+                if query_revision_call is None:
+                    revision_call = _model_production_query_revision(
+                        source,
+                        current_query,
+                        observation,
+                        required_terms=required_terms,
+                        forbidden_terms=forbidden_terms,
+                    )
+                else:
+                    revision_call = query_revision_call(
+                        source,
+                        current_query,
+                        observation,  # type: ignore[arg-type]
+                    )
+                remaining_revision_seconds = max(
+                    0.001,
+                    (max_elapsed_ms - total_elapsed_ms) / 1000,
+                )
+                revision = await asyncio.wait_for(
+                    revision_call,
+                    timeout=remaining_revision_seconds,
+                )
+                revised_query, next_mutation = _validated_revision(
+                    revision,
+                    current_query=current_query,
+                    required_terms=required_terms,
+                    forbidden_terms=forbidden_terms,
+                    minimum_year=minimum_year,
+                )
+                reason = "revision_requested"
+            except TimeoutError:
+                reason = "time_budget_exhausted"
+            except RuntimeError as exc:
+                reason = (
+                    "model_unavailable"
+                    if "unavailable" in str(exc).casefold()
+                    else "query_revision_blocked"
+                )
+            except Exception:
+                logger.exception(
+                    "Could not produce a safe production query revision for %s",
+                    source,
+                )
+                reason = "constraint_preservation_blocked"
+
+        attempt.stop_reason = reason
+        persisted_budget = {
+            **observation.budget_consumption,
+            "model_calls_used": model_calls_used,
+        }
+        record_query_attempt(
+            attempt,
+            observation=observation.to_dict(),
+            budget=persisted_budget,
+            error_detail=observation.error,
+        )
+        parent_attempt_id = attempt_id
+        if revised_query is None:
+            terminal_reason = reason or "query_budget_exhausted"
+            break
+        current_query = revised_query
+        mutation_type = next_mutation
+
+    if final_attempt_id is not None:
+        mark_query_attempt_adopted(final_attempt_id)
+    return ProductionAdaptiveSearchResult(
+        candidates=all_candidates,
+        candidate_attempt_ids=candidate_attempt_ids,
+        observations=observations,
+        attempts=attempts,
+        final_query=final_query,
+        final_attempt_id=final_attempt_id,
+        stop_reason=terminal_reason,
+        model_calls_used=model_calls_used,
+        elapsed_time_ms=round((perf_counter() - started_at) * 1000),
+    )
+
+
+def _clean_constraints(values: list[str] | None) -> list[str]:
+    return list(
+        dict.fromkeys(
+            str(value).strip()
+            for value in (values or [])
+            if str(value).strip()
+        )
+    )
+
+
+def _safe_error(exc: Exception) -> str:
+    text = str(exc) or type(exc).__name__
+    for marker in ("api_key=", "apikey=", "token=", "access_token="):
+        start = text.casefold().find(marker)
+        if start >= 0:
+            end = text.find(" ", start)
+            end = len(text) if end < 0 else end
+            text = text[: start + len(marker)] + "[redacted]" + text[end:]
+    return text[:240]

@@ -451,10 +451,14 @@ async def run_discovery(
             candidate_limit=resolved_candidate_limit,
             lookback_hours=resolved_lookback_hours,
         )
+        runner_kwargs: dict[str, Any] = {}
+        if int(exploration.get("research_version") or 1) == 2:
+            runner_kwargs["adaptive_search"] = True
         result = await DiscoveryRunner(default_source_registry()).run(
             profile,
             source_selection=merged_selection,
             context=context,
+            **runner_kwargs,
         )
         completed = database.update_exploration_status(
             str(exploration["exploration_id"]),
@@ -687,13 +691,21 @@ async def _run_exploration(
             _set_pipeline_stage(progress, "discovery", "running")
             await _persist_progress_async(exploration_id, progress, flush=True)
             runner = DiscoveryRunner(registry)
+            runner_kwargs: dict[str, Any] = {}
+            if int(exploration.get("research_version") or 1) == 2:
+                runner_kwargs["adaptive_search"] = True
             discovery = await runner.run(
                 current_profile,
                 source_selection=merged_selection,
                 context=context,
                 on_adapter_status=on_adapter_status,
                 low_yield=low_yield_mode,
+                **runner_kwargs,
             )
+            # DiscoveryRunner returns the source-specific queries actually adopted
+            # after measured V2 probes. All downstream fetch/rank/audit stages use
+            # that strategy for this build.
+            current_profile = discovery.profile
             _raise_if_cancelled(exploration_id)
             _set_pipeline_stage(progress, "discovery", "done")
             _set_exclusion_reasons(progress, discovery.exclusions)
@@ -894,6 +906,7 @@ async def _run_exploration(
 
             break
 
+        _attribute_adaptive_query_attempts(article_results)
         # Extract intermediates and compile/save reporting log
         intermediates = progress.pop("_intermediates", {})
         try:
@@ -1611,6 +1624,34 @@ def _promote_explore_sources(
     profile["statement"] = str(topic.get("statement") or profile.get("statement") or "")
     profile["schedule"] = topic.get("schedule")
     database.upsert_topic_profile(profile)
+
+
+def _attribute_adaptive_query_attempts(
+    article_results: list[ArticleFetchResult],
+) -> None:
+    attributions: dict[str, list[str]] = {}
+    for result in article_results:
+        if result.tier == "dropped":
+            continue
+        metadata = dict(result.payload.metadata or {})
+        attempt_id = str(
+            metadata.get("adaptive_query_attempt_id") or ""
+        ).strip()
+        if not attempt_id:
+            continue
+        story_id = str(
+            result.canonical_url
+            or result.final_url
+            or result.original_url
+            or result.payload.id
+        ).strip()
+        if story_id:
+            attributions.setdefault(attempt_id, []).append(story_id)
+    if not attributions:
+        return
+    from backend.app.db.research import attribute_query_attempt_inclusions
+
+    attribute_query_attempt_inclusions(attributions)
 
 
 def _all_configured_podcast_sources() -> list[dict[str, Any]]:

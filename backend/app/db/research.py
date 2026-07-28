@@ -285,20 +285,30 @@ def activate_strategy_version(topic_id: str, version_id: str) -> Optional[Search
     return get_active_strategy_version(topic_id)
 
 
-def record_query_attempt(attempt: QueryAttempt) -> None:
+def record_query_attempt(
+    attempt: QueryAttempt,
+    *,
+    observation: Dict[str, Any] | None = None,
+    budget: Dict[str, Any] | None = None,
+    adopted: bool = False,
+    error_detail: str | None = None,
+) -> None:
     now = utc_now()
     with connect() as conn:
         conn.execute(
             """
             INSERT OR REPLACE INTO query_attempts
-            (attempt_id, session_id, source, query, intent, parent_attempt_id, mutation_type, expected_gain, measured_count, stop_reason, included_count, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (attempt_id, session_id, source, query, intent, parent_attempt_id,
+             mutation_type, expected_gain, measured_count, stop_reason,
+             included_count, observation_json, budget_json, adopted, error_detail,
+             included_story_ids_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)
             """,
             (
                 attempt.attempt_id or new_id(),
                 attempt.session_id,
                 attempt.source,
-                attempt.query,
+                _safe_query_text(attempt.query),
                 attempt.intent,
                 attempt.parent_attempt_id,
                 attempt.mutation_type,
@@ -306,10 +316,114 @@ def record_query_attempt(attempt: QueryAttempt) -> None:
                 attempt.measured_count,
                 attempt.stop_reason,
                 attempt.included_count,
+                json.dumps(observation or {}, sort_keys=True),
+                json.dumps(budget or {}, sort_keys=True),
+                int(adopted),
+                _safe_query_error(error_detail),
                 now,
             ),
         )
         conn.commit()
+
+
+def mark_query_attempt_adopted(attempt_id: str) -> None:
+    """Make one attempt the final adopted query for its source execution."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT session_id, source FROM query_attempts WHERE attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            return
+        conn.execute(
+            """
+            UPDATE query_attempts
+            SET adopted = CASE WHEN attempt_id = ? THEN 1 ELSE 0 END
+            WHERE session_id = ? AND source = ?
+            """,
+            (attempt_id, row["session_id"], row["source"]),
+        )
+
+
+def attribute_query_attempt_inclusions(
+    attempt_story_ids: Dict[str, List[str]],
+) -> None:
+    """Persist final brief-story attribution after downstream filtering."""
+    with connect() as conn:
+        for attempt_id, raw_story_ids in attempt_story_ids.items():
+            story_ids = list(
+                dict.fromkeys(
+                    str(value).strip()
+                    for value in raw_story_ids
+                    if str(value).strip()
+                )
+            )[:500]
+            conn.execute(
+                """
+                UPDATE query_attempts
+                SET included_count = ?,
+                    included_story_ids_json = ?
+                WHERE attempt_id = ?
+                """,
+                (
+                    len(story_ids),
+                    json.dumps(story_ids, sort_keys=True),
+                    attempt_id,
+                ),
+            )
+
+
+def list_query_attempt_records(session_id: str) -> List[Dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM query_attempts WHERE session_id = ? ORDER BY created_at ASC",
+            (session_id,),
+        ).fetchall()
+    records: List[Dict[str, Any]] = []
+    for row in rows:
+        record = dict(row)
+        for key, column, fallback in (
+            ("observation", "observation_json", {}),
+            ("budget", "budget_json", {}),
+            ("included_story_ids", "included_story_ids_json", []),
+        ):
+            try:
+                record[key] = json.loads(record.pop(column) or json.dumps(fallback))
+            except json.JSONDecodeError:
+                record[key] = fallback
+        record["adopted"] = bool(record.get("adopted"))
+        records.append(record)
+    return records
+
+
+def _safe_query_error(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    for marker in ("api_key=", "apikey=", "token=", "access_token="):
+        start = text.casefold().find(marker)
+        if start >= 0:
+            end = text.find(" ", start)
+            end = len(text) if end < 0 else end
+            text = text[: start + len(marker)] + "[redacted]" + text[end:]
+    return text[:240]
+
+
+def _safe_query_text(value: str) -> str:
+    text = str(value or "")
+    for marker in (
+        "api_key=",
+        "apikey=",
+        "token=",
+        "access_token=",
+        "client_secret=",
+    ):
+        start = text.casefold().find(marker)
+        if start >= 0:
+            end = text.find(" ", start)
+            end = len(text) if end < 0 else end
+            text = text[: start + len(marker)] + "[redacted]" + text[end:]
+    return text[:500]
 
 
 def list_query_attempts(session_id: str) -> List[QueryAttempt]:

@@ -481,6 +481,11 @@ CREATE TABLE IF NOT EXISTS query_attempts (
   measured_count    INTEGER NOT NULL DEFAULT 0,
   stop_reason       TEXT,
   included_count    INTEGER NOT NULL DEFAULT 0,
+  observation_json  TEXT NOT NULL DEFAULT '{}',
+  budget_json       TEXT NOT NULL DEFAULT '{}',
+  adopted           INTEGER NOT NULL DEFAULT 0,
+  error_detail      TEXT,
+  included_story_ids_json TEXT NOT NULL DEFAULT '[]',
   created_at        TEXT NOT NULL
 );
 

@@ -2,52 +2,186 @@ name: CI - Agentic 0.2 Verification
 
 on:
   push:
-    branches: [ main, codex/agentic-v2 ]
+    branches: [main, codex/agentic-v2]
   pull_request:
-    branches: [ main, codex/agentic-v2 ]
+    branches: [main, codex/agentic-v2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agentic-v2-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  backend-test:
-    name: Backend Tests & Linting
+  backend:
+    name: Backend tests and offline qualification
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI_EVIDENCE_DIR: output/ci-evidence
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install uv and dependencies
-        run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          uv sync --frozen
+      - name: Set up uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: "0.11.8"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
-      - name: Ruff Lint
+      - name: Install locked Python dependencies
+        run: uv sync --frozen
+
+      - name: Ruff
         run: uv run ruff check backend scripts
 
-      - name: Pytest Suite
-        run: uv run pytest backend/tests -v
+      - name: Backend tests
+        run: uv run pytest backend/tests -q
 
-      - name: Agentic 0.2 Benchmark Baseline
-        run: python scripts/benchmark_agentic_v2.py --mode offline --output output/benchmark_ci.json
+      - name: Produce deterministic offline benchmark evidence
+        run: |
+          mkdir -p "$CI_EVIDENCE_DIR"
+          uv run python scripts/benchmark_agentic_v2.py \
+            --mode offline \
+            --output "$CI_EVIDENCE_DIR/benchmark_offline.json"
 
-  frontend-test:
-    name: Frontend Lint & Build
+      - name: Run offline release gate
+        run: uv run python scripts/release_gate_v2.py | tee "$CI_EVIDENCE_DIR/offline-release-gate.txt"
+
+      - name: Record CI provenance
+        if: always()
+        env:
+          CI_SHA: ${{ github.sha }}
+          CI_REF: ${{ github.ref }}
+          CI_RUN_ID: ${{ github.run_id }}
+          CI_RUN_ATTEMPT: ${{ github.run_attempt }}
+          CI_WORKFLOW: ${{ github.workflow }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_JOB_STATUS: ${{ job.status }}
+        run: |
+          mkdir -p "$CI_EVIDENCE_DIR"
+          uv run python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from datetime import UTC, datetime
+          from pathlib import Path
+
+          evidence_dir = Path(os.environ["CI_EVIDENCE_DIR"])
+          evidence_hashes = {}
+          for evidence_path in sorted(evidence_dir.iterdir()):
+              if evidence_path.is_file():
+                  evidence_hashes[evidence_path.name] = hashlib.sha256(
+                      evidence_path.read_bytes()
+                  ).hexdigest()
+          manifest = {
+              "claim_scope": "deterministic offline CI qualification only",
+              "live_inference_evidence": False,
+              "live_source_evidence": False,
+              "repository": os.environ["CI_REPOSITORY"],
+              "git_revision": os.environ["CI_SHA"],
+              "git_ref": os.environ["CI_REF"],
+              "github_run_id": os.environ["CI_RUN_ID"],
+              "github_run_attempt": os.environ["CI_RUN_ATTEMPT"],
+              "workflow": os.environ["CI_WORKFLOW"],
+              "qualification_job_status": os.environ["CI_JOB_STATUS"],
+              "evidence_sha256": evidence_hashes,
+              "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
+          }
+          (evidence_dir / "ci-provenance.json").write_text(
+              json.dumps(manifest, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload offline qualification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agentic-v2-offline-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: output/ci-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  frontend:
+    name: Frontend tests, static checks, and isolated build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
+          cache: npm
 
-      - name: Install dependencies
+      - name: Install locked dependencies
         run: npm ci
+
+      - name: Vitest
+        run: npm test -- --run
+
+      - name: TypeScript no-emit check
+        run: npx tsc -b --noEmit
 
       - name: ESLint
         run: npm run lint
 
-      - name: Build
-        run: npm run build
+      - name: Isolated Vite production build
+        run: npx vite build --outDir "$RUNNER_TEMP/morning-dispatch-vite-build" --emptyOutDir
+
+  browser-smoke:
+    name: Chromium V2 smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: "0.11.8"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked Python dependencies
+        run: uv sync --frozen
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Install Chromium runtime
+        run: npx playwright install --with-deps chromium
+
+      - name: Run V2 browser smoke tests
+        run: npx playwright test e2e/refinement_v2_smoke.spec.ts --trace retain-on-failure
+
+      - name: Upload browser diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agentic-v2-browser-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7

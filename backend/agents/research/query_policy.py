@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import List
 
+from backend.agents.research.observations import ProductionSourceObservation
+
 
 def narrow_query(original_query: str, add_terms: List[str]) -> str:
     """Narrow a search query by appending specific filter terms."""
@@ -35,3 +37,40 @@ def should_continue_probing(round_number: int, result_count: int, relevance: flo
     if result_count >= 5 and relevance >= 0.7:
         return False
     return True
+
+
+def production_stop_reason(
+    observation: ProductionSourceObservation,
+    *,
+    round_number: int,
+    max_rounds: int,
+    model_calls_used: int,
+    max_model_calls: int,
+    elapsed_ms: int,
+    max_elapsed_ms: int,
+) -> str | None:
+    """Return an explicit terminal reason or None when evidence supports revision."""
+    if observation.timed_out:
+        return "source_timeout"
+    if observation.error:
+        return "source_error"
+    if elapsed_ms >= max_elapsed_ms:
+        return "time_budget_exhausted"
+    sufficient_yield = (
+        observation.result_count >= 5
+        and observation.unique_urls >= 4
+        and observation.cluster_count >= 3
+    )
+    sufficient_quality = observation.topic_relevance >= 0.65
+    sufficient_coverage = (
+        float(observation.entity_coverage.get("ratio", 1.0)) >= 0.5
+        and float(observation.facet_coverage.get("ratio", 1.0)) >= 0.34
+        and float(observation.regional_fit.get("ratio", 1.0)) >= 0.5
+    )
+    if sufficient_yield and sufficient_quality and sufficient_coverage:
+        return "sufficient_evidence"
+    if round_number >= max_rounds:
+        return "query_budget_exhausted"
+    if model_calls_used >= max_model_calls:
+        return "model_budget_exhausted"
+    return None

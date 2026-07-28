@@ -5,6 +5,7 @@ import logging
 import re
 from dataclasses import replace
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from time import perf_counter
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -27,10 +28,28 @@ from backend.agents.discovery.types import (
     TopicProfile,
 )
 from backend.app.services import brief_settings
+from backend.agents.librarian.date_text import parse_iso_datetime
+from backend.agents.research.search_controller import (
+    ProductionQueryExecution,
+    run_production_adaptive_source_search,
+)
 
 logger = logging.getLogger(__name__)
 
 _SECRET_QUERY_RE = re.compile(r"(?i)([?&](?:key|api_key|apikey|token|access_token|client_secret)=)([^&\s'\"<>]+)")
+_ADAPTIVE_SOURCE_FAMILIES = {
+    "academic",
+    "collections",
+    "foreign_media",
+    "gmail",
+    "google_news",
+    "hacker_news",
+    "podcasts",
+    "reddit",
+    "regulatory",
+    "web_search",
+    "youtube",
+}
 
 
 def _redact_status_message(value: object, *, limit: int = 240) -> str:
@@ -194,25 +213,71 @@ class DiscoveryRunner:
         context: SourceAdapterContext,
         on_adapter_status: Callable[[AdapterStatus], None] | None = None,
         low_yield: bool = False,
+        adaptive_search: bool = False,
     ) -> DiscoveryResult:
         selection = source_selection or profile.source_selection
         profile = _sanitize_bounded_recency_queries(profile, context.lookback_hours)
-        # Proactive query expansion (item 1): widen the search strategy for every
-        # selected source before any adapter runs. Folding the affiliated angles
-        # into per-source queries (not the global topic text) means adapters cast
-        # a wider net without loosening the downstream topic-relevance gate.
-        profile = await _expand_profile_queries(profile, selection, context, low_yield=low_yield)
         adapters = self.registry.selected(selection)
         all_names = set(self.registry.names())
         callback = on_adapter_status
-        results = await asyncio.gather(
-            *[
-                self._run_adapter(adapter, profile, context, callback=callback)
-                for adapter in adapters
-            ],
-        )
-        statuses = [status for _candidates, status in results]
-        all_raw_candidates = [candidate for adapter_candidates, _status in results for candidate in adapter_candidates]
+        if adaptive_search:
+            adaptive_results = await asyncio.gather(
+                *[
+                    self._run_adapter_adaptive(
+                        adapter,
+                        profile,
+                        context,
+                        callback=callback,
+                    )
+                    if adapter.name in _ADAPTIVE_SOURCE_FAMILIES
+                    else self._run_adapter_without_adaptation(
+                        adapter,
+                        profile,
+                        context,
+                        callback=callback,
+                    )
+                    for adapter in adapters
+                ],
+            )
+            statuses = [status for _candidates, status, _query in adaptive_results]
+            all_raw_candidates = [
+                candidate
+                for adapter_candidates, _status, _query in adaptive_results
+                for candidate in adapter_candidates
+            ]
+            profile = _adopt_adaptive_source_queries(
+                profile,
+                {
+                    adapter.name: final_query
+                    for adapter, (_candidates, _status, final_query) in zip(
+                        adapters,
+                        adaptive_results,
+                        strict=True,
+                    )
+                    if final_query
+                },
+            )
+        else:
+            # V1 retains its legacy one-shot blanket expansion. Agentic V2 uses
+            # measured per-source revisions above and never calls this path.
+            profile = await _expand_profile_queries(
+                profile,
+                selection,
+                context,
+                low_yield=low_yield,
+            )
+            results = await asyncio.gather(
+                *[
+                    self._run_adapter(adapter, profile, context, callback=callback)
+                    for adapter in adapters
+                ],
+            )
+            statuses = [status for _candidates, status in results]
+            all_raw_candidates = [
+                candidate
+                for adapter_candidates, _status in results
+                for candidate in adapter_candidates
+            ]
         candidates, exclusions = _apply_exclusions(profile, all_raw_candidates)
 
         # Count non-exempt candidates that enter the must-have gate
@@ -324,6 +389,143 @@ class DiscoveryRunner:
             notes=tuple(notes),
         )
 
+    async def _run_adapter_without_adaptation(
+        self,
+        adapter: SourceAdapter,
+        profile: TopicProfile,
+        context: SourceAdapterContext,
+        callback: Callable[[AdapterStatus], None] | None = None,
+    ) -> tuple[list[Candidate], AdapterStatus, str | None]:
+        candidates, status = await self._run_adapter(
+            adapter,
+            profile,
+            context,
+            callback=callback,
+        )
+        return candidates, status, None
+
+    async def _run_adapter_adaptive(
+        self,
+        adapter: SourceAdapter,
+        profile: TopicProfile,
+        context: SourceAdapterContext,
+        callback: Callable[[AdapterStatus], None] | None = None,
+    ) -> tuple[list[Candidate], AdapterStatus, str | None]:
+        initial_query = _initial_source_query(profile, adapter.name)
+        if not initial_query:
+            return await self._run_adapter_without_adaptation(
+                adapter,
+                profile,
+                context,
+                callback=callback,
+            )
+        adapter_timeout_ms = max(100, round(adapter.cost_profile.timeout_seconds * 1000))
+
+        async def execute_query(query: str) -> ProductionQueryExecution[Candidate]:
+            started_at = perf_counter()
+            query_profile = _profile_for_adaptive_query(
+                profile,
+                adapter.name,
+                query,
+            )
+            try:
+                candidates = await asyncio.wait_for(
+                    adapter.query(query_profile, context),
+                    timeout=adapter.cost_profile.timeout_seconds,
+                )
+                candidates = _weight_candidates_by_adapter_fit(
+                    profile=query_profile,
+                    adapter=adapter,
+                    candidates=candidates,
+                )
+                return ProductionQueryExecution(
+                    candidates=candidates,
+                    observation_records=[
+                        _candidate_observation_record(
+                            candidate,
+                            context.lookback_hours,
+                        )
+                        for candidate in candidates
+                    ],
+                    elapsed_time_ms=_elapsed_ms(started_at),
+                )
+            except TimeoutError:
+                return ProductionQueryExecution(
+                    elapsed_time_ms=_elapsed_ms(started_at),
+                    error="Source query timed out.",
+                    timed_out=True,
+                )
+            except AdapterUnavailable as exc:
+                return ProductionQueryExecution(
+                    elapsed_time_ms=_elapsed_ms(started_at),
+                    error=_redact_status_message(exc),
+                )
+            except Exception as exc:
+                return ProductionQueryExecution(
+                    elapsed_time_ms=_elapsed_ms(started_at),
+                    error=_redact_status_message(exc),
+                )
+
+        result = await run_production_adaptive_source_search(
+            session_id=context.exploration_id,
+            source=adapter.name,
+            initial_query=initial_query,
+            execute_query=execute_query,
+            required_terms=list(profile.must_have_terms),
+            forbidden_terms=[
+                *profile.exclusions,
+                *profile.negative_constraints,
+            ],
+            expected_entities=[
+                *profile.must_have_terms,
+                *profile.priority_terms,
+            ],
+            expected_facets=list(profile.subtopics),
+            expected_regions=list(profile.foreign_regions),
+            max_rounds=3,
+            max_model_calls=2,
+            # The complete adaptive sequence stays inside the adapter's original
+            # time envelope instead of multiplying that timeout per probe.
+            max_elapsed_ms=adapter_timeout_ms,
+            minimum_year=(
+                datetime.now(UTC).year
+                if context.lookback_hours is not None
+                and context.lookback_hours <= 24 * 90
+                else None
+            ),
+        )
+        candidates: list[Candidate] = []
+        for candidate, attempt_id in zip(
+            result.candidates,
+            result.candidate_attempt_ids,
+            strict=True,
+        ):
+            candidate.payload.metadata = {
+                **dict(candidate.payload.metadata or {}),
+                "adaptive_query_attempt_id": attempt_id,
+            }
+            candidates.append(candidate)
+        candidates = _dedupe_candidates(candidates, limit=max(1, context.candidate_limit))
+        reason = result.stop_reason
+        if reason == "source_timeout" and not candidates:
+            status_value = "timed_out"
+        elif reason in {"source_error", "model_unavailable"} and not candidates:
+            status_value = "failed" if reason == "source_error" else "partial"
+        else:
+            status_value = "partial" if reason not in {"sufficient_evidence"} else "completed"
+        status = AdapterStatus(
+            name=adapter.name,
+            status=status_value,
+            candidate_count=len(candidates),
+            elapsed_ms=result.elapsed_time_ms,
+            timeout_seconds=adapter.cost_profile.timeout_seconds,
+            message=_adaptive_status_message(reason),
+            reason_code=reason,
+        )
+        if callback is not None:
+            callback(status)
+        return candidates, status, result.final_query
+
     async def _run_adapter(
         self,
         adapter: SourceAdapter,
@@ -376,6 +578,130 @@ class DiscoveryRunner:
         if callback is not None:
             callback(status)
         return candidates, status
+
+
+def _initial_source_query(profile: TopicProfile, source: str) -> str:
+    configured = [
+        str(query).strip()
+        for query in profile.source_queries.get(source, ())
+        if str(query).strip()
+    ]
+    if configured:
+        return configured[0]
+    global_queries = [
+        str(query).strip()
+        for query in profile.search_queries
+        if str(query).strip()
+    ]
+    if global_queries:
+        return global_queries[0]
+    return profile.discovery_text().strip()
+
+
+def _profile_for_adaptive_query(
+    profile: TopicProfile,
+    source: str,
+    query: str,
+) -> TopicProfile:
+    source_queries = {
+        key: tuple(values)
+        for key, values in profile.source_queries.items()
+    }
+    source_queries[source] = (query,)
+    return replace(profile, source_queries=source_queries)
+
+
+def _adopt_adaptive_source_queries(
+    profile: TopicProfile,
+    final_queries: dict[str, str],
+) -> TopicProfile:
+    source_queries = {
+        key: tuple(values)
+        for key, values in profile.source_queries.items()
+    }
+    adopted: list[str] = []
+    for source, raw_query in final_queries.items():
+        query = str(raw_query or "").strip()
+        if not query:
+            continue
+        existing = list(source_queries.get(source, ()))
+        seen = {value.strip().casefold() for value in existing}
+        if query.casefold() not in seen:
+            existing.append(query)
+            adopted.append(query)
+        source_queries[source] = tuple(existing)
+    if not adopted and source_queries == profile.source_queries:
+        return profile
+    return replace(
+        profile,
+        source_queries=source_queries,
+        adjacent_terms=derive_adjacent_terms(profile, adopted),
+    )
+
+
+def _candidate_observation_record(
+    candidate: Candidate,
+    lookback_hours: int | None,
+) -> dict[str, Any]:
+    metadata = dict(candidate.payload.metadata or {})
+    return {
+        "url": candidate.payload.original_url,
+        "canonical_url": metadata.get("canonical_url"),
+        "title": _candidate_title(candidate),
+        "summary": candidate.payload.raw_text[:800],
+        "source_name": candidate.payload.source_name,
+        "source_type": candidate.payload.source_type,
+        "score": candidate.score,
+        "cluster_id": (
+            metadata.get("story_cluster_id")
+            or metadata.get("cluster_id")
+            or metadata.get("canonical_url")
+        ),
+        "authority": (
+            metadata.get("authority_tier")
+            or metadata.get("source_authority")
+            or candidate.payload.source_type
+        ),
+        "entities": (
+            metadata.get("entities")
+            or metadata.get("companies")
+            or metadata.get("tickers")
+        ),
+        "facets": metadata.get("facets") or metadata.get("tags"),
+        "regions": (
+            metadata.get("regions")
+            or metadata.get("region")
+            or metadata.get("country")
+        ),
+        "in_window": _candidate_is_in_window(candidate, lookback_hours),
+    }
+
+
+def _candidate_is_in_window(
+    candidate: Candidate,
+    lookback_hours: int | None,
+) -> bool:
+    if lookback_hours is None or not candidate.payload.published_at:
+        return True
+    published = parse_iso_datetime(str(candidate.payload.published_at))
+    if published is None:
+        return True
+    return published >= datetime.now(UTC) - timedelta(hours=max(1, lookback_hours))
+
+
+def _adaptive_status_message(reason: str) -> str:
+    messages = {
+        "sufficient_evidence": "Adaptive source search reached sufficient evidence.",
+        "query_budget_exhausted": "Adaptive source search used its bounded query budget.",
+        "model_budget_exhausted": "Adaptive source search used its model-call budget.",
+        "time_budget_exhausted": "Adaptive source search stopped at its time budget.",
+        "source_timeout": "Source timed out during adaptive search.",
+        "source_error": "Source failed during adaptive search.",
+        "model_unavailable": "The query-revision model was unavailable; no canned revision was substituted.",
+        "query_revision_blocked": "The query revision could not be completed safely.",
+        "constraint_preservation_blocked": "A proposed query revision violated protected constraints.",
+    }
+    return messages.get(reason, "Adaptive source search completed.")
 
 
 def _candidate_adapter_reason(candidates: list[Candidate]) -> str | None:

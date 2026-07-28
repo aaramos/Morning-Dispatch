@@ -84,6 +84,7 @@ def init_database() -> None:
         _ensure_scheduled_research_columns(connection)
         _ensure_shadow_research_runs_table(connection)
         _ensure_agentic_v2_columns(connection)
+        _ensure_query_attempt_evidence_columns(connection)
         _ensure_default_profile(connection)
 
 def _ensure_research_version_columns(connection: sqlite3.Connection) -> None:
@@ -218,6 +219,26 @@ def _ensure_agentic_v2_columns(connection: sqlite3.Connection) -> None:
             ON research_uncertainties(session_id, kind, target, purpose_key)
             """
         )
+
+
+def _ensure_query_attempt_evidence_columns(connection: sqlite3.Connection) -> None:
+    columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(query_attempts)").fetchall()
+    }
+    additions = {
+        "observation_json": "TEXT NOT NULL DEFAULT '{}'",
+        "budget_json": "TEXT NOT NULL DEFAULT '{}'",
+        "adopted": "INTEGER NOT NULL DEFAULT 0",
+        "error_detail": "TEXT",
+        "included_story_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+    }
+    for column_name, definition in additions.items():
+        if columns and column_name not in columns:
+            connection.execute(
+                f"ALTER TABLE query_attempts ADD COLUMN {column_name} {definition}"
+            )
+
 
 def _ensure_default_profile(connection: sqlite3.Connection) -> None:
     existing = connection.execute("SELECT id FROM profiles WHERE is_default = 1 LIMIT 1").fetchone()
