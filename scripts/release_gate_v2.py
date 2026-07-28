@@ -550,6 +550,9 @@ def _live_v2_gate_metrics(
         for build in attempted_v2
         if build.get("status") != "success"
         or build.get("production_orchestration") is not True
+        or build.get("qualifying_output") is not True
+        or (_finite_value(build.get("included_articles")) or 0) <= 0
+        or (_finite_value(build.get("build_model_call_count")) or 0) <= 0
     ]
     if incomplete_v2:
         failures.append(
@@ -649,26 +652,25 @@ def _live_v2_gate_metrics(
         for build in [*completed_v1, *completed_v2]
     )
     paired_comparisons = 0
-    if pairing_supported:
-        pair_builds: dict[str, list[dict[str, Any]]] = {}
-        for build in [*completed_v1, *completed_v2]:
-            pair_id = _quality_pair_id(build)
-            if pair_id is not None:
-                pair_builds.setdefault(pair_id, []).append(build)
-        paired_comparisons = sum(
-            len(pair) == 2
-            and {int(build["research_version"]) for build in pair} == {1, 2}
-            and len({str(build.get("scenario_id")) for build in pair}) == 1
-            and len({str(build.get("sample_id")) for build in pair}) == 1
-            and all(_finite_value(build.get("quality_score")) is not None for build in pair)
-            for pair in pair_builds.values()
+    pair_builds: dict[str, list[dict[str, Any]]] = {}
+    for build in [*completed_v1, *completed_v2]:
+        pair_id = _quality_pair_id(build)
+        if pair_id is not None:
+            pair_builds.setdefault(pair_id, []).append(build)
+    paired_comparisons = sum(
+        len(pair) == 2
+        and {int(build["research_version"]) for build in pair} == {1, 2}
+        and len({str(build.get("scenario_id")) for build in pair}) == 1
+        and len({str(build.get("sample_id")) for build in pair}) == 1
+        and all(_finite_value(build.get("quality_score")) is not None for build in pair)
+        for pair in pair_builds.values()
+    )
+    if paired_comparisons < MIN_PAIRED_QUALITY_COMPARISONS:
+        failures.append(
+            "Gate 12: live-sources requires at least "
+            f"{MIN_PAIRED_QUALITY_COMPARISONS} paired V1/V2 quality "
+            f"comparisons, got {paired_comparisons}"
         )
-        if paired_comparisons < MIN_PAIRED_QUALITY_COMPARISONS:
-            failures.append(
-                "Gate 12: live-sources requires at least "
-                f"{MIN_PAIRED_QUALITY_COMPARISONS} paired V1/V2 quality "
-                f"comparisons, got {paired_comparisons}"
-            )
 
     def finite_values(key: str) -> list[float]:
         return [

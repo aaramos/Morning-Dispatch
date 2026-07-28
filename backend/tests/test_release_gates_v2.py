@@ -103,6 +103,7 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
             "status": "success",
             "production_orchestration": True,
             "orchestration": "backend.app.services.explore._run_exploration",
+            "qualifying_output": True,
             "duration_s": 40.0,
             "full_pipeline_retries": 0,
             "source_only_retries": 0,
@@ -146,6 +147,7 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
             "status": "success",
             "production_orchestration": True,
             "orchestration": "backend.app.services.explore._run_exploration",
+            "qualifying_output": True,
             "duration_s": 50.0,
             "full_pipeline_retries": 0,
             "source_only_retries": 0,
@@ -244,6 +246,7 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
     sources = {
         "benchmark_version": REPORT_VERSION,
         "mode": "live-sources",
+        "configured_sources": ["hacker_news"],
         "summary": summarize_live_source_evidence(
             builds,
             admin,
@@ -485,6 +488,44 @@ def test_v1_metrics_cannot_contaminate_v2_production_gates():
 
     assert passed is True
     assert failures == []
+
+
+def test_live_source_pair_metadata_cannot_be_omitted_to_bypass_quality_sample():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    sources = reports["live-sources"]
+    for build in sources["builds"]:
+        build.pop("pair_id", None)
+    sources["summary"] = summarize_live_source_evidence(
+        sources["builds"],
+        sources["admin_payload"],
+        adapters_requested=1,
+    )
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("paired V1/V2 quality comparisons" in item for item in failures)
+
+
+def test_zero_work_v2_build_cannot_count_as_completed_qualification_evidence():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    sources = reports["live-sources"]
+    v2 = next(
+        build for build in sources["builds"] if build["research_version"] == 2
+    )
+    v2["included_articles"] = 0
+    v2["build_model_call_count"] = 0
+    v2["qualifying_output"] = False
+    sources["summary"] = summarize_live_source_evidence(
+        sources["builds"],
+        sources["admin_payload"],
+        adapters_requested=1,
+    )
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("incomplete V2 production build" in item for item in failures)
 
 
 def test_hidden_failed_v2_build_cannot_be_masked_by_twenty_successes():
