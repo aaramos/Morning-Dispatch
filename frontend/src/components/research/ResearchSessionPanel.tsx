@@ -1,10 +1,22 @@
-import React, { useState } from "react";
-import { ResearchUncertainty } from "../../lib/types";
+import React, { useEffect, useState } from "react";
+import type { ResearchUncertainty, TopicProfile } from "../../lib/types";
+import { RecencyControl } from "../RecencyControl";
+
+type InterpretationPatch = Partial<Pick<
+  TopicProfile,
+  "scope" | "depth" | "lookback_hours" | "recency_weighting" | "keywords" | "exclusions" | "must_have_terms"
+>>;
+
+function cleanList(value: string): string[] {
+  return [...new Set(value.split(/[,;\n]/).map((item) => item.trim()).filter(Boolean))];
+}
 
 export function ResearchSessionPanel({
   statement,
   uncertainty,
   blocker,
+  profile,
+  onProfileChange,
   onSubmitAnswer,
   onStartBuild,
   onClearBlocker,
@@ -13,12 +25,24 @@ export function ResearchSessionPanel({
   statement: string;
   uncertainty?: ResearchUncertainty | null;
   blocker?: string | null;
+  profile?: Partial<TopicProfile> | null;
+  onProfileChange?: (patch: InterpretationPatch) => void;
   onSubmitAnswer: (answer: string, uncertaintyId?: string) => void;
   onStartBuild: () => void;
   onClearBlocker?: () => void;
   blockerActionLabel?: string;
 }) {
   const [answerInput, setAnswerInput] = useState("");
+  const keywordValue = (profile?.keywords ?? []).join(", ");
+  const mustHaveValue = (profile?.must_have_terms ?? []).join(", ");
+  const exclusionValue = (profile?.exclusions ?? []).join(", ");
+  const [keywordInput, setKeywordInput] = useState(keywordValue);
+  const [mustHaveInput, setMustHaveInput] = useState(mustHaveValue);
+  const [exclusionInput, setExclusionInput] = useState(exclusionValue);
+
+  useEffect(() => setKeywordInput(keywordValue), [keywordValue]);
+  useEffect(() => setMustHaveInput(mustHaveValue), [mustHaveValue]);
+  useEffect(() => setExclusionInput(exclusionValue), [exclusionValue]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -28,24 +52,100 @@ export function ResearchSessionPanel({
   };
 
   return (
-    <div className="p-6 bg-slate-900 border border-slate-800 rounded-xl space-y-6">
-      <div className="space-y-1">
-        <h3 className="text-base font-semibold text-slate-100">
-          Agentic Research Session
-        </h3>
-        <p className="text-xs text-slate-400 font-mono">{statement}</p>
+    <section className="research-session-panel" aria-labelledby="research-session-heading">
+      <div className="research-session-heading">
+        <h3 id="research-session-heading">Agentic Research Session</h3>
+        <p>{statement}</p>
       </div>
 
-      {blocker && (
-        <div className="p-4 bg-amber-950/50 border border-amber-500/50 rounded-lg space-y-2">
-          <div className="flex items-center gap-2 text-amber-400 font-medium text-xs">
-            <span>Resumable Blocker</span>
+      {profile && (
+        <section className="research-interpretation" aria-labelledby="research-interpretation-heading">
+          <div className="research-interpretation-heading">
+            <div>
+              <h4 id="research-interpretation-heading">What I understand</h4>
+              <p>These are working assumptions, not fixed instructions. Edit anything before building.</p>
+            </div>
+            <span>Editable</span>
           </div>
-          <p className="text-xs text-amber-200">{blocker}</p>
+          <label>
+            Current interpretation
+            <textarea
+              value={String(profile.scope ?? statement)}
+              onChange={(event) => onProfileChange?.({ scope: event.target.value })}
+              disabled={!onProfileChange}
+              rows={3}
+            />
+          </label>
+          <div className="research-assumption-grid">
+            <label>
+              Reading level
+              <select
+                value={profile.depth === "practitioner" ? "practitioner" : "informed-generalist"}
+                onChange={(event) => onProfileChange?.({ depth: event.target.value })}
+                disabled={!onProfileChange}
+              >
+                <option value="informed-generalist">Informed overview</option>
+                <option value="practitioner">Practitioner depth</option>
+              </select>
+            </label>
+            <RecencyControl
+              label="Source window"
+              value={profile.lookback_hours === undefined ? 168 : profile.lookback_hours}
+              onChange={(lookbackHours) => onProfileChange?.({
+                lookback_hours: lookbackHours,
+                recency_weighting: lookbackHours === null
+                  ? "all_available"
+                  : lookbackHours <= 48 ? "breaking" : lookbackHours >= 8760 ? "last_year" : "recent",
+              })}
+              compact
+            />
+          </div>
+          <label>
+            Search angles
+            <input
+              type="text"
+              value={keywordInput}
+              onChange={(event) => setKeywordInput(event.target.value)}
+              onBlur={() => onProfileChange?.({ keywords: cleanList(keywordInput) })}
+              disabled={!onProfileChange}
+              placeholder="Themes, entities, and angles"
+            />
+          </label>
+          <div className="research-assumption-grid">
+            <label>
+              Must include
+              <input
+                type="text"
+                value={mustHaveInput}
+                onChange={(event) => setMustHaveInput(event.target.value)}
+                onBlur={() => onProfileChange?.({ must_have_terms: cleanList(mustHaveInput) })}
+                disabled={!onProfileChange}
+                placeholder="Required terms"
+              />
+            </label>
+            <label>
+              Exclude
+              <input
+                type="text"
+                value={exclusionInput}
+                onChange={(event) => setExclusionInput(event.target.value)}
+                onBlur={() => onProfileChange?.({ exclusions: cleanList(exclusionInput) })}
+                disabled={!onProfileChange}
+                placeholder="Noise to leave out"
+              />
+            </label>
+          </div>
+        </section>
+      )}
+
+      {blocker && (
+        <div className="research-session-blocker" role="alert">
+          <strong>Resumable Blocker</strong>
+          <p>{blocker}</p>
           {onClearBlocker && (
             <button
+              type="button"
               onClick={onClearBlocker}
-              className="px-3 py-1.5 text-xs bg-amber-800 hover:bg-amber-700 text-amber-100 font-medium rounded transition-colors"
             >
               {blockerActionLabel}
             </button>
@@ -54,40 +154,34 @@ export function ResearchSessionPanel({
       )}
 
       {uncertainty && uncertainty.state === "open" && (
-        <form onSubmit={handleSubmit} className="space-y-3 p-4 bg-slate-800/40 border border-slate-700/60 rounded-lg">
-          <div className="space-y-1">
-            <span className="text-[10px] font-mono uppercase tracking-wider text-indigo-400">
+        <form onSubmit={handleSubmit} className="research-question">
+          <div>
+            <span className="research-question-kind">
               {uncertainty.kind}
             </span>
-            <p className="text-sm text-slate-100 font-medium">{uncertainty.question}</p>
-            <p className="text-xs text-slate-400">{uncertainty.reason}</p>
+            <label htmlFor={`research-answer-${uncertainty.id}`}>{uncertainty.question}</label>
+            <p>{uncertainty.reason}</p>
           </div>
           <input
+            id={`research-answer-${uncertainty.id}`}
             type="text"
             value={answerInput}
             onChange={(e) => setAnswerInput(e.target.value)}
             placeholder="Type your response..."
-            className="w-full px-3 py-2 text-xs bg-slate-950 border border-slate-800 rounded-md text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
           />
-          <button
-            type="submit"
-            className="px-4 py-1.5 text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white rounded-md transition-colors"
-          >
+          <button type="submit">
             Submit Answer
           </button>
         </form>
       )}
 
       {!blocker && (
-        <div className="flex items-center justify-end">
-          <button
-            onClick={onStartBuild}
-            className="px-5 py-2.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg transition-colors shadow-sm"
-          >
+        <div className="research-session-actions">
+          <button type="button" onClick={onStartBuild}>
             Proceed & Build Brief
           </button>
         </div>
       )}
-    </div>
+    </section>
   );
 }

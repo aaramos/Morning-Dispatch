@@ -11,6 +11,7 @@ import type {
   AdminStatus,
   BriefControlsDraft,
   ConfirmationDraft,
+  ConfirmedProfilePayload,
   ContentLimitsDraft,
   DigestLibraryItem,
   Exploration,
@@ -236,6 +237,40 @@ export function addBoundsError(errors: string[], label: string, value: number, m
 export function lookbackHoursForConfirmedDraft(profile: TopicProfile | null | undefined, draft: ConfirmationDraft, defaultLookbackHours = defaultBriefControls.lookback_hours): number | null {
   if (draft.sourceScopeTouched) return normalizeLookbackHours(draft.lookback_hours, defaultLookbackHours);
   return lookbackHoursForBuild(profile, draft, defaultLookbackHours);
+}
+
+export function confirmedInterpretationFields(
+  profile: TopicProfile | null | undefined,
+  draft: ConfirmationDraft,
+  fallbackStatement: string,
+  defaultLookbackHours = defaultBriefControls.lookback_hours,
+): Pick<ConfirmedProfilePayload, "scope" | "depth" | "recency_weighting" | "lookback_hours" | "exclusions" | "must_have_terms"> {
+  const inferredDepth = profile?.depth === "practitioner" || profile?.depth === "informed-generalist"
+    ? profile.depth
+    : null;
+  const inferredRecency = profile
+    ? sourceScopeFromProfile(profile)
+    : draft.recency_weighting;
+  const recencyWeighting = draft.sourceScopeTouched
+    ? draft.recency_weighting
+    : inferredRecency;
+  const lookbackHours = recencyWeighting === "all_available"
+    ? null
+    : draft.sourceScopeTouched
+      ? normalizeLookbackHours(draft.lookback_hours, defaultLookbackHours)
+      : lookbackHoursForBuild(profile, draft, defaultLookbackHours);
+  return {
+    scope: profile?.scope?.trim() || draft.scope.trim() || fallbackStatement,
+    depth: inferredDepth ?? draft.depth,
+    recency_weighting: recencyWeighting,
+    lookback_hours: lookbackHours,
+    exclusions: profile && "exclusions" in profile
+      ? uniqueCleanList(profile.exclusions ?? [])
+      : splitList(draft.exclusions),
+    must_have_terms: profile && "must_have_terms" in profile
+      ? uniqueCleanList(profile.must_have_terms ?? [])
+      : splitList(draft.must_have),
+  };
 }
 
 export function lookbackHoursForBuild(profile: TopicProfile | null | undefined, draft?: ConfirmationDraft, defaultLookbackHours = defaultBriefControls.lookback_hours): number | null {

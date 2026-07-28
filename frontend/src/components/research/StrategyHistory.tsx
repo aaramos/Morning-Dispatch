@@ -1,12 +1,7 @@
 import React from "react";
+import type { StrategyVersionRecord } from "../../lib/types";
 
-export type StrategyVersionItem = {
-  version_id: string;
-  version_number: number;
-  created_at: string;
-  is_active: boolean;
-  profile_snapshot: Record<string, unknown>;
-};
+export type StrategyVersionItem = StrategyVersionRecord;
 
 export function StrategyHistory({
   versions,
@@ -16,46 +11,43 @@ export function StrategyHistory({
   onRollback: (versionId: string) => void;
 }) {
   return (
-    <div className="space-y-3">
-      <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-        Strategy Versions
-      </h4>
-      <div className="space-y-2">
+    <section className="strategy-history" aria-labelledby="strategy-history-heading">
+      <h4 id="strategy-history-heading">Strategy versions</h4>
+      {versions.length === 0 ? (
+        <p className="strategy-history-empty">No saved strategy versions yet.</p>
+      ) : (
+        <ol className="strategy-history-list">
         {versions.map((v) => (
-          <div
+          <li
             key={v.version_id}
-            className={`p-3 border rounded-lg flex items-center justify-between text-xs ${
-              v.is_active
-                ? "bg-indigo-950/40 border-indigo-500/50"
-                : "bg-slate-900/40 border-slate-800"
-            }`}
+            className={`strategy-history-item${v.is_active ? " active" : ""}`}
           >
             <div>
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-slate-200">
+              <div className="strategy-history-title">
+                <span>
                   Version {v.version_number}
                 </span>
                 {v.is_active && (
-                  <span className="px-1.5 py-0.5 text-[10px] rounded bg-indigo-500/20 text-indigo-300 font-medium">
+                  <span className="strategy-active-badge">
                     Active
                   </span>
                 )}
               </div>
-              <p className="text-[10px] text-slate-400 mt-0.5 font-mono">
-                {new Date(v.created_at).toLocaleString()}
-              </p>
+              <time dateTime={v.created_at}>{new Date(v.created_at).toLocaleString()}</time>
             </div>
             {!v.is_active && (
               <button
+                type="button"
                 onClick={() => onRollback(v.version_id)}
-                className="px-2.5 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded transition-colors"
+                aria-label={`Roll back to strategy version ${v.version_number}`}
               >
                 Rollback
               </button>
             )}
-          </div>
+          </li>
         ))}
-      </div>
-    </div>
+        </ol>
+      )}
+    </section>
   );
 }

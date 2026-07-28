@@ -2,9 +2,12 @@ import type {
   ConfirmationDraft,
   FlowState,
   AgenticResearchSessionResponse,
+  AgentActivityRecord,
   RefinementSession,
   ResearchUncertainty,
   SourceKey,
+  StrategyVersionRecord,
+  TopicProfile,
   TopicProfileResponse,
 } from "./types";
 
@@ -13,7 +16,9 @@ const interestDraftTtlSeconds = 60 * 60;
 export const interestDraftTtlMs = interestDraftTtlSeconds * 1000;
 const activeConversationStorageKey = "morning_dispatch_active_conversation";
 const researchVersionPreferenceKey = "morning_dispatch_research_version";
+const researchContinuityStorageKey = "morning_dispatch_research_continuity";
 export const activeConversationTtlMs = 15 * 60 * 1000;
+export const researchContinuityTtlMs = 7 * 24 * 60 * 60 * 1000;
 
 export function loadResearchVersionPreference(): 1 | 2 | null {
   try {
@@ -40,6 +45,9 @@ export type ActiveConversationSnapshot = {
   agenticSession?: AgenticResearchSessionResponse["session"] | null;
   agenticUncertainty?: ResearchUncertainty | null;
   agenticBlocker?: string | null;
+  agenticProfileEdits?: Partial<TopicProfile>;
+  agentActivity?: AgentActivityRecord[];
+  strategyVersions?: StrategyVersionRecord[];
   answer: string;
   topicProfile: TopicProfileResponse | null;
   draft: ConfirmationDraft;
@@ -48,7 +56,18 @@ export type ActiveConversationSnapshot = {
   refinementTargetExplorationId: string | null;
 };
 
+export type ResearchContinuitySnapshot = {
+  statement: string;
+  topicId: string | null;
+  agentActivity: AgentActivityRecord[];
+  strategyVersions: StrategyVersionRecord[];
+};
+
 type StoredActiveConversation = ActiveConversationSnapshot & {
+  saved_at: number;
+};
+
+type StoredResearchContinuity = ResearchContinuitySnapshot & {
   saved_at: number;
 };
 
@@ -115,6 +134,9 @@ export function loadActiveConversationDraft(): ActiveConversationSnapshot | null
       agenticSession: payload.agenticSession ?? null,
       agenticUncertainty: payload.agenticUncertainty ?? null,
       agenticBlocker: typeof payload.agenticBlocker === "string" ? payload.agenticBlocker : null,
+      agenticProfileEdits: payload.agenticProfileEdits ?? {},
+      agentActivity: Array.isArray(payload.agentActivity) ? payload.agentActivity : [],
+      strategyVersions: Array.isArray(payload.strategyVersions) ? payload.strategyVersions : [],
       answer: typeof payload.answer === "string" ? payload.answer : "",
       topicProfile: payload.topicProfile ?? null,
       draft: payload.draft,
@@ -127,6 +149,52 @@ export function loadActiveConversationDraft(): ActiveConversationSnapshot | null
   } catch {
     clearActiveConversationDraft();
     return null;
+  }
+}
+
+export function loadResearchContinuity(): ResearchContinuitySnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(researchContinuityStorageKey);
+    if (!raw) return null;
+    const payload = JSON.parse(raw) as Partial<StoredResearchContinuity>;
+    if (!payload.saved_at || Date.now() - payload.saved_at > researchContinuityTtlMs) {
+      clearResearchContinuity();
+      return null;
+    }
+    if (!Array.isArray(payload.agentActivity) || !Array.isArray(payload.strategyVersions)) {
+      clearResearchContinuity();
+      return null;
+    }
+    return {
+      statement: typeof payload.statement === "string" ? payload.statement : "",
+      topicId: typeof payload.topicId === "string" ? payload.topicId : null,
+      agentActivity: payload.agentActivity,
+      strategyVersions: payload.strategyVersions,
+    };
+  } catch {
+    clearResearchContinuity();
+    return null;
+  }
+}
+
+export function saveResearchContinuity(snapshot: ResearchContinuitySnapshot): void {
+  try {
+    window.localStorage.setItem(researchContinuityStorageKey, JSON.stringify({
+      ...snapshot,
+      agentActivity: snapshot.agentActivity.slice(-100),
+      strategyVersions: snapshot.strategyVersions.slice(0, 25),
+      saved_at: Date.now(),
+    } satisfies StoredResearchContinuity));
+  } catch {
+    // The current research view remains available when browser storage is unavailable.
+  }
+}
+
+export function clearResearchContinuity(): void {
+  try {
+    window.localStorage.removeItem(researchContinuityStorageKey);
+  } catch {
+    // Best effort.
   }
 }
 

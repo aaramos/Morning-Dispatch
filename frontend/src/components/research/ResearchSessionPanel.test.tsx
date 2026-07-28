@@ -71,4 +71,44 @@ describe("ResearchSessionPanel", () => {
     fireEvent.click(resumeBtn);
     expect(onResume).toHaveBeenCalledTimes(1);
   });
+
+  it("renders editable inferred assumptions and emits profile patches", () => {
+    const onProfileChange = vi.fn();
+    render(
+      <ResearchSessionPanel
+        statement="Research AI market"
+        profile={{
+          scope: "AI infrastructure vendors",
+          depth: "practitioner",
+          lookback_hours: 168,
+          recency_weighting: "recent",
+          keywords: ["agents", "evaluation"],
+          must_have_terms: ["reliability"],
+          exclusions: ["consumer chatbots"],
+        }}
+        onProfileChange={onProfileChange}
+        onSubmitAnswer={() => {}}
+        onStartBuild={() => {}}
+      />,
+    );
+
+    expect(screen.getByRole("heading", { name: "What I understand" })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Current interpretation"), {
+      target: { value: "Production agent reliability" },
+    });
+    expect(onProfileChange).toHaveBeenCalledWith({ scope: "Production agent reliability" });
+
+    const mustInclude = screen.getByLabelText("Must include");
+    fireEvent.change(mustInclude, { target: { value: "evaluations, reliability" } });
+    fireEvent.blur(mustInclude);
+    expect(onProfileChange).toHaveBeenCalledWith({
+      must_have_terms: ["evaluations", "reliability"],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "30d" }));
+    expect(onProfileChange).toHaveBeenCalledWith({
+      lookback_hours: 720,
+      recency_weighting: "recent",
+    });
+  });
 });

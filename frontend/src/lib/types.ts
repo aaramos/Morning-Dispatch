@@ -838,6 +838,22 @@ export type ResearchSessionEvent = {
   summary?: string;
 };
 
+export type AgentActivityRecord = {
+  id: string;
+  timestamp: string;
+  summary: string;
+  action_kind: string;
+  uncertainty_id?: string;
+};
+
+export type StrategyVersionRecord = {
+  version_id: string;
+  version_number: number;
+  created_at: string;
+  is_active: boolean;
+  profile_snapshot: Record<string, unknown>;
+};
+
 export type LegacyRefinementSessionResponse = {
   research_version?: 1;
   session_id: string;

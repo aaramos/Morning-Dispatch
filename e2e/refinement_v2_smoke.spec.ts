@@ -62,6 +62,7 @@ test("uses the canonical V2 interview facade and triggers the normal build UI", 
   await expect(stableVersion).toHaveAttribute("aria-pressed", "true");
   await previewVersion.click();
   await expect(previewVersion).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("heading", { name: "Research pulse" })).toBeVisible();
 
   const webSource = page.getByRole("button", { name: "🌐 Web" });
   // Wait for source-status hydration. Clicking while status is still null
@@ -73,11 +74,18 @@ test("uses the canonical V2 interview facade and triggers the normal build UI", 
   await page.getByRole("button", { name: "Submit" }).click();
 
   await expect(page.getByTestId("agentic-research-workspace")).toBeVisible();
+  const workspace = page.getByTestId("agentic-research-workspace");
+  await expect(workspace.getByRole("heading", { name: "Agentic Research Session" })).toBeVisible();
+  await expect(workspace.getByRole("heading", { name: "What I understand" })).toBeVisible();
+  await workspace.getByLabel("Current interpretation").fill("Production-grade agent framework reliability");
+  await workspace.getByLabel("Must include").fill("evaluation harnesses");
   await expect(page.getByText("Should this brief favor technical depth or a concise overview?")).toBeVisible();
   await page.getByPlaceholder("Type your response...").fill("Favor technical depth.");
   await page.getByRole("button", { name: "Submit Answer" }).click();
   await expect.poll(() => buildPayload).not.toBeNull();
   expect(String(buildPayload?.refinement_session_id || "")).not.toEqual("");
+  expect(buildPayload?.scope).toBe("Production-grade agent framework reliability");
+  expect(buildPayload?.must_have_terms).toEqual(["evaluation harnesses"]);
   await expect(page).toHaveURL(/e2e-agentic-exploration\/brief\/html/);
   await expect(page.getByRole("heading", { name: "Agentic 0.2 E2E Brief" })).toBeVisible();
 });
@@ -108,6 +116,7 @@ test("shows a retryable V2 blocker when startup fails before session creation", 
 
   const workspace = page.getByTestId("agentic-research-workspace");
   await expect(workspace).toBeVisible();
+  await expect(workspace.getByRole("alert")).toContainText("The V2 planner could not start.");
   await expect(
     workspace.getByText("The V2 planner could not start.").first(),
   ).toBeVisible();

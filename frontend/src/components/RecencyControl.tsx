@@ -1,3 +1,4 @@
+import { useId } from "react";
 import type { RecencyUnit } from "../lib/types";
 
 function clampRecencyAmount(value: number, min: number, max: number): number {
@@ -30,7 +31,8 @@ export function RecencyControl(props: {
   compact?: boolean;
 }) {
   const current = recencyControlValue(props.value);
-  const amountMax = 365;
+  const amountId = useId();
+  const unitId = useId();
 
   function update(next: Partial<typeof current>) {
     const merged = { ...current, ...next };
@@ -38,8 +40,24 @@ export function RecencyControl(props: {
   }
 
   return (
-    <div className={`recency-control ${props.compact ? "compact" : ""}`}>
-      <strong>{props.label ?? "Recency"}</strong>
+    <fieldset className={`recency-control ${props.compact ? "compact" : ""}`}>
+      <legend>{props.label ?? "Recency"}</legend>
+      <div className="recency-presets" aria-label="Common source windows">
+        {[
+          { label: "24h", value: 24 },
+          { label: "7d", value: 7 * 24 },
+          { label: "30d", value: 30 * 24 },
+        ].map((preset) => (
+          <button
+            key={preset.label}
+            type="button"
+            aria-pressed={props.value === preset.value}
+            onClick={() => props.onChange(preset.value)}
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
       <label className="recency-unlimited-toggle">
         <input
           type="checkbox"
@@ -48,17 +66,21 @@ export function RecencyControl(props: {
         />
         Unlimited
       </label>
-      <select
-        className="recency-amount-select"
+      <label className="visually-hidden" htmlFor={amountId}>Recency amount</label>
+      <input
+        id={amountId}
+        className="recency-amount-input"
+        type="number"
+        inputMode="numeric"
+        min={1}
+        max={365}
         value={current.amount}
         disabled={current.unlimited}
         onChange={(event) => update({ amount: Number(event.target.value) })}
-      >
-        {Array.from({ length: amountMax }, (_, index) => index + 1).map((amount) => (
-          <option value={amount} key={amount}>{amount}</option>
-        ))}
-      </select>
+      />
+      <label className="visually-hidden" htmlFor={unitId}>Recency unit</label>
       <select
+        id={unitId}
         value={current.unit}
         disabled={current.unlimited}
         onChange={(event) => update({ unit: event.target.value as RecencyUnit })}
@@ -66,6 +88,6 @@ export function RecencyControl(props: {
         <option value="days">Days</option>
         <option value="months">Months</option>
       </select>
-    </div>
+    </fieldset>
   );
 }
