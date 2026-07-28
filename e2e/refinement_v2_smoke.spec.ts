@@ -122,3 +122,105 @@ test("shows a retryable V2 blocker when startup fails before session creation", 
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Retry V2" })).toBeVisible();
 });
+
+test("rolls back to an exact prior strategy version and refreshes history", async ({ page }) => {
+  const topicId = "e2e-strategy-topic";
+  let activeVersionId = "strategy-v2";
+  let rollbackTarget: string | null = null;
+  const strategyVersions = () => [
+    {
+      version_id: "strategy-v1",
+      version_number: 1,
+      created_at: "2026-07-26T12:00:00Z",
+      is_active: activeVersionId === "strategy-v1",
+      profile_snapshot: { depth: "concise", must_have_terms: ["evaluation"] },
+    },
+    {
+      version_id: "strategy-v2",
+      version_number: 2,
+      created_at: "2026-07-27T12:00:00Z",
+      is_active: activeVersionId === "strategy-v2",
+      profile_snapshot: { depth: "technical", must_have_terms: ["evaluation"] },
+    },
+  ];
+
+  await page.addInitScript(({ storedTopicId }) => {
+    window.localStorage.setItem("morning_dispatch_research_version", "2");
+    window.localStorage.setItem(
+      "morning_dispatch_active_conversation",
+      JSON.stringify({
+        saved_at: Date.now(),
+        flow: "refining",
+        statement: "Production AI evaluation",
+        submittedInterest: "Production AI evaluation",
+        session: null,
+        agenticSession: {
+          session_id: "e2e-strategy-session",
+          statement: "Production AI evaluation",
+          profile: {
+            statement: "Production AI evaluation",
+            scope: "Production AI evaluation",
+            must_have_terms: ["evaluation"],
+            source_selection: { web_search: true },
+          },
+          status: "active",
+          topic_id: storedTopicId,
+          research_version: 2,
+          created_at: "2026-07-27T12:00:00Z",
+          updated_at: "2026-07-27T12:00:00Z",
+        },
+        agenticUncertainty: null,
+        agenticBlocker: null,
+        agenticProfileEdits: {},
+        agentActivity: [],
+        strategyVersions: [],
+        answer: "",
+        topicProfile: null,
+        draft: { lookback_hours: 24, sourceScopeTouched: true },
+        sourceSelection: { web_search: true },
+        foreignRegionsDraft: [],
+        refinementTargetExplorationId: null,
+      }),
+    );
+  }, { storedTopicId: topicId });
+
+  await page.route(`**/api/research/topics/${topicId}/strategies`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(strategyVersions()),
+    });
+  });
+  await page.route(
+    `**/api/research/topics/${topicId}/strategies/strategy-v1/rollback`,
+    async (route) => {
+      rollbackTarget = "strategy-v1";
+      activeVersionId = "strategy-v1";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(strategyVersions()[0]),
+      });
+    },
+  );
+
+  await page.goto("/");
+  const history = page.getByRole("region", { name: "Research history" });
+  const workspace = page.getByTestId("agentic-research-workspace");
+  await expect(workspace).toBeVisible();
+  await expect(workspace.getByText("Version 2")).toBeVisible();
+  await expect(
+    workspace.getByRole("button", { name: "Roll back to strategy version 1" }),
+  ).toBeVisible();
+
+  await workspace.getByRole(
+    "button",
+    { name: "Roll back to strategy version 1" },
+  ).click();
+
+  await expect.poll(() => rollbackTarget).toBe("strategy-v1");
+  await expect(
+    workspace.getByText("Version 1").locator("..").getByText("Active"),
+  ).toBeVisible();
+  await expect(history).toHaveCount(0);
+});
