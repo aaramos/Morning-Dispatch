@@ -482,13 +482,12 @@ async def _refine_ranked_articles_batched(
         and (result.fetched or result.link_score >= 0.55)
         for result in output
     )
-    planned_repair_calls = planned_batches if required_inference else 0
     if required_inference and planned_batches:
         try:
             configure_model_call_stage(
                 "librarian",
                 planned_calls=planned_batches,
-                repair_calls=planned_batches,
+                repair_calls=1,
                 downstream_reservations={
                     "source_audit": (
                         (audit_candidate_count + 3) // 4
@@ -501,6 +500,19 @@ async def _refine_ranked_articles_batched(
         except ModelCallBudgetExceeded as error:
             raise required_budget_exhausted("librarian") from error
     active_budget = active_model_call_budget()
+    planned_repair_calls = (
+        0
+        if not required_inference or not planned_batches
+        else (
+            max(
+                0,
+                active_budget.stage_model_repair_limits.get("librarian", 0)
+                - active_budget.stage_model_repair_claims.get("librarian", 0),
+            )
+            if active_budget is not None
+            else 1
+        )
+    )
     available_calls = (
         active_budget.remaining_model_calls(stage="translation")
         if active_budget is not None
@@ -554,6 +566,13 @@ async def _refine_ranked_articles_batched(
         model_indexes[offset : offset + batch_size]
         for offset in range(0, len(model_indexes), batch_size)
     ]
+    repair_available = required_inference and (
+        active_budget is None
+        or (
+            active_budget.stage_model_repair_claims.get("librarian", 0)
+            < active_budget.stage_model_repair_limits.get("librarian", 0)
+        )
+    )
     for batch_number, indexes in enumerate(batches, start=1):
         active_budget = active_model_call_budget()
         if active_budget is not None:
@@ -561,15 +580,17 @@ async def _refine_ranked_articles_batched(
                 if required_inference:
                     raise required_budget_exhausted("librarian")
                 break
-        batch_results, _repair_used = await _enrich_librarian_batch(
+        batch_results, repair_used = await _enrich_librarian_batch(
             [output[index] for index in indexes],
             model_client=model_client,
             inference_run_id=inference_run_id,
             metrics_mode=metrics_mode,
             batch_number=batch_number,
             required_inference=required_inference,
-            allow_repair=required_inference,
+            allow_repair=repair_available,
         )
+        if repair_used:
+            repair_available = False
         for index, result in zip(indexes, batch_results, strict=True):
             output[index] = result
     return output

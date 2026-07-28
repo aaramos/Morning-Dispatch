@@ -1078,8 +1078,8 @@ async def test_required_librarian_fails_closed_after_two_truncated_outputs():
 
 
 @pytest.mark.anyio
-async def test_librarian_allows_one_repair_per_independent_batch():
-    class RepairEachBatch:
+async def test_librarian_allows_only_one_repair_across_all_batches():
+    class RepairThenSecondBatchInvalid:
         config = type("Config", (), {"model": "bounded-repair"})()
 
         def __init__(self):
@@ -1104,28 +1104,89 @@ async def test_librarian_allows_one_repair_per_independent_batch():
                 ]
             }
 
-    model = RepairEachBatch()
+    model = RepairThenSecondBatchInvalid()
     tracker, token = activate_model_call_budget(20)
     try:
-        refined = await refine_ranked_articles_with_model(
-            [_article(f"Story {index}") for index in range(8)],
-            model_client=model,
-            model_max_items=8,
-            batch_size=2,
-            required_inference=True,
-        )
+        with pytest.raises(RequiredInferenceError) as error:
+            await refine_ranked_articles_with_model(
+                [_article(f"Story {index}") for index in range(8)],
+                model_client=model,
+                model_max_items=8,
+                batch_size=2,
+                required_inference=True,
+            )
     finally:
         reset_model_call_budget(token)
 
-    assert model.calls == 8
-    assert len(refined) == 8
-    assert all(item.enrichment_source == "model" for item in refined)
-    assert tracker.current_model_calls == 8
-    assert tracker.stage_model_calls["librarian"] == 8
+    assert model.calls == 3
+    assert error.value.stage == "librarian"
+    assert error.value.code == "invalid_response"
+    assert error.value.attempts == 1
+    assert tracker.current_model_calls == 3
+    assert tracker.stage_model_calls["librarian"] == 3
     assert tracker.stage_planned_model_calls["librarian"] == 4
-    assert tracker.stage_model_call_limits["librarian"] == 8
-    assert tracker.stage_model_repair_limits["librarian"] == 4
-    assert tracker.stage_model_repair_claims["librarian"] == 4
+    assert tracker.stage_model_call_limits["librarian"] == 5
+    assert tracker.stage_model_repair_limits["librarian"] == 1
+    assert tracker.stage_model_repair_claims["librarian"] == 1
+
+
+@pytest.mark.anyio
+async def test_repeated_librarian_stage_shares_one_repair_allowance():
+    class RepairThenRetryInvalid:
+        config = type("Config", (), {"model": "shared-repair"})()
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete_json(self, *, prompt, **_kwargs):
+            consume_model_call(stage="librarian")
+            self.calls += 1
+            if self.calls in {1, 3}:
+                return {"items": []}
+            request = json.loads(prompt)
+            return {
+                "items": [
+                    {
+                        "id": item["id"],
+                        "title": f"Clean {item['id']}",
+                        "summary": "Complete summary.",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                    for item in request["items"]
+                ]
+            }
+
+    model = RepairThenRetryInvalid()
+    tracker, token = activate_model_call_budget(20)
+    try:
+        first = await refine_ranked_articles_with_model(
+            [_article("Initial first"), _article("Initial second")],
+            model_client=model,
+            model_max_items=2,
+            batch_size=2,
+            required_inference=True,
+        )
+        with pytest.raises(RequiredInferenceError) as error:
+            await refine_ranked_articles_with_model(
+                [_article("Retry first"), _article("Retry second")],
+                model_client=model,
+                model_max_items=2,
+                batch_size=2,
+                required_inference=True,
+            )
+    finally:
+        reset_model_call_budget(token)
+
+    assert len(first) == 2
+    assert model.calls == 3
+    assert error.value.stage == "librarian"
+    assert error.value.code == "invalid_response"
+    assert error.value.attempts == 1
+    assert tracker.stage_planned_model_calls["librarian"] == 2
+    assert tracker.stage_model_call_limits["librarian"] == 3
+    assert tracker.stage_model_repair_limits["librarian"] == 1
+    assert tracker.stage_model_repair_claims["librarian"] == 1
 
 
 @pytest.mark.anyio
@@ -1163,14 +1224,81 @@ async def test_librarian_preflights_batches_repair_and_downstream_calls():
 
     assert tracker.current_model_calls == 4
     assert tracker.stage_planned_model_calls["librarian"] == 4
-    assert tracker.stage_model_call_limits["librarian"] == 8
-    assert tracker.stage_model_repair_limits["librarian"] == 4
+    assert tracker.stage_model_call_limits["librarian"] == 5
+    assert tracker.stage_model_repair_limits["librarian"] == 1
     assert tracker.stage_model_repair_claims.get("librarian", 0) == 0
     assert tracker.stage_model_call_reservations == {
         "source_audit": 3,
         "editorial": 2,
         "critic": 2,
     }
+
+
+@pytest.mark.anyio
+async def test_librarian_source_retry_preflight_fits_aggregate_budget():
+    class BudgetedValidModel:
+        config = type("Config", (), {"model": "retry-budget-model"})()
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete_json(self, *, prompt, **_kwargs):
+            consume_model_call(stage="librarian")
+            self.calls += 1
+            request = json.loads(prompt)
+            return {
+                "items": [
+                    {
+                        "id": item["id"],
+                        "title": f"Clean {item['id']}",
+                        "summary": "Complete summary.",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                    for item in request["items"]
+                ]
+            }
+
+    model = BudgetedValidModel()
+    tracker, token = activate_model_call_budget(20)
+    try:
+        await refine_ranked_articles_with_model(
+            [_article(f"Initial story {index}") for index in range(6)],
+            model_client=model,
+            model_max_items=6,
+            batch_size=2,
+            required_inference=True,
+        )
+        consume_model_call(stage="source_audit")
+        consume_model_call(stage="source_audit")
+        consume_model_call(stage="editorial")
+        consume_model_call(stage="critic")
+        assert tracker.current_model_calls == 7
+
+        retried = await refine_ranked_articles_with_model(
+            [_article(f"Retry story {index}") for index in range(8)],
+            model_client=model,
+            model_max_items=8,
+            batch_size=2,
+            required_inference=True,
+        )
+    finally:
+        reset_model_call_budget(token)
+
+    assert len(retried) == 8
+    assert model.calls == 7
+    assert tracker.current_model_calls == 11
+    assert tracker.stage_planned_model_calls["librarian"] == 7
+    assert tracker.stage_model_call_limits["librarian"] == 8
+    assert tracker.stage_model_repair_limits["librarian"] == 1
+    assert tracker.stage_model_repair_claims.get("librarian", 0) == 0
+    conservative_worst_case = (
+        tracker.current_model_calls
+        + tracker.stage_model_repair_limits["librarian"]
+        + sum(tracker.stage_model_call_reservations.values())
+    )
+    assert conservative_worst_case == 19
+    assert conservative_worst_case <= tracker.max_model_calls
 
 
 @pytest.mark.anyio
@@ -1186,7 +1314,7 @@ async def test_librarian_fails_aggregate_preflight_before_model_calls():
             raise AssertionError("aggregate preflight must run before inference")
 
     model = NeverCalledModel()
-    tracker, token = activate_model_call_budget(14)
+    tracker, token = activate_model_call_budget(11)
     try:
         with pytest.raises(RequiredInferenceError) as error:
             await refine_ranked_articles_with_model(
