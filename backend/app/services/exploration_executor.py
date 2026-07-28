@@ -72,17 +72,26 @@ async def execute_v2_source_retry(
     retry_discovery: RetryDiscovery,
     budget_tracker: PipelineBudgetTracker,
     starved_sources: tuple[str, ...] | None = None,
+    total_target_met: bool = False,
 ) -> V2DiscoveryExecution:
     """Retry only starved required/preferred lanes and preserve other artifacts."""
     priorities = classify_source_lanes(profile, source_selection)
-    floors = {
-        source: brief_settings.source_min_items(
-            source,
-            profile.content_limits,
-        )
-        for source, enabled in source_selection.items()
-        if enabled
-    }
+    raw_limits = (
+        profile.content_limits
+        if isinstance(profile.content_limits, dict)
+        else {}
+    )
+    raw_floors = raw_limits.get("min_items")
+    raw_floors = raw_floors if isinstance(raw_floors, dict) else {}
+    floors: dict[str, int] = {}
+    for source, enabled in source_selection.items():
+        if not enabled:
+            continue
+        try:
+            floor = int(raw_floors.get(source, 0))
+        except (TypeError, ValueError):
+            floor = 0
+        floors[source] = max(0, floor)
     statuses = {
         status.name: (status.status, int(status.candidate_count))
         for status in initial.statuses
@@ -91,7 +100,7 @@ async def execute_v2_source_retry(
         forced = set(starved_sources)
         statuses = {
             source: (
-                ("completed", 0)
+                ("starved", 0)
                 if source in forced
                 else status
             )
@@ -103,6 +112,7 @@ async def execute_v2_source_retry(
         source_statuses=statuses,
         source_floors=floors,
         budget_stop_reason=budget_stop,
+        total_target_met=total_target_met,
     )
     cache = SourceArtifactCache()
     for source in priorities:
@@ -136,6 +146,7 @@ async def execute_v2_source_retry(
         },
         "source_floors": floors,
         "retry_scope": "none",
+        "full_pipeline_retries": 0,
         "retried_sources": [],
         "reused_sources": sorted(
             source
@@ -143,12 +154,17 @@ async def execute_v2_source_retry(
             if count > 0
         ),
         "skipped_optional_sources": list(plan.skipped_optional_sources),
+        "retry_eligibility": [
+            dict(item)
+            for item in plan.retry_eligibility
+        ],
         "deferred_for_budget": list(deferred_for_budget),
         "artifact_fingerprints": cache.reuse_evidence(priorities),
         "initial_candidate_count": len(initial.candidates),
         "retry_candidate_count": 0,
         "measured_gain": 0,
         "stop_reason": plan.stop_reason,
+        "reuse_not_applicable": True,
         "artifact_reuse": {
             "discovery": "successful source artifacts retained",
             "fetch": "executed once after source retry",
@@ -227,8 +243,16 @@ async def execute_v2_source_retry(
     base_evidence.update(
         {
             "retry_scope": "source_only",
+            "full_pipeline_retries": 0,
             "retried_sources": list(retry_sources),
             "reused_sources": reused_sources,
+            "attempt_two_source_scope": {
+                "enabled_sources": list(retry_sources),
+                "excluded_reused_sources": reused_sources,
+                "disjoint_from_reused_sources": set(retry_sources).isdisjoint(
+                    reused_sources
+                ),
+            },
             "reused_artifacts": {
                 "discovery": discovery_reuse,
             },
@@ -236,6 +260,7 @@ async def execute_v2_source_retry(
                 "discovery": verified_discovery_count,
             },
             "source_artifact_reuse_observed": source_artifact_reuse_observed,
+            "reuse_not_applicable": not reused_sources,
             "retry_candidate_count": after,
             "merged_candidate_count": len(merged.candidates),
             "measured_gain": gain,

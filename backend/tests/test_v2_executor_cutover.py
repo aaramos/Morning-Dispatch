@@ -231,6 +231,24 @@ def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(
     assert executor["retry_scope"] == "source_only"
     assert executor["retried_sources"] == ["reddit"]
     assert executor["reused_sources"] == ["web_search"]
+    assert executor["retry_eligibility"] == [
+        {
+            "source": "reddit",
+            "lane_priority": "required",
+            "required_floor": 1,
+            "measured_count": 0,
+            "status": "starved",
+            "trigger": "required_floor_unsatisfied",
+            "eligible": True,
+            "reason_code": "required_floor_unsatisfied",
+        }
+    ]
+    assert executor["attempt_two_source_scope"] == {
+        "enabled_sources": ["reddit"],
+        "excluded_reused_sources": ["web_search"],
+        "disjoint_from_reused_sources": True,
+    }
+    assert executor["full_pipeline_retries"] == 0
     assert executor["measured_gain"] == 1
     assert executor["reused_artifact_counts"] == {
         "discovery": 1,
@@ -498,12 +516,19 @@ def test_executor_skips_optional_starvation_and_stops_after_no_gain() -> None:
             initial=initial,
             retry_discovery=must_not_retry,
             budget_tracker=PipelineBudgetTracker(max_probe_rounds=3),
+            starved_sources=("reddit",),
+            total_target_met=True,
         )
     )
 
     assert retry_calls == 0
-    assert optional_result.evidence["stop_reason"] == "optional_source_starvation"
+    assert (
+        optional_result.evidence["stop_reason"]
+        == "target_met_non_required_lane"
+    )
     assert optional_result.evidence["skipped_optional_sources"] == ["reddit"]
+    assert optional_result.evidence["retry_eligibility"][0]["eligible"] is False
+    assert optional_result.evidence["reuse_not_applicable"] is True
 
     preferred_profile = replace(
         optional_profile,
@@ -531,6 +556,8 @@ def test_executor_skips_optional_starvation_and_stops_after_no_gain() -> None:
             initial=preferred_initial,
             retry_discovery=empty_retry,
             budget_tracker=PipelineBudgetTracker(max_probe_rounds=3),
+            starved_sources=("reddit",),
+            total_target_met=False,
         )
     )
 
@@ -539,6 +566,12 @@ def test_executor_skips_optional_starvation_and_stops_after_no_gain() -> None:
     assert no_gain.discovery.candidates[0] is web
     assert no_gain.evidence["reused_artifact_counts"] == {"discovery": 1}
     assert no_gain.evidence["source_artifact_reuse_observed"] is True
+    assert no_gain.evidence["full_pipeline_retries"] == 0
+    assert no_gain.evidence["attempt_two_source_scope"] == {
+        "enabled_sources": ["reddit"],
+        "excluded_reused_sources": ["web_search"],
+        "disjoint_from_reused_sources": True,
+    }
     assert no_gain.evidence["reused_artifacts"]["discovery"][0][
         "byte_for_byte"
     ] is True
@@ -589,3 +622,65 @@ def test_executor_does_not_retry_after_aggregate_budget_exhaustion() -> None:
 
     assert result.evidence["retry_scope"] == "none"
     assert result.evidence["stop_reason"] == "query_budget_exhausted"
+
+
+def test_executed_retry_without_reusable_lane_is_explicitly_not_applicable() -> None:
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "no-reusable-lane",
+            "statement": "Acme safety",
+            "scope": "Acme safety",
+            "source_selection": {
+                "gmail": False,
+                "podcasts": False,
+                "web_search": False,
+                "reddit": True,
+            },
+        }
+    )
+    initial = DiscoveryResult(
+        profile=profile,
+        candidates=(),
+        statuses=(
+            AdapterStatus(
+                name="reddit",
+                status="partial",
+                candidate_count=0,
+            ),
+        ),
+    )
+
+    async def successful_retry(_sources):
+        return DiscoveryResult(
+            profile=profile,
+            candidates=(_candidate("reddit", 1),),
+            statuses=(
+                AdapterStatus(
+                    name="reddit",
+                    status="completed",
+                    candidate_count=1,
+                ),
+            ),
+        )
+
+    result = asyncio.run(
+        execute_v2_source_retry(
+            profile=profile,
+            source_selection=profile.source_selection,
+            initial=initial,
+            retry_discovery=successful_retry,
+            budget_tracker=PipelineBudgetTracker(max_probe_rounds=3),
+            starved_sources=("reddit",),
+            total_target_met=False,
+        )
+    )
+
+    assert result.evidence["retry_scope"] == "source_only"
+    assert result.evidence["reuse_not_applicable"] is True
+    assert result.evidence["reused_sources"] == []
+    assert result.evidence["reused_artifacts"] == {"discovery": []}
+    assert result.evidence["attempt_two_source_scope"] == {
+        "enabled_sources": ["reddit"],
+        "excluded_reused_sources": [],
+        "disjoint_from_reused_sources": True,
+    }

@@ -977,6 +977,7 @@ async def _run_exploration(
                     pipeline_budget=pipeline_budget,
                     lookback_hours=lookback_hours,
                     threshold=threshold,
+                    total_target_met=included_count >= target_yield,
                 )
                 included_count = sum(
                     1
@@ -1965,6 +1966,7 @@ async def _run_v2_source_only_retry_pipeline(
     pipeline_budget: PipelineBudgetTracker,
     lookback_hours: int | None,
     threshold: float,
+    total_target_met: bool,
 ) -> tuple[
     DiscoveryResult,
     TopicProfile,
@@ -2004,6 +2006,7 @@ async def _run_v2_source_only_retry_pipeline(
         retry_discovery=retry_discovery,
         budget_tracker=pipeline_budget,
         starved_sources=tuple(starved_sources),
+        total_target_met=total_target_met,
     )
     discovery = execution.discovery
     _synchronize_query_budget(pipeline_budget, exploration_id)

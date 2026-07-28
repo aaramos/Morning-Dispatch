@@ -26,6 +26,7 @@ class SourceRetryPlan:
     lanes: tuple[SourceLane, ...]
     retry_sources: tuple[str, ...]
     skipped_optional_sources: tuple[str, ...]
+    retry_eligibility: tuple[dict[str, Any], ...]
     stop_reason: str | None = None
 
 
@@ -104,6 +105,7 @@ def plan_source_only_retry(
     source_statuses: Dict[str, tuple[str, int]],
     source_floors: Dict[str, int] | None = None,
     budget_stop_reason: str | None = None,
+    total_target_met: bool = False,
 ) -> SourceRetryPlan:
     """Classify retryable lanes without turning optional starvation into work."""
     floors = source_floors or {}
@@ -117,43 +119,88 @@ def plan_source_only_retry(
     )
     optional: list[str] = []
     retryable: list[str] = []
+    retry_eligibility: list[dict[str, Any]] = []
     for lane in lanes:
         status, measured_count = source_statuses.get(
             lane.source,
             ("missing", 0),
         )
-        starved = status in {"missing", "failed", "timed_out", "skipped"} or (
-            measured_count < lane.minimum_items
-        )
+        status_starved = status in {
+            "missing",
+            "failed",
+            "timed_out",
+            "skipped",
+            "starved",
+        }
+        floor_unsatisfied = measured_count < lane.minimum_items
+        starved = status_starved or floor_unsatisfied
         if not starved:
             continue
-        if lane.priority == "optional":
-            optional.append(lane.source)
+        required = lane.priority == "required" or lane.minimum_items > 0
+        eligible = required or not total_target_met
+        if floor_unsatisfied and lane.minimum_items > 0:
+            trigger = "required_floor_unsatisfied"
+            reason_code = "required_floor_unsatisfied"
+        elif required:
+            trigger = "required_lane_starved"
+            reason_code = "required_lane_unsatisfied"
+        elif not total_target_met:
+            trigger = "total_target_unmet"
+            reason_code = "total_target_unmet"
         else:
-            retryable.append(lane.source)
+            trigger = "source_starvation"
+            reason_code = "target_met_non_required_lane"
+        retry_eligibility.append(
+            {
+                "source": lane.source,
+                "lane_priority": lane.priority,
+                "required_floor": lane.minimum_items,
+                "measured_count": measured_count,
+                "status": status,
+                "trigger": trigger,
+                "eligible": eligible,
+                "reason_code": reason_code,
+            }
+        )
+        if not eligible:
+            if lane.priority == "optional":
+                optional.append(lane.source)
+            continue
+        retryable.append(lane.source)
     if budget_stop_reason:
+        retry_eligibility = [
+            {
+                **item,
+                "eligible": False,
+                "reason_code": "retry_budget_exhausted",
+            }
+            for item in retry_eligibility
+        ]
         return SourceRetryPlan(
             lanes=lanes,
             retry_sources=(),
             skipped_optional_sources=tuple(optional),
+            retry_eligibility=tuple(retry_eligibility),
             stop_reason=budget_stop_reason,
         )
     if not retryable:
         reason = (
-            "optional_source_starvation"
-            if optional
+            "target_met_non_required_lane"
+            if retry_eligibility
             else "no_retry_required"
         )
         return SourceRetryPlan(
             lanes=lanes,
             retry_sources=(),
             skipped_optional_sources=tuple(optional),
+            retry_eligibility=tuple(retry_eligibility),
             stop_reason=reason,
         )
     return SourceRetryPlan(
         lanes=lanes,
         retry_sources=tuple(retryable),
         skipped_optional_sources=tuple(optional),
+        retry_eligibility=tuple(retry_eligibility),
     )
 
 
