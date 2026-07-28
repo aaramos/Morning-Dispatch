@@ -58,6 +58,7 @@ def _exploration(
     statement: str = "Agent infrastructure",
     execution_kind: str = "production",
     status: str = "running",
+    research_version: int = 1,
 ) -> dict:
     topic = _topic(statement)
     return database.create_exploration(
@@ -66,6 +67,7 @@ def _exploration(
         source_selection={"web_search": True},
         status=status,
         execution_kind=execution_kind,
+        research_version=research_version,
     )
 
 
@@ -150,6 +152,90 @@ def test_reconnectable_session_and_build_events_are_bounded() -> None:
         "build_status",
     ]
     assert max(len(frame.encode()) for frame in build_stream.text.split("\n\n") if frame) < 10_000
+
+
+def test_failed_v2_build_events_replay_safe_versioned_blocker() -> None:
+    exploration = _exploration(research_version=2)
+    database.update_exploration_progress(
+        exploration["exploration_id"],
+        progress={
+            "pipeline": {"done": "failed"},
+            "agentic_inference": {
+                "status": "blocked",
+                "semantic_fallback_count": 0,
+            },
+            "agentic_blocker": {
+                "status": "blocked",
+                "stage": "librarian",
+                "code": "invalid_response",
+                "model_status": "schema_error token=super-secret-value",
+                "attempts": True,
+                "safe_to_retry": True,
+                "semantic_fallback_used": True,
+                "raw_error": "sk-secret-should-never-stream",
+            },
+            "error": "sk-secret-should-never-stream",
+        },
+    )
+    database.update_exploration_status(
+        exploration["exploration_id"],
+        status="failed",
+    )
+
+    client = TestClient(create_app(), client=("127.0.0.1", 50000))
+    replay = client.get(
+        f"/api/research/explorations/{exploration['exploration_id']}/events"
+    )
+    stream = client.get(
+        f"/api/research/explorations/{exploration['exploration_id']}/events/stream"
+    )
+
+    assert replay.status_code == 200
+    assert replay.json()["research_version"] == 2
+    assert replay.json()["agentic_blocker"]["code"] == "invalid_response"
+    assert replay.json()["items"]
+    for item in replay.json()["items"]:
+        assert item["research_version"] == 2
+        assert item["agentic_blocker"] == {
+            "status": "blocked",
+            "stage": "librarian",
+            "code": "invalid_response",
+            "model_status": "model_error",
+            "attempts": 1,
+            "safe_to_retry": True,
+            "semantic_fallback_used": False,
+        }
+    frames = [
+        json.loads(line.removeprefix("data: "))
+        for line in stream.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert frames
+    assert all(frame["research_version"] == 2 for frame in frames)
+    assert all(frame["agentic_blocker"]["stage"] == "librarian" for frame in frames)
+    assert "sk-secret-should-never-stream" not in stream.text
+
+    last_cursor = replay.json()["meta"]["next_cursor"]
+    reconnected = client.get(
+        f"/api/research/explorations/{exploration['exploration_id']}/events/stream",
+        headers={"Last-Event-ID": str(last_cursor)},
+    )
+    reconnect_frames = [
+        json.loads(line.removeprefix("data: "))
+        for line in reconnected.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert reconnect_frames == [
+        {
+            "cursor": last_cursor,
+            "event_id": f"{exploration['exploration_id']}:{last_cursor}:blocker",
+            "event": "exploration_failed",
+            "summary": "V2 build paused at a required AI step.",
+            "status": "failed",
+            "research_version": 2,
+            "agentic_blocker": replay.json()["agentic_blocker"],
+        }
+    ]
 
 
 def test_evaluation_inspection_and_shadow_exclusion() -> None:

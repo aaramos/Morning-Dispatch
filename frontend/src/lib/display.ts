@@ -59,6 +59,13 @@ export function progressDetail(exploration: Exploration): string {
   if (exploration.status === "queued") {
     return exploration.progress.queue?.message ?? "Queued behind another brief. It will start automatically.";
   }
+  if (
+    exploration.status === "failed"
+    && exploration.research_version === 2
+    && exploration.progress.agentic_blocker?.status === "blocked"
+  ) {
+    return "A required V2 AI step could not complete. You can retry the same V2 build.";
+  }
   if (exploration.status === "failed") return exploration.progress.error ?? "The build stopped before the brief was ready.";
   if (isModelDegraded(exploration)) return modelDegradedMessage(exploration);
   if (exploration.progress.source_audit?.message) return exploration.progress.source_audit.message;

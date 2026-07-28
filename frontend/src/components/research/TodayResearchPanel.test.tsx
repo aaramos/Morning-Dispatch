@@ -8,6 +8,7 @@ const runningExploration: Exploration = {
   exploration_id: "exploration-1",
   topic_id: "topic-1",
   mode: "show_now",
+  research_version: 2,
   source_selection: { web_search: true },
   progress: {
     pipeline: { discovery: "done", editorial: "running" },

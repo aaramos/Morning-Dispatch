@@ -145,6 +145,7 @@ export type ChatMessage = { role: "assistant" | "user"; content: string };
 export type ConfirmedProfilePayload = {
   topic_id?: string;
   refinement_session_id?: string;
+  research_version: 1 | 2;
   statement: string;
   scope: string;
   depth: ConfirmationDraft["depth"];
@@ -181,10 +182,21 @@ export type ExplorationIssue = {
   item_url?: string;
 };
 
+export type AgenticBuildBlocker = {
+  status: "blocked";
+  stage: "librarian" | "source_audit" | "editorial" | "critic" | "unknown";
+  code: string;
+  attempts: number;
+  model_status?: string;
+  safe_to_retry?: boolean;
+  semantic_fallback_used?: false;
+};
+
 export type Exploration = {
   exploration_id: string;
   topic_id: string;
   mode: "show_now" | "scheduled";
+  research_version: 1 | 2;
   source_selection: Record<string, boolean>;
   progress: {
     pipeline?: Record<string, string>;
@@ -204,6 +216,11 @@ export type Exploration = {
       model_success_count?: number;
       model_failure_count?: number;
       included_article_count?: number;
+    };
+    agentic_blocker?: AgenticBuildBlocker;
+    agentic_inference?: {
+      status?: "required" | "running" | "complete" | "blocked";
+      semantic_fallback_count?: number;
     };
     brief?: {
       title: string;

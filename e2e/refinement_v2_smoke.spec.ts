@@ -4,6 +4,7 @@ const exploration = {
   exploration_id: "e2e-agentic-exploration",
   topic_id: "e2e-agentic-topic",
   mode: "show_now",
+  research_version: 2,
   source_selection: { web_search: true },
   progress: {
     pipeline: { discovery: "done", done: "done" },
@@ -84,6 +85,7 @@ test("uses the canonical V2 interview facade and triggers the normal build UI", 
   await page.getByRole("button", { name: "Submit Answer" }).click();
   await expect.poll(() => buildPayload).not.toBeNull();
   expect(String(buildPayload?.refinement_session_id || "")).not.toEqual("");
+  expect(buildPayload?.research_version).toBe(2);
   expect(buildPayload?.scope).toBe("Production-grade agent framework reliability");
   expect(buildPayload?.must_have_terms).toEqual(["evaluation harnesses"]);
   await expect(page).toHaveURL(/e2e-agentic-exploration\/brief\/html/);
@@ -214,6 +216,149 @@ test("starts a clear V2 request without rendering an interview question", async 
   await expect(page.getByText(/answer will materially change/i)).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Submit Answer" })).toHaveCount(0);
   expect(buildPayload?.refinement_session_id).toBe("clear-session");
+  expect(buildPayload?.research_version).toBe(2);
+});
+
+test("keeps V2 selected and retries a failed build as V2", async ({ page }) => {
+  const profile = {
+    statement: "Reliability failures in production AI agents",
+    scope: "Reliability failures in production AI agents",
+    source_selection: { web_search: true },
+  };
+  const failedExploration = {
+    ...exploration,
+    exploration_id: "failed-v2-exploration",
+    topic_id: "failed-v2-topic",
+    status: "failed",
+    brief_ref: null,
+    progress: {
+      pipeline: { done: "failed" },
+      agentic_inference: {
+        status: "blocked",
+        semantic_fallback_count: 0,
+      },
+      agentic_blocker: {
+        status: "blocked",
+        stage: "librarian",
+        code: "invalid_response",
+        model_status: "schema_error",
+        attempts: 2,
+        safe_to_retry: true,
+        semantic_fallback_used: false,
+      },
+      error: "raw provider failure details",
+    },
+  };
+  let rebuildPayload: Record<string, unknown> | null = null;
+
+  await page.route("**/api/explore/refinement-sessions/stream", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: [
+        {
+          event: "session_started",
+          session_id: "failed-v2-session",
+          research_version: 2,
+          statement: profile.statement,
+          status: "active",
+          profile,
+        },
+        {
+          event: "build_started",
+          session_id: "failed-v2-session",
+          research_version: 2,
+          action_kind: "start_build",
+          summary: "Ready to build.",
+          profile,
+        },
+        {
+          event: "done",
+          session_id: "failed-v2-session",
+          research_version: 2,
+          status: "ready",
+          profile,
+        },
+      ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+    });
+  });
+  await page.route("**/api/explore/topic-profiles/build", async (route) => {
+    await route.fulfill({
+      status: 202,
+      contentType: "application/json",
+      body: JSON.stringify({
+        topic_profile: {
+          topic_id: failedExploration.topic_id,
+          statement: profile.statement,
+          profile,
+          schedule: null,
+          created_at: "2026-07-28T12:00:00Z",
+          updated_at: "2026-07-28T12:00:00Z",
+        },
+        exploration: {
+          ...failedExploration,
+          status: "queued",
+          progress: { queue: { status: "queued" } },
+        },
+      }),
+    });
+  });
+  await page.route(
+    "**/api/explore/explorations/failed-v2-exploration/rebuild",
+    async (route) => {
+      rebuildPayload = route.request().postDataJSON() as Record<string, unknown>;
+      await route.fulfill({
+        status: 202,
+        contentType: "application/json",
+        body: JSON.stringify({
+          exploration: {
+            ...failedExploration,
+            status: "queued",
+            progress: { queue: { status: "queued" } },
+          },
+        }),
+      });
+    },
+  );
+  await page.route(
+    "**/api/explore/explorations/failed-v2-exploration",
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(failedExploration),
+      });
+    },
+  );
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /V2 Preview/i }).click();
+  await expect(page.getByRole("button", { name: "🌐 Web" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByPlaceholder("Describe what you're interested in?").fill(
+    profile.statement,
+  );
+  await page.getByRole("button", { name: "Submit" }).click();
+
+  const blocker = page.getByRole("alert").filter({ hasText: "V2 build paused" });
+  await expect(blocker).toContainText(
+    "Librarian could not complete the required AI step after 2 attempts.",
+  );
+  await expect(blocker).not.toContainText("raw provider failure details");
+  await expect(page.getByRole("button", { name: /V2 Preview/i })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByRole("button", { name: /V1 Stable/i })).toHaveAttribute(
+    "aria-pressed",
+    "false",
+  );
+
+  await blocker.getByRole("button", { name: "Retry V2" }).click();
+  await expect.poll(() => rebuildPayload).not.toBeNull();
+  expect(rebuildPayload?.research_version).toBe(2);
 });
 
 test("persists an explicit V2 choice while the deployment default remains V1", async ({ page }) => {

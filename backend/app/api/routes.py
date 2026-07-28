@@ -139,6 +139,7 @@ class ExplorationCreate(BaseModel):
 class ExplorationRebuildCreate(ExplorationCreate):
     topic_profile: TopicProfileCreate | None = None
     refinement_session_id: str | None = None
+    research_version: Literal[1, 2] | None = None
 
 
 class TopicProfileBuildCreate(TopicProfileCreate):
@@ -146,6 +147,7 @@ class TopicProfileBuildCreate(TopicProfileCreate):
     candidate_limit: int = Field(default=150, ge=1, le=brief_settings.MAX_CANDIDATE_BUDGET)
     lookback_hours: int | None = Field(default=None, ge=1, le=brief_settings.MAX_LOOKBACK_HOURS)
     refinement_session_id: str | None = None
+    research_version: Literal[1, 2] | None = None
 
 
 class ExploreEmailCreate(BaseModel):
@@ -563,12 +565,28 @@ async def create_topic_profile_and_queue_build(payload: TopicProfileBuildCreate)
     candidate_limit = data.pop("candidate_limit")
     lookback_hours = data.pop("lookback_hours")
     refinement_session_id = data.pop("refinement_session_id", None)
+    requested_version = data.pop("research_version", None)
     session_version = _refinement_session_version(refinement_session_id)
     if refinement_session_id and session_version is None:
         raise HTTPException(
             status_code=400,
             detail="The refinement session is missing or expired; start a new refinement before building.",
         )
+    if (
+        requested_version is not None
+        and session_version is not None
+        and requested_version != session_version
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The requested research version does not match the refinement session.",
+        )
+    if requested_version == 2 and session_version is None:
+        raise HTTPException(
+            status_code=400,
+            detail="A valid V2 refinement session is required before building.",
+        )
+    research_version = session_version or requested_version
     if lookback_hours is not None:
         data["lookback_hours"] = lookback_hours
     try:
@@ -581,7 +599,7 @@ async def create_topic_profile_and_queue_build(payload: TopicProfileBuildCreate)
         source_selection=payload.source_selection,
         candidate_limit=candidate_limit,
         lookback_hours=lookback_hours,
-        research_version=session_version,
+        research_version=research_version,
     )
     if exploration is None:
         raise HTTPException(status_code=404, detail="Topic profile not found")
@@ -923,14 +941,39 @@ def get_exploration_report(exploration_id: str) -> list[dict[str, Any]]:
 
 @router.post("/explore/explorations/{exploration_id}/rebuild", status_code=202)
 async def rebuild_exploration(exploration_id: str, payload: ExplorationRebuildCreate) -> dict[str, Any]:
+    existing = database.get_exploration(exploration_id)
+    existing_version = (
+        int(existing.get("research_version") or 1)
+        if existing is not None
+        else None
+    )
     session_version = _refinement_session_version(payload.refinement_session_id)
     if payload.refinement_session_id and session_version is None:
         raise HTTPException(
             status_code=400,
             detail="The refinement session is missing or expired; start a new refinement before rebuilding.",
         )
+    requested_version = payload.research_version
+    if (
+        requested_version is not None
+        and session_version is not None
+        and requested_version != session_version
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The requested research version does not match the refinement session.",
+        )
+    pinned_version = session_version or requested_version or existing_version
+    if (
+        existing_version is not None
+        and pinned_version is not None
+        and pinned_version != existing_version
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="A rebuild must preserve the exploration research version.",
+        )
     if payload.topic_profile is not None:
-        existing = database.get_exploration(exploration_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Exploration not found")
         profile_data = payload.topic_profile.model_dump()
@@ -946,7 +989,7 @@ async def rebuild_exploration(exploration_id: str, payload: ExplorationRebuildCr
         source_selection=payload.topic_profile.source_selection if payload.topic_profile is not None else payload.source_selection,
         candidate_limit=payload.candidate_limit,
         lookback_hours=payload.lookback_hours,
-        research_version=session_version,
+        research_version=existing_version or pinned_version,
     )
     if result is None:
         raise HTTPException(status_code=404, detail="Exploration not found")

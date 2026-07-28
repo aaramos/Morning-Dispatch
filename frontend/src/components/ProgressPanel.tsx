@@ -6,6 +6,7 @@ export function ProgressPanel(props: {
   exploration: Exploration;
   sourceSelection: Record<string, boolean>;
   onStop?: () => void;
+  onRetryV2?: () => void;
   stopping?: boolean;
 }) {
   const pipeline = Object.entries(props.exploration.progress.pipeline ?? {});
@@ -15,6 +16,16 @@ export function ProgressPanel(props: {
   const queuedMessage = props.exploration.status === "queued"
     ? props.exploration.progress.queue?.message ?? "Waiting for the current brief build to finish."
     : null;
+  const blocker = (
+    props.exploration.research_version === 2
+    && props.exploration.status === "failed"
+    && props.exploration.progress.agentic_blocker?.status === "blocked"
+  )
+    ? props.exploration.progress.agentic_blocker
+    : null;
+  const blockerStage = blocker
+    ? formatStage(blocker.stage)
+    : "";
   return (
     <section className="progress-panel">
       <div className="progress-heading">
@@ -39,6 +50,23 @@ export function ProgressPanel(props: {
         </div>
       </div>
       <p className="queue-note">{progressDetail(props.exploration)}</p>
+      {blocker ? (
+        <div className="issue-note strong" role="alert">
+          <strong>V2 build paused</strong>
+          <p>
+            {blockerStage} could not complete the required AI step
+            {blocker.attempts > 0 ? ` after ${blocker.attempts} attempt${blocker.attempts === 1 ? "" : "s"}` : ""}.
+          </p>
+          <button
+            type="button"
+            className="secondary-action compact-action"
+            onClick={props.onRetryV2}
+            disabled={!props.onRetryV2 || props.stopping}
+          >
+            Retry V2
+          </button>
+        </div>
+      ) : null}
       <p className="section-kicker">{sourcePlan(props.sourceSelection)}</p>
       {queuedMessage ? <p className="queue-note">{queuedMessage}</p> : null}
       <div className="pipeline-row">

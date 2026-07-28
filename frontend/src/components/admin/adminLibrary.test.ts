@@ -13,6 +13,7 @@ function exploration(
     exploration_id,
     topic_id: "topic-1",
     mode: "show_now",
+    research_version: 1,
     source_selection: { web_search: true },
     progress: { queue: { status } },
     status,

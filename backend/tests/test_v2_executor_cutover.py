@@ -3,8 +3,13 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.agents.inference_contract import RequiredInferenceError
 from backend.agents.digestor.base import NormalizedPayload
 from backend.agents.discovery.runner import DiscoveryRunner
 from backend.agents.discovery.types import (
@@ -19,6 +24,7 @@ from backend.agents.librarian.enrichment import (
 )
 from backend.app.core.config import get_settings
 from backend.app.db import database
+from backend.app.main import create_app
 from backend.app.services import explore
 from backend.app.services.exploration_executor import execute_v2_source_retry
 from backend.app.services.pipeline_budget import PipelineBudgetTracker
@@ -72,6 +78,154 @@ def _article(payload: NormalizedPayload, *, title: str | None = None) -> Article
         tier="main",
         link_score=0.9,
     )
+
+
+def test_invalid_librarian_output_fails_v2_without_brief_and_surfaces_blocker(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    topic = database.upsert_topic_profile(
+        {
+            "statement": "Track Acme agent safety evidence",
+            "scope": "Acme agent safety evidence",
+            "source_selection": {"web_search": True},
+            "content_limits": {"target_items": 1},
+        }
+    )
+    candidate = _candidate("web_search", 1)
+    candidate_article = replace(
+        _article(candidate.payload),
+        text=(
+            "Acme published production agent safety evidence with detailed "
+            "reliability evaluations, incident measurements, deployment controls, "
+            "and independent benchmark methodology for engineering teams."
+        ),
+    )
+
+    class InvalidLibrarianClient:
+        config = SimpleNamespace(
+            model="invalid-librarian",
+            provider="test",
+            route_name="test-invalid-librarian",
+        )
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            return {"items": []}
+
+    invalid_client = InvalidLibrarianClient()
+
+    async def fake_discovery(self, profile, **_kwargs):
+        del self
+        return DiscoveryResult(
+            profile=profile,
+            candidates=(candidate,),
+            statuses=(
+                AdapterStatus(
+                    name="web_search",
+                    status="completed",
+                    candidate_count=1,
+                ),
+            ),
+        )
+
+    async def fake_fetch(_payloads, **_kwargs):
+        return [candidate_article]
+
+    async def fake_dates(_profile, results, **kwargs):
+        assert kwargs["required_inference"] is True
+        return results, {}
+
+    def fake_model_route(agent_name, **_kwargs):
+        return SimpleNamespace(
+            client=invalid_client if agent_name == "librarian" else None
+        )
+
+    monkeypatch.setattr(DiscoveryRunner, "run", fake_discovery)
+    monkeypatch.setattr(explore, "fetch_articles_for_payloads", fake_fetch)
+    monkeypatch.setattr(
+        explore,
+        "_adjudicate_dates_before_source_window_filter",
+        fake_dates,
+    )
+    monkeypatch.setattr(
+        explore,
+        "prepare_issue_articles",
+        lambda _digest, articles: list(articles),
+    )
+    monkeypatch.setattr(
+        explore,
+        "select_early_rank_candidates",
+        lambda articles, **_kwargs: (
+            list(articles),
+            {"input_count": len(articles), "selected_count": len(articles)},
+        ),
+    )
+    monkeypatch.setattr(
+        explore.model_routing,
+        "client_for_agent",
+        fake_model_route,
+    )
+
+    with pytest.raises(RequiredInferenceError) as raised:
+        asyncio.run(
+            explore.run_scheduled(
+                topic["topic_id"],
+                source_selection={"web_search": True},
+                research_version=2,
+            )
+        )
+
+    assert raised.value.stage == "librarian"
+    assert raised.value.code == "invalid_response"
+    assert raised.value.attempts == 2
+    assert invalid_client.calls == 2
+
+    explorations = database.list_explorations(limit=10)
+    failed = next(
+        item
+        for item in explorations
+        if item["topic_id"] == topic["topic_id"]
+    )
+    assert failed["status"] == "failed"
+    assert failed["research_version"] == 2
+    assert failed["brief_ref"] is None
+    assert "brief" not in failed["progress"]
+    assert failed["progress"]["agentic_blocker"] == {
+        "status": "blocked",
+        "stage": "librarian",
+        "code": "invalid_response",
+        "model_status": "schema_error",
+        "attempts": 2,
+        "safe_to_retry": True,
+        "semantic_fallback_used": False,
+    }
+    assert failed["progress"]["agentic_inference"]["status"] == "blocked"
+    assert (
+        failed["progress"]["agentic_inference"]["semantic_fallback_count"]
+        == 0
+    )
+
+    client = TestClient(create_app(), client=("127.0.0.1", 50000))
+    detail = client.get(
+        f"/api/explore/explorations/{failed['exploration_id']}"
+    )
+    events = client.get(
+        f"/api/research/explorations/{failed['exploration_id']}/events"
+    )
+
+    assert detail.status_code == 200
+    assert detail.json()["research_version"] == 2
+    assert detail.json()["progress"]["agentic_blocker"]["stage"] == "librarian"
+    assert events.status_code == 200
+    assert events.json()["research_version"] == 2
+    assert events.json()["agentic_blocker"]["code"] == "invalid_response"
+    assert all(item["research_version"] == 2 for item in events.json()["items"])
 
 
 def test_production_v2_uses_source_only_retry_and_runs_later_stages_once(

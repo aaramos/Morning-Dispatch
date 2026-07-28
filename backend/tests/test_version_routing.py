@@ -283,6 +283,112 @@ def test_build_rejects_unknown_refinement_session(client):
     assert "missing or expired" in response.json()["detail"]
 
 
+def test_build_defaults_to_v1_without_version_or_session(client, monkeypatch):
+    monkeypatch.setattr("backend.app.services.explore._signal_build_queue", lambda: None)
+
+    response = client.post(
+        "/api/explore/topic-profiles/build",
+        json={
+            "statement": "Default stable build",
+            "source_selection": {"web_search": True},
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json()["exploration"]["research_version"] == 1
+
+
+def test_v2_refinement_session_pins_build_to_v2(client, monkeypatch):
+    session = create_research_session(
+        statement="Pinned preview build",
+        profile_snapshot={"statement": "Pinned preview build"},
+    )
+    monkeypatch.setattr("backend.app.services.explore._signal_build_queue", lambda: None)
+
+    response = client.post(
+        "/api/explore/topic-profiles/build",
+        json={
+            "statement": "Pinned preview build",
+            "source_selection": {"web_search": True},
+            "research_version": 2,
+            "refinement_session_id": session["session_id"],
+        },
+    )
+
+    assert response.status_code == 202
+    exploration = response.json()["exploration"]
+    assert exploration["research_version"] == 2
+    assert database.get_exploration(exploration["exploration_id"])["research_version"] == 2
+
+
+def test_build_rejects_version_that_mismatches_refinement_session(client):
+    session = create_research_session(
+        statement="Pinned preview mismatch",
+        profile_snapshot={"statement": "Pinned preview mismatch"},
+    )
+
+    response = client.post(
+        "/api/explore/topic-profiles/build",
+        json={
+            "statement": "Pinned preview mismatch",
+            "source_selection": {"web_search": True},
+            "research_version": 1,
+            "refinement_session_id": session["session_id"],
+        },
+    )
+
+    assert response.status_code == 409
+    assert "does not match" in response.json()["detail"]
+
+
+def test_build_rejects_v2_without_refinement_session(client):
+    response = client.post(
+        "/api/explore/topic-profiles/build",
+        json={
+            "statement": "Unpinned preview build",
+            "source_selection": {"web_search": True},
+            "research_version": 2,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "valid V2 refinement session" in response.json()["detail"]
+
+
+def test_rebuild_preserves_existing_version_and_rejects_mismatch(client, monkeypatch):
+    topic = database.upsert_topic_profile({
+        "topic_id": "preserved-v2-rebuild-topic",
+        "statement": "Preserved V2 rebuild",
+        "source_selection": {"web_search": True},
+    })
+    exploration = database.create_exploration(
+        topic_id=topic["topic_id"],
+        mode="show_now",
+        source_selection={"web_search": True},
+        research_version=2,
+    )
+    monkeypatch.setattr("backend.app.services.explore._signal_build_queue", lambda: None)
+
+    rebuilt = client.post(
+        f"/api/explore/explorations/{exploration['exploration_id']}/rebuild",
+        json={
+            "source_selection": {"web_search": True},
+        },
+    )
+    mismatch = client.post(
+        f"/api/explore/explorations/{exploration['exploration_id']}/rebuild",
+        json={
+            "source_selection": {"web_search": True},
+            "research_version": 1,
+        },
+    )
+
+    assert rebuilt.status_code == 202
+    assert rebuilt.json()["exploration"]["research_version"] == 2
+    assert mismatch.status_code == 409
+    assert "must preserve" in mismatch.json()["detail"]
+
+
 def test_legacy_strategy_endpoint_rejects_v2_session(client):
     session = create_research_session(
         statement="Pinned preview",

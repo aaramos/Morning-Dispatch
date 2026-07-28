@@ -34,6 +34,32 @@ router = APIRouter(prefix="/api/research", tags=["research"])
 
 _MAX_EVENT_SUMMARY = 1_000
 _MAX_REPLAY_ITEMS = 100
+_ALLOWED_BLOCKER_STAGES = {
+    "librarian",
+    "source_audit",
+    "editorial",
+    "critic",
+}
+_ALLOWED_BLOCKER_CODES = {
+    "model_unavailable",
+    "model_timeout",
+    "invalid_response",
+    "model_failure",
+    "budget_exhausted",
+}
+_ALLOWED_MODEL_STATUSES = {
+    "unavailable",
+    "not_configured",
+    "timeout",
+    "deadline",
+    "parse_error",
+    "schema_error",
+    "invalid_response",
+    "model_error",
+    "empty_output",
+    "model_call_budget",
+    "http_error",
+}
 _SECRET_RE = re.compile(
     r"(?i)(?:sk-[a-z0-9_-]{8,}|bearer\s+[a-z0-9._-]+|"
     r"(?:api[_-]?key|token|client_secret)\s*[=:]\s*\S+)"
@@ -60,6 +86,40 @@ class BriefFeedbackPayload(BaseModel):
 def _text(value: object, limit: int = _MAX_EVENT_SUMMARY) -> str:
     text = _SECRET_RE.sub("[REDACTED]", str(value or "").strip())
     return text if len(text) <= limit else f"{text[: limit - 13]}… [truncated]"
+
+
+def _safe_agentic_blocker(value: object) -> dict[str, Any] | None:
+    """Project only bounded, non-prose fields from a persisted V2 blocker."""
+    if not isinstance(value, dict) or value.get("status") != "blocked":
+        return None
+    stage = str(value.get("stage") or "").strip().casefold()
+    code = str(value.get("code") or "").strip().casefold()
+    raw_model_status = re.sub(
+        r"[^a-z0-9_.-]+",
+        "_",
+        str(value.get("model_status") or "model_error").strip().casefold(),
+    ).strip("_")[:64] or "model_error"
+    model_status = (
+        raw_model_status
+        if raw_model_status in _ALLOWED_MODEL_STATUSES
+        else "model_error"
+    )
+    raw_attempts = value.get("attempts")
+    try:
+        if isinstance(raw_attempts, bool):
+            raise TypeError
+        attempts = max(1, min(int(raw_attempts or 1), 2))
+    except (TypeError, ValueError):
+        attempts = 1
+    return {
+        "status": "blocked",
+        "stage": stage if stage in _ALLOWED_BLOCKER_STAGES else "unknown",
+        "code": code if code in _ALLOWED_BLOCKER_CODES else "model_failure",
+        "model_status": model_status,
+        "attempts": attempts,
+        "safe_to_retry": bool(value.get("safe_to_retry", True)),
+        "semantic_fallback_used": False,
+    }
 
 
 def _production_exploration(exploration_id: str) -> dict[str, Any]:
@@ -135,6 +195,17 @@ def _build_events(
     limit: int,
 ) -> dict[str, Any]:
     exploration = _production_exploration(exploration_id)
+    research_version = int(exploration.get("research_version") or 1)
+    progress = (
+        exploration.get("progress")
+        if isinstance(exploration.get("progress"), dict)
+        else {}
+    )
+    agentic_blocker = (
+        _safe_agentic_blocker(progress.get("agentic_blocker"))
+        if research_version == 2 and exploration.get("status") == "failed"
+        else None
+    )
     events = list_exploration_events(
         exploration_id,
         after=max(0, after),
@@ -148,6 +219,12 @@ def _build_events(
             "event": _text(event.get("event"), 80),
             "summary": _text(event.get("summary")),
             "status": _text(event.get("status"), 40) or exploration.get("status"),
+            "research_version": research_version,
+            **(
+                {"agentic_blocker": agentic_blocker}
+                if agentic_blocker is not None
+                else {}
+            ),
             "details": event.get("details") if isinstance(event.get("details"), dict) else {},
         }
         for event in events
@@ -157,10 +234,10 @@ def _build_events(
     next_cursor = (
         int(page_items[-1]["cursor"]) if page_items else max(0, after)
     )
-    return {
+    page = {
         "exploration_id": exploration_id,
         "status": exploration.get("status"),
-        "research_version": int(exploration.get("research_version") or 1),
+        "research_version": research_version,
         "items": page_items,
         "meta": {
             "after": max(0, after),
@@ -170,6 +247,9 @@ def _build_events(
             "has_more": len(projected) > len(page_items),
         },
     }
+    if agentic_blocker is not None:
+        page["agentic_blocker"] = agentic_blocker
+    return page
 
 
 def _sse_frame(item: dict[str, Any]) -> str:
@@ -192,6 +272,8 @@ def _sse_frame(item: dict[str, Any]) -> str:
             "summary",
             "status",
             "stop_reason",
+            "research_version",
+            "agentic_blocker",
             "details",
         }
     }
@@ -258,6 +340,18 @@ async def stream_build_events(
     async def replay():
         for item in page["items"]:
             yield _sse_frame(item)
+        if not page["items"] and page.get("agentic_blocker") is not None:
+            yield _sse_frame(
+                {
+                    "cursor": cursor,
+                    "event_id": f"{exploration_id}:{cursor}:blocker",
+                    "event": "exploration_failed",
+                    "summary": "V2 build paused at a required AI step.",
+                    "status": "failed",
+                    "research_version": page["research_version"],
+                    "agentic_blocker": page["agentic_blocker"],
+                }
+            )
 
     return StreamingResponse(replay(), media_type="text/event-stream")
 

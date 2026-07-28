@@ -1260,6 +1260,7 @@ function DispatchApp() {
       ...((agenticSession?.session_id || session?.session_id)
         ? { refinement_session_id: agenticSession?.session_id || session?.session_id }
         : {}),
+      research_version: selectedResearchVersion,
       statement: interest,
       ...interpretation,
       must_have_aliases: baseProfile?.must_have_aliases ?? {},
@@ -1414,6 +1415,7 @@ function DispatchApp() {
           body: JSON.stringify({
             topic_profile: profilePayload,
             refinement_session_id: agenticSession?.session_id ?? session?.session_id,
+            research_version: selectedResearchVersion,
             source_selection: selectedEnabledSources,
             candidate_limit: profilePayload.candidate_limit,
             lookback_hours: profilePayload.lookback_hours,
@@ -1505,6 +1507,7 @@ function DispatchApp() {
       const started = await api<{ exploration: Exploration }>(`/api/explore/explorations/${exploration.exploration_id}/rebuild`, {
         method: "POST",
         body: JSON.stringify({
+          research_version: exploration.research_version,
           source_selection: selectedEnabledSources,
           candidate_limit: draft.content_limits.total_items,
           lookback_hours: lookbackHoursForBuild(topicProfile?.profile ?? session?.profile, draft, defaultControls.lookback_hours),
@@ -2213,6 +2216,13 @@ function DispatchApp() {
               exploration={visibleBuild}
               sourceSelection={visibleBuild.source_selection ?? selectedEnabledSources}
               onStop={() => void stopExploration(visibleBuild)}
+              onRetryV2={
+                visibleBuild.research_version === 2
+                && visibleBuild.status === "failed"
+                && visibleBuild.progress.agentic_blocker?.status === "blocked"
+                  ? () => void rebuildBrief()
+                  : undefined
+              }
               stopping={busy}
             />
           ) : null}
@@ -2309,8 +2319,6 @@ function DispatchApp() {
 
 
 void ConfirmationPanel;
-
-
 
 
 
