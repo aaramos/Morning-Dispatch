@@ -13,7 +13,7 @@ class BenchmarkScenario:
     description: str
     request: str
     answers: List[str] = field(default_factory=list)
-    expected_questions_count: int = 0
+    expected_questions_count: int = 1
     expected_uncertainty_ids: List[str] = field(default_factory=list)
     expected_min_articles: int = 0
     mock_source_results: Dict[str, Any] = field(default_factory=dict)
@@ -64,9 +64,10 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
     BenchmarkScenario(
         id="scenario_01_clear_current_events",
         title="Clear Current Events Request",
-        description="A unambiguous current-events request requiring zero follow-up questions.",
+        description="A clear current-events interest that still receives one goal-setting question.",
         request="Summarize today's top tech news on artificial intelligence models from tech crunch and verge.",
-        expected_questions_count=0,
+        answers=["Help me identify the releases that are meaningful enough to track."],
+        expected_questions_count=1,
         expected_min_articles=3,
         mock_source_results={
             "web_search": _fixture_items("artificial intelligence models"),
@@ -90,9 +91,10 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
     BenchmarkScenario(
         id="scenario_03_detailed_explicit_request",
         title="Detailed Explicit Request",
-        description="A request explicitly specifying sources, entities, recency, and exclusions.",
+        description="A detailed request that receives one question about its intended decision.",
         request="Give me a 24-hour summary of Federal Reserve interest rate policy from financial news, excluding opinion pieces.",
-        expected_questions_count=0,
+        answers=["I need to understand whether near-term policy expectations changed."],
+        expected_questions_count=1,
         expected_min_articles=2,
         mock_source_results={
             "google_news": _fixture_items("Federal Reserve interest rate policy"),
@@ -118,7 +120,8 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         title="High Result Count with Low Relevance",
         description="A source returning 50 results but low relevance topic match, triggering query narrowing.",
         request="Research semiconductor chip manufacturing supply chain bottlenecks.",
-        expected_questions_count=0,
+        answers=["Prioritize bottlenecks likely to affect production over the next year."],
+        expected_questions_count=1,
         mock_source_results={
             "web_search": {
                 "initial": [
@@ -143,7 +146,8 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         title="Sparse Source Results (<3 items)",
         description="A source returning 1 item, triggering a targeted query revision.",
         request="Research niche Rust programming language compiler optimizations.",
-        expected_questions_count=0,
+        answers=["I want implementation techniques I can apply to compiler performance work."],
+        expected_questions_count=1,
         expected_min_articles=3,
         mock_source_results={
             "web_search": _fixture_items("Rust compiler optimization"),
@@ -161,7 +165,8 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         title="Duplicate-Heavy Result Set",
         description="Result set with identical syndicated stories across multiple domains.",
         request="Research breaking tech IPO news.",
-        expected_questions_count=0,
+        answers=["Help me identify filings or developments that materially change the IPO outlook."],
+        expected_questions_count=1,
         expected_min_articles=1,
         mock_source_results={
             "google_news": _fixture_items(
@@ -177,7 +182,8 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         title="Foreign-Language Media Plan",
         description="Request targeting international coverage with translation step.",
         request="Research European Union regulatory reaction to AI models in French and German media.",
-        expected_questions_count=0,
+        answers=["Compare where French and German policy reactions materially diverge."],
+        expected_questions_count=1,
         expected_min_articles=2,
         mock_source_results={
             "foreign_media": _fixture_items("EU AI regulation French German media"),
@@ -189,7 +195,8 @@ BENCHMARK_SCENARIOS: List[BenchmarkScenario] = [
         title="Private Source Plan",
         description="Request leveraging private collections with file-based harness.",
         request="Summarize internal research documents on server optimization.",
-        expected_questions_count=0,
+        answers=["Extract changes that could reduce latency in our current deployment."],
+        expected_questions_count=1,
         expected_min_articles=2,
         mock_source_results={
             "collections": _fixture_items("internal server optimization"),

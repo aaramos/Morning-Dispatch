@@ -65,8 +65,8 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
     inference_scenario = {
         "id": "clear-request",
         "expected_clear": True,
-        "action_kind": "start_build",
-        "questions_asked": 0,
+        "action_kind": "ask",
+        "questions_asked": 1,
         "valid": True,
         "model_calls": 1,
         "repairs": 0,
@@ -83,7 +83,8 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
             "total_scenarios": 1,
             "successful_model_actions": 1,
             "total_model_calls": 1,
-            "zero_question_clear_request_rate_pct": 100.0,
+            "opening_question_rate_pct": 100.0,
+            "premature_build_rate_pct": 0.0,
             "repeated_purposes": 0,
             "median_model_calls": 1,
             "median_inference_duration_s": 0.5,
@@ -472,8 +473,9 @@ def test_release_gates_failing_metrics():
     reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
     reports["offline"]["summary"]["canned_calls"] = 1
     reports["live-inference"]["summary"][
-        "zero_question_clear_request_rate_pct"
+        "opening_question_rate_pct"
     ] = 50.0
+    reports["live-inference"]["summary"]["premature_build_rate_pct"] = 50.0
     for build in reports["live-sources"]["builds"]:
         if build["research_version"] == 2:
             build["duration_s"] = 300.0
@@ -482,7 +484,8 @@ def test_release_gates_failing_metrics():
     passed, failures = check_release_gates(reports)
     assert passed is False
     assert any("canned V2 interview references" in item for item in failures)
-    assert any("zero-question rate" in item for item in failures)
+    assert any("opening-question rate" in item for item in failures)
+    assert any("premature opening-turn build rate" in item for item in failures)
     assert any("full-pipeline" in item for item in failures)
     assert any("median build duration" in item for item in failures)
 

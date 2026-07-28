@@ -58,7 +58,7 @@ from backend.tests.fixtures.agentic_v2.scenarios import (  # noqa: E402
     load_live_source_scenarios,
 )
 
-REPORT_VERSION = "0.6.0"
+REPORT_VERSION = "0.7.0"
 PRIVATE_SOURCE_NAMES = {"gmail", "collections", "podcasts"}
 DEFAULT_PUBLIC_LIVE_SOURCES = ("google_news", "hacker_news")
 DEFAULT_EVIDENCE_DIR = repo_root / "runtime" / "release_evidence"
@@ -672,13 +672,13 @@ def _scenario_model(scenario: BenchmarkScenario):
         calls += 1
         if scenario.mock_model_behavior == "outage":
             raise RuntimeError("synthetic model outage")
-        if scenario.expected_questions_count and calls == 1:
+        if calls == 1:
             kind = (
                 "subtopic_focus"
                 if "subtopic" in " ".join(scenario.expected_uncertainty_ids)
-                else "depth_preference"
+                else "goal_or_decision"
             )
-            target = "subtopic" if kind == "subtopic_focus" else "depth"
+            target = "subtopic" if kind == "subtopic_focus" else "intended_outcome"
             return json.dumps(
                 {
                     "action": "ask",
@@ -687,14 +687,21 @@ def _scenario_model(scenario: BenchmarkScenario):
                         "target": target,
                         "purpose_key": f"{kind}_benchmark",
                         "question": (
-                            "Which subtopic would materially change the search?"
+                            "Within quantum computing developments, which area would "
+                            "make this research most useful to you?"
                             if kind == "subtopic_focus"
-                            else "Should the brief prioritize technical depth or a concise overview?"
+                            else (
+                                f"What do you want to be able to decide or do after "
+                                f"reading research about {scenario.request.rstrip('.')}?"
+                            )
                         ),
                         "reason": "The answer changes retrieval and ranking.",
                         "expected_information_gain": 0.8,
                     },
-                    "summary": "One material uncertainty remains.",
+                    "profile_patch": {
+                        "search_queries": [scenario.request],
+                    },
+                    "summary": "I understand the topic and need the intended outcome.",
                 }
             )
         if scenario.id == "scenario_04_paraphrased_interview" and calls == 2:
@@ -717,6 +724,14 @@ def _scenario_model(scenario: BenchmarkScenario):
         return json.dumps(
             {
                 "action": "start_build",
+                "profile_patch": {
+                    "scope": scenario.request,
+                    "search_queries": [
+                        scenario.answers[0]
+                        if scenario.answers
+                        else scenario.request
+                    ],
+                },
                 "summary": "The request is sufficiently clear to build.",
             }
         )
@@ -1026,11 +1041,16 @@ async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
     )
     session = response["session"]
     action = response["first_action"]
+    opening_action = action.action_kind.value
     questions = 1 if action.action_kind == PlannerActionKind.ASK else 0
-    if action.uncertainty and scenario.answers:
+    if action.uncertainty:
         response = await submit_user_response_service(
             session_id=session["session_id"],
-            user_text=scenario.answers[0],
+            user_text=(
+                scenario.answers[0]
+                if scenario.answers
+                else "Use the stated topic to produce decision-ready research."
+            ),
             uncertainty_id=action.uncertainty.id,
             llm_call=model,
         )
@@ -1050,6 +1070,7 @@ async def _offline_scenario(scenario: BenchmarkScenario) -> Dict[str, Any]:
     )
     base = {
         "id": scenario.id,
+        "opening_action": opening_action,
         "terminal_action": action.action_kind.value,
         "questions_asked": questions,
         "duplicate_replans": int(action.metrics.get("duplicate_replans", 0)),
@@ -1321,8 +1342,11 @@ def _offline_cross_matrix(
         default=0,
     )
     return {
-        "clear_request_zero_question": {
-            "passed": clear.get("questions_asked") == 0,
+        "opening_interview_question": {
+            "passed": (
+                clear.get("opening_action") == PlannerActionKind.ASK.value
+                and clear.get("questions_asked") == 1
+            ),
             "scenario_id": "scenario_01_clear_current_events",
         },
         "different_key_paraphrase_duplicate": {
@@ -1399,11 +1423,10 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
     with _isolated_runtime():
         results = [await _offline_scenario(scenario) for scenario in scenarios]
         cross_matrix = _offline_cross_matrix(results)
-    clear_results = [
+    interview_results = [
         result
         for result, scenario in zip(results, scenarios, strict=True)
-        if scenario.expected_questions_count == 0
-        and scenario.mock_model_behavior != "outage"
+        if scenario.mock_model_behavior != "outage"
     ]
     durations = [float(result["duration_s"]) for result in results]
     source_only = [
@@ -1417,9 +1440,19 @@ async def _run_offline(scenarios: List[BenchmarkScenario]) -> Dict[str, Any]:
             "failed_scenarios": sum(
                 result.get("scenario_passed") is not True for result in results
             ),
-            "zero_question_clear_request_rate_pct": _percent(
-                sum(result["questions_asked"] == 0 for result in clear_results),
-                len(clear_results),
+            "opening_question_rate_pct": _percent(
+                sum(
+                    result["opening_action"] == PlannerActionKind.ASK.value
+                    for result in interview_results
+                ),
+                len(interview_results),
+            ),
+            "premature_build_rate_pct": _percent(
+                sum(
+                    result["opening_action"] == PlannerActionKind.START_BUILD.value
+                    for result in interview_results
+                ),
+                len(interview_results),
             ),
             "canned_calls": _canned_interview_reference_count(),
             "silent_fallbacks": sum(
@@ -1490,7 +1523,10 @@ async def _run_live_inference(
                 continue
             session = create_research_session(
                 scenario.request,
-                {"statement": scenario.request},
+                {
+                    "statement": scenario.request,
+                    "_interview_required": True,
+                },
             )
             started = time.perf_counter()
             action = await plan_next_action(
@@ -1503,7 +1539,7 @@ async def _run_live_inference(
             results.append(
                 {
                     "id": scenario.id,
-                    "expected_clear": scenario.expected_questions_count == 0,
+                    "expected_clear": True,
                     "action_kind": action.action_kind.value,
                     "questions_asked": int(action.action_kind == PlannerActionKind.ASK),
                     "valid": action.action_kind != PlannerActionKind.REPORT_BLOCKER,
@@ -1520,7 +1556,6 @@ async def _run_live_inference(
                     "wall_clock_s": round(elapsed_s, 3),
                 }
             )
-    clear = [result for result in results if result["expected_clear"]]
     report = {
         "benchmark_version": REPORT_VERSION,
         "mode": "live-inference",
@@ -1528,9 +1563,16 @@ async def _run_live_inference(
             "total_scenarios": len(results),
             "successful_model_actions": sum(result["valid"] for result in results),
             "total_model_calls": sum(result["model_calls"] for result in results),
-            "zero_question_clear_request_rate_pct": _percent(
-                sum(result["questions_asked"] == 0 for result in clear),
-                len(clear),
+            "opening_question_rate_pct": _percent(
+                sum(result["questions_asked"] == 1 for result in results),
+                len(results),
+            ),
+            "premature_build_rate_pct": _percent(
+                sum(
+                    result["action_kind"] == PlannerActionKind.START_BUILD.value
+                    for result in results
+                ),
+                len(results),
             ),
             "repeated_purposes": sum(result["duplicate_replans"] for result in results),
             "median_model_calls": statistics.median(

@@ -76,7 +76,16 @@ async def test_contradiction_evidence_reopens_uncertainty_exactly_once():
     uncertainty_id = first["first_action"].uncertainty.id
 
     async def ready(system: str, user: str) -> str:
-        return json.dumps({"action": "start_build", "summary": "Ready."})
+        return json.dumps(
+            {
+                "action": "start_build",
+                "profile_patch": {
+                    "depth": "informed-generalist",
+                    "search_queries": ["concise AI agent research"],
+                },
+                "summary": "Ready.",
+            }
+        )
 
     await submit_user_response_service(
         session_id,
@@ -88,9 +97,15 @@ async def test_contradiction_evidence_reopens_uncertainty_exactly_once():
     async def reask_after_revision(system: str, user: str) -> str:
         assert "include full implementation detail instead" in user.lower()
         return json.dumps(
-            {
-                "action": "ask",
-                "uncertainty": {
+                {
+                    "action": "ask",
+                    "profile_patch": {
+                        "depth": "practitioner",
+                        "search_queries": [
+                            "AI agents implementation architecture details"
+                        ],
+                    },
+                    "uncertainty": {
                     "kind": "depth_preference",
                     "target": "implementation coverage",
                     "purpose_key": "renamed_model_key",

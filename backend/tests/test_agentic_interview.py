@@ -25,12 +25,23 @@ def setup_db(tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_clear_request_start_session_produces_no_questions():
+async def test_opening_turn_requires_one_model_generated_question():
     async def mock_llm(system: str, user: str) -> str:
         return json.dumps({
-            "action": "start_build",
-            "confidence": 1.0,
-            "summary": "Clear prompt",
+            "action": "ask",
+            "confidence": 0.9,
+            "summary": "I’ll shape this around the decisions the brief should support.",
+            "profile_patch": {
+                "scope": "Recent AI developments",
+                "search_queries": ["recent AI developments"],
+            },
+            "uncertainty": {
+                "kind": "goal_or_decision",
+                "target": "intended_decision",
+                "question": "Which decisions should this AI brief help you make?",
+                "reason": "The intended decision changes the sources and ranking criteria.",
+                "expected_information_gain": 0.9,
+            },
         })
 
     res = await start_research_session_service(
@@ -39,8 +50,14 @@ async def test_clear_request_start_session_produces_no_questions():
     )
 
     action = res["first_action"]
-    assert action.action_kind == "start_build"
-    assert action.uncertainty is None
+    assert action.action_kind == "ask"
+    assert action.uncertainty is not None
+    assert action.uncertainty.question == (
+        "Which decisions should this AI brief help you make?"
+    )
+    assert res["session"]["profile"]["search_queries"] == [
+        "recent AI developments"
+    ]
 
 
 @pytest.mark.anyio
@@ -68,6 +85,10 @@ async def test_user_response_attaches_directly_to_uncertainty_id():
     async def mock_llm_turn2(system: str, user: str) -> str:
         return json.dumps({
             "action": "start_build",
+            "profile_patch": {
+                "scope": "AI releases from the past 24 hours",
+                "search_queries": ["AI releases past 24 hours"],
+            },
             "summary": "User prefers 24h recency",
         })
 
@@ -84,6 +105,9 @@ async def test_user_response_attaches_directly_to_uncertainty_id():
         "start_build",
     ]
     assert res2["actions"][0].metrics["event_type"] == "question_answered"
+    assert res2["session"]["profile"]["search_queries"] == [
+        "AI releases past 24 hours"
+    ]
 
 
 @pytest.mark.anyio
@@ -151,6 +175,7 @@ async def test_inference_continues_without_waiting_for_user():
     result = await start_research_session_service(
         statement="Compare Python agent frameworks at implementation depth",
         llm_call=mock_llm,
+        interview_required=False,
     )
 
     assert result["first_action"].action_kind == "start_build"
@@ -210,6 +235,7 @@ async def test_probe_executes_and_replans_without_user_turn(monkeypatch):
             "_explicit_user_fields": ["source_selection"],
         },
         llm_call=mock_llm,
+        interview_required=False,
     )
 
     assert result["first_action"].action_kind == "start_build"
@@ -250,6 +276,7 @@ async def test_hard_user_constraints_survive_model_profile_patches():
             "lookback_hours": 24,
         },
         llm_call=mock_llm,
+        interview_required=False,
     )
 
     assert result["session"]["profile"]["must_have_terms"] == ["agent"]
@@ -282,6 +309,7 @@ async def test_final_action_turn_requires_a_terminal_action():
     result = await start_research_session_service(
         statement="Agent news",
         llm_call=mock_llm,
+        interview_required=False,
         budget_limits=ResearchBudgetLimits(
             max_actions=1,
             max_planner_calls=4,
@@ -319,6 +347,7 @@ async def test_final_planner_turn_requires_a_terminal_action():
     result = await start_research_session_service(
         statement="Agent news",
         llm_call=mock_llm,
+        interview_required=False,
         budget_limits=ResearchBudgetLimits(
             max_actions=4,
             max_planner_calls=1,
@@ -358,6 +387,7 @@ async def test_zero_probe_budget_removes_probe_action_instead_of_blocking(monkey
         statement="Agent news",
         profile_override={"source_selection": {"web_search": True}},
         llm_call=mock_llm,
+        interview_required=False,
         budget_limits=ResearchBudgetLimits(
             max_actions=2,
             max_planner_calls=2,
@@ -377,6 +407,7 @@ async def test_resume_does_not_reprobe_a_source_with_persisted_observations():
     session = create_research_session(
         "Tracking meaningful releases of open weight LLM models",
         {
+            "_interview_required": False,
             "source_selection": {"web_search": True},
             "probe_observations": {
                 "web_search": {

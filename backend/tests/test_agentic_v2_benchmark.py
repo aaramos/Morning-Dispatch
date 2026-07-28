@@ -809,11 +809,12 @@ def test_required_recovery_rejects_additional_retried_lane():
 def test_run_offline_benchmark():
     report = run_benchmark_suite("offline")
 
-    assert report["benchmark_version"] == "0.6.0"
+    assert report["benchmark_version"] == "0.7.0"
     assert report["mode"] == "offline"
     assert report["summary"]["total_scenarios"] == 10
     assert report["summary"]["failed_scenarios"] == 0
-    assert report["summary"]["zero_question_clear_request_rate_pct"] >= 70.0
+    assert report["summary"]["opening_question_rate_pct"] == 100.0
+    assert report["summary"]["premature_build_rate_pct"] == 0.0
     assert report["summary"]["hard_constraint_preservation_pct"] == 100.0
     assert report["summary"]["v2_full_pipeline_retry_count"] == 0
     assert report["summary"]["source_only_retry_count"] >= 1

@@ -66,7 +66,10 @@ async def test_planner_model_routing_uses_keyword_contract(monkeypatch):
     action = await plan_next_action(
         session_id=sid,
         statement="AI research topic",
-        profile={"source_selection": {"web_search": True}},
+        profile={
+            "source_selection": {"web_search": True},
+            "_interview_required": False,
+        },
         resolved_uncertainty_ids=[],
     )
 
@@ -125,6 +128,7 @@ async def test_production_schema_excludes_already_probed_search_action(monkeypat
         statement=session["statement"],
         profile={
             "source_selection": {"web_search": True},
+            "_interview_required": False,
             "probe_observations": {
                 "web_search": {
                     "result_count": 9,
@@ -213,13 +217,90 @@ async def test_production_client_malformed_json_gets_one_repair(monkeypatch):
     action = await plan_next_action(
         session_id=session["session_id"],
         statement=session["statement"],
-        profile=session["profile"],
+        profile={
+            **session["profile"],
+            "_interview_required": False,
+        },
         resolved_uncertainty_ids=[],
     )
 
     assert action.action_kind == PlannerActionKind.START_BUILD
     assert calls == 2
     assert action.metrics["repairs"] == 1
+
+
+@pytest.mark.anyio
+async def test_opening_interview_schema_only_allows_question_or_honest_blocker(
+    monkeypatch,
+):
+    session = create_research_session("Budget travel through Baja California", {})
+    calls: list[dict] = []
+
+    class FakeInterviewClient:
+        async def complete_response(
+            self,
+            *,
+            system: str,
+            prompt: str,
+            max_tokens: int,
+            json_mode: bool,
+            response_schema: dict | None = None,
+        ):
+            calls.append({"system": system, "schema": response_schema})
+
+            class FakeResp:
+                content = json.dumps(
+                    {
+                        "action": "ask",
+                        "confidence": 0.95,
+                        "summary": (
+                            "I can shape this around the kind of Baja trip "
+                            "you actually want to take."
+                        ),
+                        "uncertainty": {
+                            "kind": "scope_boundary",
+                            "target": "baja_route",
+                            "question": (
+                                "Are you imagining a short northern Baja trip "
+                                "or traveling farther down the peninsula?"
+                            ),
+                            "reason": (
+                                "The route changes transport, lodging, and "
+                                "border-crossing searches."
+                            ),
+                            "expected_information_gain": 0.9,
+                        },
+                    }
+                )
+                total_ms = 10
+                prompt_tokens = 5
+                completion_tokens = 5
+
+            return FakeResp()
+
+    from backend.app.services.model_routing import RouteResolution
+
+    monkeypatch.setattr(
+        "backend.app.services.model_routing.client_for_agent",
+        lambda *_args, **_kwargs: RouteResolution(
+            client=FakeInterviewClient(),
+            route={"provider": "local", "model": "interview-test"},
+        ),
+    )
+
+    action = await plan_next_action(
+        session_id=session["session_id"],
+        statement=session["statement"],
+        profile=session["profile"],
+        resolved_uncertainty_ids=[],
+    )
+
+    allowed = {
+        branch["properties"]["action"]["const"]
+        for branch in calls[0]["schema"]["oneOf"]
+    }
+    assert allowed == {"ask", "report_blocker"}
+    assert action.action_kind == PlannerActionKind.ASK
 
 
 def test_planner_schema_prevents_cross_action_payloads():
@@ -233,6 +314,23 @@ def test_planner_schema_prevents_cross_action_payloads():
         "action",
         "confidence",
         "summary",
+        "profile_patch",
     }
     assert "profile_patch" in branches["infer"]["required"]
     assert "uncertainty" in branches["ask"]["required"]
+
+    interview_branches = {
+        branch["properties"]["action"]["const"]: branch
+        for branch in planner_response_schema(
+            require_interview_profile_patch=True
+        )["oneOf"]
+    }
+    assert "profile_patch" in interview_branches["ask"]["required"]
+    assert "profile_patch" in interview_branches["start_build"]["required"]
+    assert interview_branches["ask"]["properties"]["profile_patch"]["required"] == [
+        "search_queries"
+    ]
+    assert (
+        interview_branches["start_build"]["properties"]["profile_patch"]["required"]
+        == ["search_queries"]
+    )

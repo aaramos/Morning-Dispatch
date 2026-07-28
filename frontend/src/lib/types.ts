@@ -829,7 +829,18 @@ export type GmailAllowlistResponse = {
 
 export type ResearchUncertainty = {
   id: string;
-  kind: "source_quality_preference" | "depth_preference" | "subtopic_focus" | "recency_preference" | "entity_exclusion";
+  kind:
+    | "goal_or_decision"
+    | "audience_or_use"
+    | "scope_boundary"
+    | "resource_constraint"
+    | "output_preference"
+    | "evidence_preference"
+    | "source_quality_preference"
+    | "depth_preference"
+    | "subtopic_focus"
+    | "recency_preference"
+    | "entity_exclusion";
   target: string;
   purpose_key: string;
   question: string;

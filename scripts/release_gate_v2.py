@@ -463,21 +463,30 @@ def _validate_live_inference_evidence(
     if len(normalized) != len(scenarios):
         return
 
-    clear = [scenario for scenario in normalized if scenario["expected_clear"]]
     expected = {
         "total_scenarios": len(normalized),
         "successful_model_actions": sum(scenario["valid"] for scenario in normalized),
         "total_model_calls": sum(
             int(scenario["model_calls"]) for scenario in normalized
         ),
-        "zero_question_clear_request_rate_pct": (
+        "opening_question_rate_pct": (
             round(
                 100.0
-                * sum(scenario["questions_asked"] == 0 for scenario in clear)
-                / len(clear),
+                * sum(scenario["questions_asked"] == 1 for scenario in normalized)
+                / len(normalized),
                 3,
             )
-            if clear
+            if normalized
+            else 0.0
+        ),
+        "premature_build_rate_pct": (
+            round(
+                100.0
+                * sum(scenario["action_kind"] == "start_build" for scenario in normalized)
+                / len(normalized),
+                3,
+            )
+            if normalized
             else 0.0
         ),
         "repeated_purposes": sum(
@@ -1689,15 +1698,27 @@ def check_release_gates(
     sources = sources if isinstance(sources, dict) else {}
     source_metrics = _live_v2_gate_metrics(reports["live-sources"], failures)
 
-    zero_questions = _number(
+    opening_questions = _number(
         inference,
-        "zero_question_clear_request_rate_pct",
+        "opening_question_rate_pct",
         failures,
         report="live-inference",
     )
-    if zero_questions is not None and zero_questions < 70.0:
+    if opening_questions is not None and opening_questions != 100.0:
         failures.append(
-            f"Gate 4: clear-request zero-question rate is {zero_questions:g}%, below 70%"
+            "Gate 4: V2 opening-question rate must be 100%, "
+            f"got {opening_questions:g}%"
+        )
+    premature_builds = _number(
+        inference,
+        "premature_build_rate_pct",
+        failures,
+        report="live-inference",
+    )
+    if premature_builds is not None and premature_builds != 0.0:
+        failures.append(
+            "Gate 4: V2 premature opening-turn build rate must be 0%, "
+            f"got {premature_builds:g}%"
         )
 
     retry_rate = _number(

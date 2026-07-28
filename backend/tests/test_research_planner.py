@@ -37,7 +37,10 @@ async def test_clear_request_returns_start_build():
     action = await plan_next_action(
         session_id=session["session_id"],
         statement="Summarize tech news",
-        profile={"sources": {"web_search": True}},
+        profile={
+            "sources": {"web_search": True},
+            "_interview_required": False,
+        },
         resolved_uncertainty_ids=[],
         llm_call=mock_llm,
     )
@@ -121,7 +124,7 @@ def test_already_resolved_uncertainty_rejected():
                     "expected_information_gain": 0.8,
                 },
             },
-            "cannot include action-specific payloads",
+            "cannot include uncertainty",
         ),
         (
             {

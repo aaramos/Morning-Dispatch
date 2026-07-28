@@ -36,6 +36,21 @@ LLMCall = Callable[[str, str], Awaitable[str]]
 StructuralIdentity = tuple[str, str, str]
 _SAFE_COMPONENT_RE = re.compile(r"[^a-z0-9]+")
 _CANONICAL_UNCERTAINTY_PURPOSES: dict[UncertaintyKind, tuple[str, str]] = {
+    UncertaintyKind.GOAL_OR_DECISION: ("research_goal", "goal_or_decision"),
+    UncertaintyKind.AUDIENCE_OR_USE: ("intended_use", "audience_or_use"),
+    UncertaintyKind.SCOPE_BOUNDARY: ("scope_boundary", "scope_boundary"),
+    UncertaintyKind.RESOURCE_CONSTRAINT: (
+        "resource_constraints",
+        "resource_constraint",
+    ),
+    UncertaintyKind.OUTPUT_PREFERENCE: (
+        "output_preferences",
+        "output_preference",
+    ),
+    UncertaintyKind.EVIDENCE_PREFERENCE: (
+        "evidence_preferences",
+        "evidence_preference",
+    ),
     UncertaintyKind.SOURCE_QUALITY_PREFERENCE: (
         "evidence_sources",
         "source_quality_preference",
@@ -45,6 +60,8 @@ _CANONICAL_UNCERTAINTY_PURPOSES: dict[UncertaintyKind, tuple[str, str]] = {
     UncertaintyKind.RECENCY_PREFERENCE: ("time_window", "recency_preference"),
     UncertaintyKind.ENTITY_EXCLUSION: ("excluded_entities", "entity_exclusion"),
 }
+_MAX_INTERVIEW_QUESTIONS = 4
+_MIN_QUESTION_INFORMATION_GAIN = 0.5
 _PLANNER_TEXT_ITEM_SCHEMA: dict[str, Any] = {
     "type": "string",
     "minLength": 1,
@@ -52,6 +69,7 @@ _PLANNER_TEXT_ITEM_SCHEMA: dict[str, Any] = {
 }
 _PLANNER_STRING_LIST_SCHEMA: dict[str, Any] = {
     "type": "array",
+    "minItems": 1,
     "maxItems": 20,
     "items": _PLANNER_TEXT_ITEM_SCHEMA,
 }
@@ -59,6 +77,8 @@ _PLANNER_STRING_LIST_SCHEMA: dict[str, Any] = {
 
 def planner_response_schema(
     allowed_actions: Iterable[PlannerActionKind] | None = None,
+    *,
+    require_interview_profile_patch: bool = False,
 ) -> Dict[str, Any]:
     """Provider-enforced discriminated planner contract.
 
@@ -128,6 +148,10 @@ def planner_response_schema(
         },
         "additionalProperties": False,
     }
+    interview_profile = {
+        **infer_profile,
+        "required": ["search_queries"],
+    }
     probe_profile = {
         "type": "object",
         "properties": {
@@ -157,7 +181,7 @@ def planner_response_schema(
             "reason": {"type": "string", "minLength": 1, "maxLength": 500},
             "expected_information_gain": {
                 "type": "number",
-                "minimum": 0,
+                "minimum": _MIN_QUESTION_INFORMATION_GAIN,
                 "maximum": 1,
             },
         },
@@ -216,8 +240,18 @@ def planner_response_schema(
             PlannerActionKind.ASK,
             action_schema(
                 PlannerActionKind.ASK,
-                properties={"uncertainty": uncertainty},
-                required=["uncertainty"],
+                properties={
+                    "uncertainty": uncertainty,
+                    "profile_patch": (
+                        interview_profile
+                        if require_interview_profile_patch
+                        else infer_profile
+                    ),
+                },
+                required=[
+                    "uncertainty",
+                    *(["profile_patch"] if require_interview_profile_patch else []),
+                ],
                 summary_schema={
                     **summary,
                     "description": (
@@ -246,7 +280,21 @@ def planner_response_schema(
         ),
         (
             PlannerActionKind.START_BUILD,
-            action_schema(PlannerActionKind.START_BUILD),
+            action_schema(
+                PlannerActionKind.START_BUILD,
+                properties={
+                    "profile_patch": (
+                        interview_profile
+                        if require_interview_profile_patch
+                        else infer_profile
+                    )
+                },
+                required=(
+                    ["profile_patch"]
+                    if require_interview_profile_patch
+                    else None
+                ),
+            ),
         ),
         (
             PlannerActionKind.REPORT_BLOCKER,
@@ -263,6 +311,24 @@ def _allowed_planner_actions(
 ) -> set[PlannerActionKind]:
     """Return actions that can actually execute during this planner turn."""
     allowed = set(PlannerActionKind)
+    if profile.get("_interview_required", True) is True:
+        answers = profile.get("uncertainty_answers")
+        answered_count = len(answers) if isinstance(answers, dict) else 0
+        if answered_count == 0:
+            return {
+                PlannerActionKind.ASK,
+                PlannerActionKind.REPORT_BLOCKER,
+            }
+        if answered_count >= _MAX_INTERVIEW_QUESTIONS:
+            return {
+                PlannerActionKind.START_BUILD,
+                PlannerActionKind.REPORT_BLOCKER,
+            }
+        return {
+            PlannerActionKind.ASK,
+            PlannerActionKind.START_BUILD,
+            PlannerActionKind.REPORT_BLOCKER,
+        }
     prior_action_kinds = {
         str(action.get("action_kind") or "")
         for action in prior_actions
@@ -388,11 +454,13 @@ def _validate_action_shape(
         if not profile_patch:
             return "Action 'infer' requires a non-empty profile_patch"
     elif action_kind in {
-        PlannerActionKind.START_BUILD,
         PlannerActionKind.REPORT_BLOCKER,
     }:
         if has_uncertainty or has_delta or profile_patch:
             return f"Action '{action_kind.value}' cannot include action-specific payloads"
+    elif action_kind == PlannerActionKind.START_BUILD:
+        if has_uncertainty or has_delta or has_probe_fields:
+            return "Action 'start_build' cannot include uncertainty, strategy_delta, or probe fields"
     return None
 
 
@@ -436,6 +504,7 @@ def validate_planner_payload(
     resolved_ids: set[str] | None = None,
     seen_identities: set[StructuralIdentity] | None = None,
     allowed_actions: set[PlannerActionKind] | None = None,
+    require_interview_profile_patch: bool = False,
 ) -> Tuple[Optional[PlannerAction], Optional[str]]:
     """Validate a complete planner payload before any user-visible text is emitted."""
     action_str = payload.get("action")
@@ -488,8 +557,11 @@ def validate_planner_payload(
             information_gain = float(unc_dict.get("expected_information_gain"))
         except (TypeError, ValueError):
             return None, "expected_information_gain must be numeric"
-        if not 0.0 <= information_gain <= 1.0:
-            return None, "expected_information_gain must be between 0 and 1"
+        if not _MIN_QUESTION_INFORMATION_GAIN <= information_gain <= 1.0:
+            return None, (
+                "expected_information_gain must be between "
+                f"{_MIN_QUESTION_INFORMATION_GAIN:g} and 1"
+            )
 
         uncertainty = ResearchUncertainty(
             id=canonical_id,
@@ -500,6 +572,22 @@ def validate_planner_payload(
             reason=reason,
             expected_information_gain=information_gain,
             state=UncertaintyState.OPEN,
+        )
+
+    if (
+        require_interview_profile_patch
+        and action_kind in {PlannerActionKind.ASK, PlannerActionKind.START_BUILD}
+        and (
+            not isinstance(profile_patch.get("search_queries"), list)
+            or not any(
+                isinstance(query, str) and query.strip()
+                for query in profile_patch["search_queries"]
+            )
+        )
+    ):
+        return None, (
+            f"Action '{action_kind.value}' must update search_queries "
+            "after an interview answer"
         )
 
     delta: Optional[StrategyDelta] = None
@@ -593,6 +681,8 @@ def _budget_blocker(
 async def _production_llm_call(
     metrics: Dict[str, Any],
     allowed_actions: set[PlannerActionKind],
+    *,
+    require_interview_profile_patch: bool,
 ) -> tuple[Optional[LLMCall], Optional[str]]:
     from backend.app.services.model_routing import client_for_agent
 
@@ -612,7 +702,10 @@ async def _production_llm_call(
             prompt=user_prompt,
             max_tokens=1200,
             json_mode=True,
-            response_schema=planner_response_schema(allowed_actions),
+            response_schema=planner_response_schema(
+                allowed_actions,
+                require_interview_profile_patch=require_interview_profile_patch,
+            ),
         )
         metrics.update(
             {
@@ -670,6 +763,7 @@ async def _parse_with_one_repair(
     resolved_ids: set[str],
     seen: set[StructuralIdentity],
     allowed_actions: set[PlannerActionKind],
+    require_interview_profile_patch: bool,
     metrics: Dict[str, Any],
     budget: ResearchExecutionBudget,
 ) -> tuple[Optional[PlannerAction], Optional[str]]:
@@ -689,6 +783,7 @@ async def _parse_with_one_repair(
                 resolved_ids,
                 seen,
                 allowed_actions,
+                require_interview_profile_patch,
             )
             if action or (error and error.startswith("duplicate_uncertainty:")):
                 return action, error
@@ -707,6 +802,7 @@ async def _parse_with_one_repair(
         resolved_ids,
         seen,
         allowed_actions,
+        require_interview_profile_patch,
     )
 
 
@@ -745,11 +841,18 @@ async def plan_next_action(
         budget,
         prior_actions,
     )
+    answers = profile.get("uncertainty_answers")
+    require_interview_profile_patch = (
+        profile.get("_interview_required", True) is True
+        and isinstance(answers, dict)
+        and bool(answers)
+    )
 
     if llm_call is None:
         llm_call, unavailable_summary = await _production_llm_call(
             metrics,
             allowed_actions,
+            require_interview_profile_patch=require_interview_profile_patch,
         )
         if llm_call is None:
             action = PlannerAction(
@@ -791,6 +894,7 @@ async def plan_next_action(
                 resolved_ids=resolved_ids,
                 seen=seen,
                 allowed_actions=allowed_actions,
+                require_interview_profile_patch=require_interview_profile_patch,
                 metrics=metrics,
                 budget=budget,
             )

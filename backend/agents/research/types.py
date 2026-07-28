@@ -24,6 +24,12 @@ class PlannerActionKind(str, Enum):
 
 
 class UncertaintyKind(str, Enum):
+    GOAL_OR_DECISION = "goal_or_decision"
+    AUDIENCE_OR_USE = "audience_or_use"
+    SCOPE_BOUNDARY = "scope_boundary"
+    RESOURCE_CONSTRAINT = "resource_constraint"
+    OUTPUT_PREFERENCE = "output_preference"
+    EVIDENCE_PREFERENCE = "evidence_preference"
     SOURCE_QUALITY_PREFERENCE = "source_quality_preference"
     DEPTH_PREFERENCE = "depth_preference"
     SUBTOPIC_FOCUS = "subtopic_focus"

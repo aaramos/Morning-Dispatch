@@ -309,10 +309,12 @@ async def start_research_session_service(
     topic_id: Optional[str] = None,
     llm_call: Optional[LLMCall] = None,
     budget_limits: Optional[ResearchBudgetLimits] = None,
+    interview_required: bool = True,
 ) -> Dict[str, Any]:
     """Create a version-pinned session and evaluate exactly one first action."""
     profile = dict(profile_override or {})
     profile.setdefault("statement", statement)
+    profile["_interview_required"] = interview_required
     explicit_fields = {
         str(field)
         for field in profile.get("_explicit_user_fields", [])
