@@ -490,3 +490,330 @@ def test_direct_article_results_skips_unmapped_or_urlless_payloads():
     )
 
     assert articles.direct_article_results([unmapped, urlless]) == []
+
+
+def _hacker_news_payload(
+    *,
+    url: str = "https://example.com/articles/agentic-systems?utm_source=hn",
+    title: str = "Agentic <em>systems</em> &amp; evaluation",
+    snippet: str = "A practical <em>discussion</em> of agents &amp; evaluation.",
+    metadata: dict | None = None,
+) -> NormalizedPayload:
+    return NormalizedPayload(
+        id="hn-story-42",
+        source_type="hacker_news_story",
+        source_name="Hacker News",
+        original_url=url,
+        raw_text=snippet,
+        metadata={
+            "title": title,
+            "points": 240,
+            "num_comments": 81,
+            "hn_url": "https://news.ycombinator.com/item?id=42",
+            "search_provider": "hacker_news_algolia",
+            "adaptive_query_attempt_id": "attempt-hn-1",
+            "link_quality_score": 0.91,
+            **(metadata or {}),
+        },
+    )
+
+
+def test_hacker_news_payload_is_selected_for_linked_article_fetch():
+    payload = _hacker_news_payload()
+
+    selected = articles.select_article_payloads([payload])
+
+    assert len(selected) == 1
+    assert selected[0].id == payload.id
+    assert selected[0].source_type == "hacker_news_story"
+    assert selected[0].original_url == "https://example.com/articles/agentic-systems"
+    assert selected[0].metadata["title"] == "Agentic systems & evaluation"
+    assert selected[0].metadata["link_quality_score"] == pytest.approx(0.91)
+
+
+def test_hacker_news_success_uses_linked_article_and_preserves_provenance(
+    monkeypatch,
+):
+    monkeypatch.setattr(articles.httpx, "AsyncClient", FakeAsyncClient)
+
+    results = asyncio.run(
+        articles.fetch_articles_for_payloads([_hacker_news_payload()])
+    )
+
+    assert len(results) == 1
+    result = results[0]
+    assert result.status == "fetched"
+    assert result.title == "Useful AI Article"
+    assert "substantial paragraph about an AI system" in result.text
+    assert result.payload.id == "hn-story-42"
+    assert result.payload.source_type == "hacker_news_story"
+    assert result.metadata["adapter"] == "hacker_news"
+    assert result.metadata["hacker_news_ingestion"] == "linked_article"
+    assert result.metadata["points"] == 240
+    assert result.metadata["adaptive_query_attempt_id"] == "attempt-hn-1"
+
+
+def test_hacker_news_fetch_failure_uses_sanitized_metadata_without_error_leakage(
+    monkeypatch,
+):
+    class FailingClient(FakeAsyncClient):
+        async def get(self, _url):
+            raise RuntimeError("authorization Bearer sk-secret-should-not-leak")
+
+    monkeypatch.setattr(articles.httpx, "AsyncClient", FailingClient)
+    payload = _hacker_news_payload(
+        metadata={
+            "response_body": "sk-secret-upstream-body",
+            "authorization": "Bearer sk-secret-upstream-header",
+        }
+    )
+
+    results = asyncio.run(articles.fetch_articles_for_payloads([payload]))
+
+    assert len(results) == 1
+    result = results[0]
+    assert result.status == "fetched"
+    assert result.error is None
+    assert result.enrichment_source == "hacker_news_metadata"
+    assert result.metadata["hacker_news_ingestion"] == "metadata_fallback"
+    assert result.metadata["external_fetch_failure_category"] == "fetch_error"
+    assert result.title == "Agentic systems & evaluation"
+    assert "<em>" not in result.text
+    assert "&amp;" not in result.text
+    assert "sk-secret" not in repr(result)
+    assert "authorization" not in result.metadata
+    assert result.original_url == "https://example.com/articles/agentic-systems"
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "blocked",
+        "fetch_error",
+        "http_error",
+        "no_content",
+        "non_html",
+        "not_found",
+        "rate_limited",
+        "site_error",
+    ],
+)
+def test_hacker_news_failure_categories_are_bounded(status):
+    payload = _hacker_news_payload()
+    result = articles.ArticleFetchResult(
+        payload=payload,
+        original_url=str(payload.original_url),
+        final_url=None,
+        title="",
+        text="",
+        excerpt="",
+        domain="example.com",
+        status=status,
+        error="sensitive raw failure",
+    )
+
+    assert articles._hacker_news_failure_category(result) == status
+
+
+def test_hacker_news_short_nonempty_linked_content_wins(monkeypatch):
+    class ShortClient(FakeAsyncClient):
+        response = ShortResponse()
+
+    monkeypatch.setattr(articles.httpx, "AsyncClient", ShortClient)
+
+    results = asyncio.run(
+        articles.fetch_articles_for_payloads([_hacker_news_payload()])
+    )
+
+    assert len(results) == 1
+    assert results[0].status == "fetched"
+    assert results[0].metadata["hacker_news_ingestion"] == "linked_article"
+    assert results[0].title == "Short AI item"
+    assert "Too short to be considered" in results[0].text
+
+
+def test_hacker_news_title_only_page_uses_metadata_fallback(monkeypatch):
+    class TitleOnlyResponse(FakeResponse):
+        text = (
+            "<html><body><article><h1>"
+            "A deliberately long title with no article body beneath it"
+            "</h1></article></body></html>"
+        )
+
+    class TitleOnlyClient(FakeAsyncClient):
+        response = TitleOnlyResponse()
+
+    monkeypatch.setattr(articles.httpx, "AsyncClient", TitleOnlyClient)
+
+    results = asyncio.run(
+        articles.fetch_articles_for_payloads([_hacker_news_payload()])
+    )
+
+    assert len(results) == 1
+    assert results[0].metadata["hacker_news_ingestion"] == "metadata_fallback"
+    assert results[0].title == "Agentic systems & evaluation"
+
+
+def test_hacker_news_empty_metadata_does_not_manufacture_fallback(monkeypatch):
+    class FailingClient(FakeAsyncClient):
+        async def get(self, _url):
+            raise RuntimeError("sensitive transport failure")
+
+    monkeypatch.setattr(articles.httpx, "AsyncClient", FailingClient)
+    payload = _hacker_news_payload(title="", snippet="")
+
+    results = asyncio.run(articles.fetch_articles_for_payloads([payload]))
+
+    assert len(results) == 1
+    assert not results[0].fetched
+    assert results[0].metadata["hacker_news_ingestion"] == "unusable_failure"
+    assert results[0].error is None
+    assert "sensitive transport failure" not in repr(results[0])
+
+
+def test_hacker_news_self_post_uses_metadata_without_network(monkeypatch):
+    class NoNetworkClient(FakeAsyncClient):
+        def __init__(self, **_kwargs):
+            raise AssertionError("self-post must not enter the HTTP fetch path")
+
+    monkeypatch.setattr(articles.httpx, "AsyncClient", NoNetworkClient)
+    payload = _hacker_news_payload(
+        url="https://news.ycombinator.com/item?id=42",
+    )
+
+    results = asyncio.run(articles.fetch_articles_for_payloads([payload]))
+
+    assert len(results) == 1
+    assert results[0].status == "fetched"
+    assert results[0].enrichment_source == "hacker_news_metadata"
+    assert results[0].metadata["external_fetch_failure_category"] == "self_post"
+
+
+def test_hacker_news_budget_unselected_external_story_does_not_bypass_cap(
+    monkeypatch,
+):
+    class NoNetworkClient(FakeAsyncClient):
+        def __init__(self, **_kwargs):
+            raise AssertionError("zero fetch budget must not open an HTTP client")
+
+    monkeypatch.setattr(articles.httpx, "AsyncClient", NoNetworkClient)
+
+    results = asyncio.run(
+        articles.fetch_articles_for_payloads(
+            [_hacker_news_payload()],
+            max_articles=0,
+        )
+    )
+
+    assert results == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_hacker_news_dedupe_prefers_full_fetch_across_adapters_and_aliases(
+    reverse,
+):
+    hn_payload = _hacker_news_payload()
+    fallback = articles._hacker_news_fallback_result(
+        hn_payload,
+        failure_category="blocked",
+    )
+    assert fallback is not None
+    full_payload = NormalizedPayload(
+        source_type="gmail_link",
+        source_name="web",
+        original_url="https://example.com/articles/agentic-systems",
+    )
+    full = articles.ArticleFetchResult(
+        payload=full_payload,
+        original_url="https://tracking.example/redirect",
+        final_url="https://example.com/articles/agentic-systems?utm_campaign=mail",
+        canonical_url="https://example.com/articles/agentic-systems",
+        title="Full linked article",
+        text="Full article body",
+        excerpt="Full article body",
+        domain="example.com",
+        status="fetched",
+    )
+    inputs = [fallback, full]
+    if reverse:
+        inputs.reverse()
+
+    results = articles._dedupe_article_results(inputs)
+
+    assert len(results) == 1
+    assert results[0].title == "Full linked article"
+
+
+def test_hacker_news_failed_redirect_dedupes_against_final_canonical_url(
+    monkeypatch,
+):
+    class RedirectBlockedResponse(ForbiddenResponse):
+        url = "https://publisher.example/articles/final-story?utm_source=redirect"
+
+    class RedirectBlockedClient(FakeAsyncClient):
+        response = RedirectBlockedResponse()
+
+    monkeypatch.setattr(articles.httpx, "AsyncClient", RedirectBlockedClient)
+    hacker_news = _hacker_news_payload(
+        url="https://redirect.example/articles/story?id=42",
+    )
+    direct = NormalizedPayload(
+        source_type="gmail",
+        source_name="Newsletter",
+        original_url="https://publisher.example/articles/final-story",
+        raw_text="The newsletter contains a complete summary of the final story.",
+    )
+
+    results = asyncio.run(
+        articles.fetch_articles_for_payloads([hacker_news, direct])
+    )
+
+    assert len(results) == 1
+    assert results[0].payload.source_type == "gmail"
+    assert results[0].canonical_url == (
+        "https://publisher.example/articles/final-story"
+    )
+
+
+def test_hacker_news_metadata_fallback_counts_for_source_floor():
+    from backend.agents.discovery import (
+        AdapterStatus,
+        Candidate,
+        DiscoveryResult,
+        TopicProfile,
+    )
+    from backend.app.services import explore
+
+    payload = _hacker_news_payload()
+    fallback = articles._hacker_news_fallback_result(
+        payload,
+        failure_category="blocked",
+    )
+    assert fallback is not None
+    profile = TopicProfile(
+        topic_id="topic",
+        statement="agent systems",
+        scope="agent systems",
+        source_selection={"hacker_news": True},
+    )
+    discovery = DiscoveryResult(
+        profile=profile,
+        candidates=(Candidate(adapter="hacker_news", payload=payload),),
+        statuses=(
+            AdapterStatus(
+                name="hacker_news",
+                status="completed",
+                candidate_count=1,
+            ),
+        ),
+    )
+
+    assert explore._result_adapter(fallback) == "hacker_news"
+    assert (
+        explore._selected_source_starvation(
+            discovery,
+            {"hacker_news": True},
+            [fallback],
+        )
+        == []
+    )

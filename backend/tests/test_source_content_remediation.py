@@ -172,6 +172,27 @@ def test_fetch_budget_reserves_web_foreign_under_newsletter_flood() -> None:
     assert sum(1 for p in payloads if p.source_type == "gmail") == 40
 
 
+def test_fetch_budget_treats_hacker_news_stories_as_http_fetches() -> None:
+    profile = _profile(
+        source_selection={"hacker_news": True},
+        content_limits={"per_source": {"hacker_news": 5}},
+    )
+    candidates = [
+        _cand("hacker_news", "hacker_news_story", i)
+        for i in range(8)
+    ]
+
+    payloads, budgets = explore._select_fetch_payloads_for_budget(
+        candidates,
+        profile=profile,
+        max_articles=3,
+    )
+
+    assert budgets == {"hacker_news": 3}
+    assert len(payloads) == 3
+    assert all(payload.source_type == "hacker_news_story" for payload in payloads)
+
+
 def test_fetch_budget_oversamples_beyond_inclusion_cap_when_budget_allows() -> None:
     # With ample global budget, each HTTP lane fetches up to 2x its inclusion cap
     # (bounded by availability) so recency/audit attrition can't starve it. The

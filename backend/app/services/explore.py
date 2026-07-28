@@ -123,7 +123,7 @@ _PUBLISHING_SENTINEL_SECONDS = 987654321.123
 # Source types that require an outbound HTTP article fetch (they compete for the
 # article-fetch budget). Everything else is "direct" — built straight from the
 # discovered payload text — so it must NOT consume the HTTP fetch budget (P1).
-_HTTP_FETCH_SOURCE_TYPES = {"gmail_link", "foreign_web"}
+_HTTP_FETCH_SOURCE_TYPES = {"gmail_link", "foreign_web", "hacker_news_story"}
 _DIRECT_FETCH_SOURCE_TYPES = {
     "gmail",
     "reddit_thread",

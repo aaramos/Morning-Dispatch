@@ -72,10 +72,38 @@ async def fetch_articles_for_payloads(
     force_refresh: bool = False,
 ) -> list[ArticleFetchResult]:
     payload_list = list(payloads)
-    direct_results = direct_article_results(payload_list)
     selected_payloads = select_article_payloads(payload_list, max_articles=max_articles)
+    selected_hacker_news_ids = {
+        payload.id
+        for payload in selected_payloads
+        if payload.source_type == "hacker_news_story"
+    }
+    direct_results = direct_article_results(payload_list)
+    self_post_hacker_news_results = [
+        result
+        for payload in payload_list
+        if (
+            payload.source_type == "hacker_news_story"
+            and payload.id not in selected_hacker_news_ids
+            and _is_hacker_news_self_post(
+                payload,
+                canonicalize_url(
+                    unwrap_redirect_url(str(payload.original_url or ""))
+                ),
+            )
+        )
+        if (
+            result := _hacker_news_fallback_result(
+                payload,
+                failure_category="self_post",
+            )
+        )
+        is not None
+    ]
     if not selected_payloads:
-        return direct_results
+        return _dedupe_article_results(
+            [*direct_results, *self_post_hacker_news_results]
+        )
 
     from backend.app.core.config import get_settings
 
@@ -108,18 +136,59 @@ async def fetch_articles_for_payloads(
             )
             for payload in selected_payloads
         ]
-        results = await asyncio.gather(*tasks)
+        fetched_results = await asyncio.gather(*tasks)
 
-    deduped: list[ArticleFetchResult] = []
-    seen_final_urls: set[str] = set()
-    for result in direct_results + list(results):
-        key = result.canonical_url or canonicalize_url(result.final_url or result.original_url)
-        if result.fetched and key in seen_final_urls:
+    resolved_results: list[ArticleFetchResult] = []
+    for result in fetched_results:
+        if result.payload.source_type != "hacker_news_story":
+            resolved_results.append(result)
             continue
-        if result.fetched:
-            seen_final_urls.add(key)
-        deduped.append(result)
-    return deduped
+        if _hacker_news_linked_article_succeeded(result):
+            resolved_results.append(
+                replace(
+                    result,
+                    status="fetched",
+                    error=None,
+                    enrichment_source="raw",
+                    metadata={
+                        **dict(result.payload.metadata or {}),
+                        **dict(result.metadata or {}),
+                        "adapter": "hacker_news",
+                        "hacker_news_ingestion": "linked_article",
+                    },
+                )
+            )
+            continue
+        fallback = _hacker_news_fallback_result(
+            result.payload,
+            failure_category=_hacker_news_failure_category(result),
+        )
+        if fallback is not None:
+            canonical_url = result.canonical_url or fallback.canonical_url
+            fallback = replace(
+                fallback,
+                original_url=result.original_url,
+                final_url=result.final_url or fallback.final_url,
+                canonical_url=canonical_url,
+                domain=_domain(result.final_url or result.original_url),
+                metadata={
+                    **fallback.metadata,
+                    "canonical_url": canonical_url or fallback.original_url,
+                },
+            )
+        resolved_results.append(
+            fallback
+            if fallback is not None
+            else _sanitized_hacker_news_failure(result)
+        )
+
+    return _dedupe_article_results(
+        [
+            *direct_results,
+            *self_post_hacker_news_results,
+            *resolved_results,
+        ]
+    )
 
 
 _DIRECT_SOURCE_META: dict[str, tuple[str, str, float, str]] = {
@@ -191,20 +260,41 @@ def select_article_payloads(
 ) -> list[NormalizedPayload]:
     candidates: dict[str, tuple[float, NormalizedPayload]] = {}
     for payload in payloads:
-        if payload.source_type not in {"gmail_link", "foreign_web"} or not payload.original_url:
+        if payload.source_type not in {
+            "gmail_link",
+            "foreign_web",
+            "hacker_news_story",
+        } or not payload.original_url:
             continue
         canonical_url = canonicalize_url(unwrap_redirect_url(payload.original_url))
-        score = score_link_candidate(canonical_url, _payload_title(payload))
+        if (
+            payload.source_type == "hacker_news_story"
+            and _is_hacker_news_self_post(payload, canonical_url)
+        ):
+            continue
+        metadata = dict(payload.metadata or {})
+        raw_text = payload.raw_text
+        if payload.source_type == "hacker_news_story":
+            metadata = _sanitized_hacker_news_metadata(metadata)
+            raw_text = _sanitize_hacker_news_text(raw_text)
+        score = score_link_candidate(
+            canonical_url,
+            str(metadata.get("link_text") or metadata.get("title") or ""),
+        )
         if (payload.metadata or {}).get("search_provider") == "google_news_rss":
             score = max(score, 0.55)
         if score <= 0:
             continue
-        metadata = {**(payload.metadata or {}), "canonical_url": canonical_url, "link_quality_score": score}
+        if payload.source_type == "hacker_news_story":
+            score = max(score, _bounded_score(metadata.get("link_quality_score"), 0.65))
+        metadata.update(
+            {"canonical_url": canonical_url, "link_quality_score": score}
+        )
         cleaned_payload = NormalizedPayload(
             id=payload.id,
             source_type=payload.source_type,
             source_name=payload.source_name,
-            raw_text=payload.raw_text,
+            raw_text=raw_text,
             original_url=canonical_url,
             published_at=payload.published_at,
             fetched_at=payload.fetched_at,
@@ -216,6 +306,233 @@ def select_article_payloads(
 
     ranked = sorted(candidates.values(), key=lambda item: item[0], reverse=True)
     return [payload for _score, payload in ranked[:max_articles]]
+
+
+def _hacker_news_fallback_text(title: str, snippet: str) -> str:
+    if not snippet:
+        return title
+    if title and title.casefold() not in snippet.casefold():
+        return f"{title}\n\n{snippet}"
+    return snippet
+
+
+def _hacker_news_fallback_result(
+    payload: NormalizedPayload,
+    *,
+    failure_category: str,
+) -> ArticleFetchResult | None:
+    canonical_url = canonicalize_url(
+        unwrap_redirect_url(str(payload.original_url or ""))
+    )
+    metadata = _sanitized_hacker_news_metadata(dict(payload.metadata or {}))
+    title = _sanitize_hacker_news_text(
+        str(metadata.get("link_text") or metadata.get("title") or "")
+    )
+    snippet = _sanitize_hacker_news_text(payload.raw_text)
+    if not title and not snippet:
+        return None
+    text = _hacker_news_fallback_text(title, snippet)
+    metadata.update(
+        {
+            "adapter": "hacker_news",
+            "canonical_url": canonical_url,
+            "hacker_news_ingestion": "metadata_fallback",
+            "external_fetch_failure_category": failure_category,
+        }
+    )
+    sanitized_payload = replace(
+        payload,
+        raw_text=snippet,
+        original_url=canonical_url,
+        metadata=metadata,
+    )
+    return ArticleFetchResult(
+        payload=sanitized_payload,
+        original_url=canonical_url,
+        final_url=canonical_url,
+        canonical_url=canonical_url,
+        title=title,
+        text=text,
+        excerpt=_truncate(text, 520),
+        domain=_domain(canonical_url),
+        status="fetched",
+        error=None,
+        link_score=_bounded_score(metadata.get("link_quality_score"), 0.65),
+        section="Hacker News",
+        content_type="discussion",
+        enrichment_source="hacker_news_metadata",
+        metadata=metadata,
+    )
+
+
+def _sanitized_hacker_news_failure(
+    result: ArticleFetchResult,
+) -> ArticleFetchResult:
+    failure_category = _hacker_news_failure_category(result)
+    metadata = _sanitized_hacker_news_metadata(
+        {
+            **dict(result.payload.metadata or {}),
+            **dict(result.metadata or {}),
+        }
+    )
+    metadata.update(
+        {
+            "adapter": "hacker_news",
+            "hacker_news_ingestion": "unusable_failure",
+            "external_fetch_failure_category": failure_category,
+        }
+    )
+    title = _sanitize_hacker_news_text(result.title)
+    text = _sanitize_hacker_news_text(result.text)
+    payload = replace(
+        result.payload,
+        raw_text=_sanitize_hacker_news_text(result.payload.raw_text),
+        metadata=metadata,
+    )
+    return replace(
+        result,
+        payload=payload,
+        title=title,
+        text=text,
+        excerpt=_truncate(text, 520),
+        error=None,
+        metadata=metadata,
+    )
+
+
+def _hacker_news_linked_article_succeeded(result: ArticleFetchResult) -> bool:
+    if result.fetched and result.enrichment_source != "newsletter_context":
+        return True
+    return bool(
+        result.status == "no_content"
+        and result.metadata.get("has_non_title_text") is True
+    )
+
+
+def _hacker_news_failure_category(result: ArticleFetchResult) -> str:
+    allowed = {
+        "blocked",
+        "fetch_error",
+        "http_error",
+        "no_content",
+        "non_html",
+        "not_found",
+        "rate_limited",
+        "site_error",
+    }
+    return result.status if result.status in allowed else "fetch_failed"
+
+
+def _is_hacker_news_self_post(
+    payload: NormalizedPayload,
+    canonical_url: str,
+) -> bool:
+    parsed = urlparse(canonical_url)
+    if parsed.netloc.lower().removeprefix("www.") == "news.ycombinator.com":
+        return True
+    hn_url = canonicalize_url(str((payload.metadata or {}).get("hn_url") or ""))
+    return bool(hn_url and hn_url == canonical_url)
+
+
+def _sanitize_hacker_news_text(value: object) -> str:
+    if value is None:
+        return ""
+    return _clean_text(
+        BeautifulSoup(str(value), "html.parser").get_text(" ", strip=True)
+    )
+
+
+def _sanitized_hacker_news_metadata(
+    metadata: dict[str, object],
+) -> dict[str, object]:
+    allowed_keys = {
+        "adapter_reason_code",
+        "adaptive_query_attempt_id",
+        "canonical_url",
+        "comment_text",
+        "hn_url",
+        "link_quality_score",
+        "link_text",
+        "num_comments",
+        "points",
+        "search_provider",
+        "search_query",
+        "source_rank",
+        "story_id",
+        "story_text",
+        "story_title",
+        "title",
+    }
+    sanitized = {
+        key: value for key, value in metadata.items() if key in allowed_keys
+    }
+    for key in (
+        "comment_text",
+        "link_text",
+        "story_text",
+        "story_title",
+        "title",
+    ):
+        if key in sanitized:
+            sanitized[key] = _sanitize_hacker_news_text(sanitized[key])
+    return sanitized
+
+
+def _bounded_score(value: object, default: float) -> float:
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        score = default
+    if score != score:
+        score = default
+    return max(0.0, min(score, 1.0))
+
+
+def _dedupe_article_results(
+    results: Iterable[ArticleFetchResult],
+) -> list[ArticleFetchResult]:
+    deduped: list[ArticleFetchResult] = []
+    aliases: list[set[str]] = []
+    for result in results:
+        result_aliases = {
+            canonicalize_url(value)
+            for value in (
+                result.original_url,
+                result.final_url,
+                result.canonical_url,
+            )
+            if value
+        }
+        duplicate_index = next(
+            (
+                index
+                for index, existing_aliases in enumerate(aliases)
+                if result_aliases & existing_aliases
+            ),
+            None,
+        )
+        if duplicate_index is None:
+            deduped.append(result)
+            aliases.append(result_aliases)
+            continue
+        aliases[duplicate_index].update(result_aliases)
+        if _article_result_preference(result) > _article_result_preference(
+            deduped[duplicate_index]
+        ):
+            deduped[duplicate_index] = result
+    return deduped
+
+
+def _article_result_preference(result: ArticleFetchResult) -> int:
+    if not result.fetched:
+        return 0
+    if result.metadata.get("hacker_news_ingestion") == "metadata_fallback":
+        return 2
+    if result.metadata.get("hacker_news_ingestion") == "linked_article":
+        return 4
+    if result.payload.source_type in _DIRECT_SOURCE_META:
+        return 3
+    return 4
 
 
 def canonicalize_url(url: str) -> str:
@@ -711,7 +1028,17 @@ def _with_published_at(payload: NormalizedPayload, article: ExtractedArticle) ->
 
 
 def _article_result_metadata(article: ExtractedArticle) -> dict[str, object]:
-    metadata: dict[str, object] = {}
+    title = _clean_text(article.title).casefold()
+    non_title_chunks = [
+        _clean_text(chunk)
+        for chunk in article.text.splitlines()
+        if _clean_text(chunk)
+        and _clean_text(chunk).casefold() != title
+    ]
+    metadata: dict[str, object] = {
+        "extracted_text_chars": len(article.text),
+        "has_non_title_text": any(len(chunk) >= 35 for chunk in non_title_chunks),
+    }
     if article.image_url:
         metadata["image_url"] = article.image_url
         metadata["image_source"] = article.image_source
