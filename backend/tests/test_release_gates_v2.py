@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -184,6 +185,56 @@ def _cutover_reports(completed_at: datetime) -> dict[str, dict]:
             ],
         },
     ]
+    builds[0]["pair_id"] = "pair-0"
+    builds[1]["pair_id"] = "pair-0"
+    builds[1]["source_only_retries"] = 1
+    builds[1]["source_artifact_reuse_observed"] = True
+    v1_template = copy.deepcopy(builds[0])
+    v2_template = copy.deepcopy(builds[1])
+    paired_v1 = []
+    for pair_index in range(1, 3):
+        build = copy.deepcopy(v1_template)
+        build["pair_id"] = f"pair-{pair_index}"
+        paired_v1.append(build)
+    remaining_v2 = []
+    for build_index in range(1, 20):
+        build = copy.deepcopy(v2_template)
+        build["source_only_retries"] = 0
+        build["source_artifact_reuse_observed"] = False
+        if build_index < 3:
+            build["pair_id"] = f"pair-{build_index}"
+        else:
+            build.pop("pair_id", None)
+        remaining_v2.append(build)
+    builds = [builds[0], builds[1], *paired_v1, *remaining_v2]
+    for build_index, build in enumerate(builds):
+        pair_id = build.get("pair_id")
+        build.update(
+            {
+                "sample_id": (
+                    f"sample-{pair_id}"
+                    if isinstance(pair_id, str)
+                    else f"sample-{build_index}"
+                ),
+                "scenario_id": (
+                    f"scenario-{pair_id}"
+                    if isinstance(pair_id, str)
+                    else f"scenario-{build_index}"
+                ),
+                "qualification_profile": "production",
+                "synthetic": False,
+                "evidence_kind": "live-production",
+                "git_dirty": False,
+                "git_revision": "revision-under-test",
+                "source_coverage": {
+                    "requested_sources": ["hacker_news"],
+                    "completed_sources": ["hacker_news"],
+                    "requested_count": 1,
+                    "completed_count": 1,
+                    "uncompleted_count": 0,
+                },
+            }
+        )
     admin = {
         "endpoint": "/api/admin/status",
         "status": "success",
@@ -221,44 +272,7 @@ def _write_reports(directory, reports: dict[str, dict]) -> None:
 
 
 def test_release_gates_passing_metrics():
-    reports = {
-        "offline": {"summary": {
-            "failed_scenarios": 0,
-            "canned_calls": 0,
-            "silent_fallbacks": 0,
-            "repeated_purposes": 0,
-            "hard_constraint_preservation_pct": 100.0,
-            "max_sse_event_bytes": 9000,
-            "median_build_duration_s": 0.1,
-            "v2_full_pipeline_retry_count": 0,
-            "source_only_retry_count": 1,
-            "source_artifact_reuse_rate_pct": 100.0,
-            "max_primary_endpoint_bytes": 12_000,
-        }, "cross_matrix": {"all": {"passed": True}}},
-        "live-inference": {"summary": {
-            "zero_question_clear_request_rate_pct": 80.0,
-            "median_model_calls": 2,
-            "successful_model_actions": 5,
-            "total_model_calls": 10,
-        }},
-        "live-sources": {"summary": {
-            "full_pipeline_retry_rate_pct": 2.0,
-            "v2_full_pipeline_retry_count": 0,
-            "source_only_retry_count": 0,
-            "source_artifact_reuse_rate_pct": None,
-            "model_call_gate_population": "completed_v2_production_builds",
-            "model_call_gate_sample_size": 1,
-            "production_build_versions_observed": 2,
-            "median_total_model_calls_per_completed_brief": 12.0,
-            "median_build_duration_s": 45.0,
-            "p95_build_duration_s": 120.0,
-            "max_admin_payload_bytes": 100_000,
-            "max_primary_endpoint_bytes": 120_000,
-            "v1_quality_score": 0.8,
-            "v2_quality_score": 0.82,
-            "adapters_succeeded": 2,
-        }},
-    }
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
 
     passed, failures = check_release_gates(reports)
     assert passed is True
@@ -266,63 +280,39 @@ def test_release_gates_passing_metrics():
 
 
 def test_release_gates_failing_metrics():
-    reports = {
-        "offline": {"summary": {
-            "failed_scenarios": 0,
-            "canned_calls": 1,
-            "silent_fallbacks": 0,
-            "repeated_purposes": 0,
-            "hard_constraint_preservation_pct": 100.0,
-            "max_sse_event_bytes": 9000,
-            "median_build_duration_s": 0.1,
-            "v2_full_pipeline_retry_count": 0,
-            "source_only_retry_count": 1,
-            "source_artifact_reuse_rate_pct": 100.0,
-            "max_primary_endpoint_bytes": 12_000,
-        }, "cross_matrix": {"all": {"passed": True}}},
-        "live-inference": {"summary": {
-            "zero_question_clear_request_rate_pct": 50.0,
-            "median_model_calls": 2,
-            "successful_model_actions": 5,
-            "total_model_calls": 10,
-        }},
-        "live-sources": {"summary": {
-            "full_pipeline_retry_rate_pct": 15.0,
-            "v2_full_pipeline_retry_count": 0,
-            "source_only_retry_count": 0,
-            "source_artifact_reuse_rate_pct": None,
-            "model_call_gate_population": "completed_v2_production_builds",
-            "model_call_gate_sample_size": 1,
-            "production_build_versions_observed": 2,
-            "median_total_model_calls_per_completed_brief": 12.0,
-            "median_build_duration_s": 300.0,
-            "p95_build_duration_s": 500.0,
-            "max_admin_payload_bytes": 100_000,
-            "max_primary_endpoint_bytes": 120_000,
-            "v1_quality_score": 0.8,
-            "v2_quality_score": 0.82,
-            "adapters_succeeded": 2,
-        }},
-    }
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    reports["offline"]["summary"]["canned_calls"] = 1
+    reports["live-inference"]["summary"][
+        "zero_question_clear_request_rate_pct"
+    ] = 50.0
+    for build in reports["live-sources"]["builds"]:
+        if build["research_version"] == 2:
+            build["duration_s"] = 300.0
+    reports["live-sources"]["builds"][1]["full_pipeline_retries"] = 1
 
     passed, failures = check_release_gates(reports)
     assert passed is False
-    assert len(failures) == 4
+    assert any("canned V2 interview references" in item for item in failures)
+    assert any("zero-question rate" in item for item in failures)
+    assert any("full-pipeline" in item for item in failures)
+    assert any("median build duration" in item for item in failures)
 
 
 def test_gate7_rejects_high_total_calls_from_completed_v2_build():
     now = datetime(2026, 7, 27, 12, 0, tzinfo=UTC)
     reports = _cutover_reports(now)
     sources = reports["live-sources"]
-    v2 = sources["builds"][1]
-    v2["build_model_call_count"] = 99
-    v2["model_usage"][0].update(
-        {
-            "call_count": 99,
-            "success_count": 99,
-            "failure_count": 0,
-        }
-    )
+    for v2 in (
+        build for build in sources["builds"] if build["research_version"] == 2
+    ):
+        v2["build_model_call_count"] = 99
+        v2["model_usage"][0].update(
+            {
+                "call_count": 99,
+                "success_count": 99,
+                "failure_count": 0,
+            }
+        )
     sources["summary"] = summarize_live_source_evidence(
         sources["builds"],
         sources["admin_payload"],
@@ -341,58 +331,27 @@ def test_gate7_rejects_high_total_calls_from_completed_v2_build():
     assert not any("live-inference" in failure for failure in failures)
 
 
-def test_gate7_requires_paired_build_sample():
-    reports = {
-        "offline": {
-            "summary": {
-                "failed_scenarios": 0,
-                "canned_calls": 0,
-                "silent_fallbacks": 0,
-                "repeated_purposes": 0,
-                "hard_constraint_preservation_pct": 100.0,
-                "max_sse_event_bytes": 9000,
-                "median_build_duration_s": 0.1,
-                "v2_full_pipeline_retry_count": 0,
-                "source_only_retry_count": 1,
-                "source_artifact_reuse_rate_pct": 100.0,
-                "max_primary_endpoint_bytes": 12_000,
-            },
-            "cross_matrix": {"all": {"passed": True}},
-        },
-        "live-inference": {
-            "summary": {
-                "zero_question_clear_request_rate_pct": 100.0,
-                "median_model_calls": 1,
-                "successful_model_actions": 1,
-                "total_model_calls": 1,
-            }
-        },
-        "live-sources": {
-            "summary": {
-                "full_pipeline_retry_rate_pct": 0.0,
-                "v2_full_pipeline_retry_count": 0,
-                "source_only_retry_count": 0,
-                "source_artifact_reuse_rate_pct": None,
-                "model_call_gate_population": "completed_v2_production_builds",
-                "model_call_gate_sample_size": 0,
-                "production_build_versions_observed": 1,
-                "median_total_model_calls_per_completed_brief": 0,
-                "median_build_duration_s": 45.0,
-                "p95_build_duration_s": 120.0,
-                "max_admin_payload_bytes": 100_000,
-                "max_primary_endpoint_bytes": 120_000,
-                "v1_quality_score": 0.8,
-                "v2_quality_score": 0.82,
-                "adapters_succeeded": 2,
-            }
-        },
-    }
+def test_gate7_requires_twenty_v2_and_three_paired_quality_builds():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    builds = reports["live-sources"]["builds"]
+    last_v2 = next(
+        build
+        for build in reversed(builds)
+        if build["research_version"] == 2
+    )
+    builds.remove(last_v2)
+    next(
+        build
+        for build in builds
+        if build.get("pair_id") == "pair-2"
+        and build["research_version"] == 1
+    ).pop("pair_id")
 
     passed, failures = check_release_gates(reports)
 
     assert passed is False
-    assert any("at least one completed V2 production brief" in item for item in failures)
-    assert any("paired V1 and V2 builds" in item for item in failures)
+    assert any("at least 20 completed V2" in item for item in failures)
+    assert any("at least 3 paired V1/V2" in item for item in failures)
 
 
 def test_load_reports_from_configurable_evidence_dir(monkeypatch, tmp_path):
@@ -504,6 +463,105 @@ def test_live_source_v2_retry_contract_is_fail_closed(monkeypatch, tmp_path):
     )
 
     assert any("V2 build used a full-pipeline retry" in failure for failure in failures)
+
+
+def test_v1_metrics_cannot_contaminate_v2_production_gates():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    for build in reports["live-sources"]["builds"]:
+        if build["research_version"] != 1:
+            continue
+        build["duration_s"] = 9_999.0
+        build["full_pipeline_retries"] = 50
+        build["build_model_call_count"] = 500
+        build["model_usage"][0].update(
+            {
+                "call_count": 500,
+                "success_count": 500,
+                "failure_count": 0,
+            }
+        )
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is True
+    assert failures == []
+
+
+def test_hidden_failed_v2_build_cannot_be_masked_by_twenty_successes():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    failed = copy.deepcopy(reports["live-sources"]["builds"][1])
+    failed.update(
+        {
+            "status": "failed",
+            "duration_s": 0.01,
+            "full_pipeline_retries": 0,
+            "source_only_retries": 0,
+        }
+    )
+    reports["live-sources"]["builds"].append(failed)
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("incomplete V2 production build" in item for item in failures)
+
+
+def test_hidden_dirty_and_wrong_revision_builds_are_both_reported():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    reports["live-sources"]["builds"][1]["git_dirty"] = True
+    reports["live-sources"]["builds"][-1]["git_revision"] = "other-revision"
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("build 1 was produced from dirty source" in item for item in failures)
+    assert any("has the wrong revision" in item for item in failures)
+
+
+def test_v2_source_only_retry_with_reuse_is_mandatory():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    for build in reports["live-sources"]["builds"]:
+        if build["research_version"] == 2:
+            build["source_only_retries"] = 0
+            build["source_artifact_reuse_observed"] = False
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any(
+        "must exercise a source-only retry with artifact reuse" in item
+        for item in failures
+    )
+
+
+def test_summary_cannot_hide_slow_v2_build_population():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    for build in reports["live-sources"]["builds"]:
+        if build["research_version"] == 2:
+            build["duration_s"] = 300.0
+    reports["live-sources"]["summary"]["median_build_duration_s"] = 1.0
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any("median build duration is 300" in item for item in failures)
+
+
+def test_configured_source_must_complete_in_every_v2_build():
+    reports = _cutover_reports(datetime(2026, 7, 27, 12, 0, tzinfo=UTC))
+    reports["live-sources"]["configured_sources"] = [
+        "hacker_news",
+        "arxiv",
+    ]
+    reports["live-sources"]["summary"]["adapters_requested"] = 2
+
+    passed, failures = check_release_gates(reports)
+
+    assert passed is False
+    assert any(
+        "did not complete configured source(s): arxiv" in item
+        for item in failures
+    )
 
 
 def test_live_inference_summary_tampering_is_rejected(monkeypatch, tmp_path):

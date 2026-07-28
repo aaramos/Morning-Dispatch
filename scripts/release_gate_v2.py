@@ -30,6 +30,9 @@ REPORT_FILENAMES = {
     "live-sources": "benchmark_live_sources.json",
 }
 DEFAULT_MAX_EVIDENCE_AGE_HOURS = 24.0
+MIN_COMPLETED_V2_LIVE_BUILDS = 20
+MIN_PAIRED_QUALITY_COMPARISONS = 3
+COMPLETED_ADAPTER_STATUSES = {"completed"}
 
 
 def _number(
@@ -105,13 +108,16 @@ def _load_report(
         failures.append(f"Gate 12: missing {path.name}")
         return None
     try:
-        report = json.loads(path.read_text(encoding="utf-8"))
+        raw_report = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         failures.append(f"Gate 12: unreadable {path.name}: {type(exc).__name__}")
         return None
+    if not isinstance(raw_report, dict):
+        failures.append(f"Gate 12: {path.name} must contain a JSON object")
+        return None
+    report: Dict[str, Any] = raw_report
     if report.get("mode") != mode:
         failures.append(f"Gate 12: {path.name} declares mode {report.get('mode')!r}")
-        return None
     if report.get("benchmark_version") != REPORT_VERSION:
         failures.append(
             f"Gate 12: {path.name} uses unsupported benchmark schema "
@@ -120,7 +126,7 @@ def _load_report(
     provenance = report.get("provenance")
     if not isinstance(provenance, dict):
         failures.append(f"Gate 12: {path.name} lacks execution provenance")
-        return None
+        provenance = {}
     if provenance.get("mode") != mode:
         failures.append(f"Gate 12: {path.name} provenance mode mismatch")
     started = _parse_timestamp(
@@ -163,8 +169,7 @@ def _load_report(
     summary = report.get("summary")
     if not isinstance(summary, dict):
         failures.append(f"Gate 12: {path.name} lacks a summary object")
-        return None
-    if mode == "live-inference":
+    elif mode == "live-inference":
         _validate_live_inference_evidence(report, failures)
     elif mode == "live-sources":
         _validate_live_source_evidence(report, failures)
@@ -303,7 +308,7 @@ def _validate_live_source_evidence(
         return
     if not isinstance(admin_measurement, dict):
         failures.append("Gate 12: live-sources lacks an Admin payload measurement")
-        return
+        admin_measurement = {}
     if (
         admin_measurement.get("endpoint") != "/api/admin/status"
         or admin_measurement.get("status") != "success"
@@ -314,7 +319,7 @@ def _validate_live_source_evidence(
             "Gate 12: live-sources Admin payload was not measured from /api/admin/status"
         )
 
-    versions: set[int] = set()
+    completed_versions: set[int] = set()
     normalized: list[dict[str, Any]] = []
     for index, build in enumerate(builds):
         if not isinstance(build, dict):
@@ -326,7 +331,6 @@ def _validate_live_source_evidence(
                 f"Gate 12: live-sources build {index} has no valid research version"
             )
             continue
-        versions.add(int(version))
         if (
             build.get("production_orchestration") is not True
             or build.get("orchestration")
@@ -341,6 +345,7 @@ def _validate_live_source_evidence(
                 f"Gate 12: live-sources V{version} production build did not complete"
             )
             continue
+        completed_versions.add(int(version))
         required_numbers = (
             "duration_s",
             "full_pipeline_retries",
@@ -459,7 +464,7 @@ def _validate_live_source_evidence(
             )
             continue
         normalized.append(build)
-    if versions != {1, 2}:
+    if completed_versions != {1, 2}:
         failures.append("Gate 12: live-sources must contain completed V1 and V2 builds")
     if len(normalized) != len(builds):
         return
@@ -482,7 +487,7 @@ def _validate_live_source_evidence(
     for key, expected_value in derived.items():
         matches = (
             summary.get(key) == expected_value
-            if isinstance(expected_value, str)
+            if isinstance(expected_value, (str, bool)) or expected_value is None
             else _metric_matches(summary.get(key), expected_value)
         )
         if not matches:
@@ -490,6 +495,283 @@ def _validate_live_source_evidence(
                 f"Gate 12: live-sources summary metric '{key}' "
                 "does not match observed production builds"
             )
+
+
+def _quality_pair_id(build: Mapping[str, Any]) -> str | None:
+    for key in ("comparison_id", "quality_pair_id", "pair_id"):
+        value = build.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _live_v2_gate_metrics(
+    report: Mapping[str, Any],
+    failures: list[str],
+) -> dict[str, Any]:
+    """Derive production gates from completed V2 builds, never summary rollups."""
+    builds = report.get("builds")
+    if not isinstance(builds, list):
+        failures.append("Gate 12: live-sources lacks readable build records")
+        return {}
+    readable = [build for build in builds if isinstance(build, dict)]
+    provenance = report.get("provenance")
+    expected_revision = (
+        provenance.get("git_revision")
+        if isinstance(provenance, dict)
+        else None
+    )
+    for index, build in enumerate(readable):
+        if build.get("synthetic") is not False:
+            failures.append(
+                f"Gate 12: live-sources build {index} is not live evidence"
+            )
+        if build.get("evidence_kind") != "live-production":
+            failures.append(
+                f"Gate 12: live-sources build {index} lacks production provenance"
+            )
+        if build.get("git_dirty") is not False:
+            failures.append(
+                f"Gate 12: live-sources build {index} was produced from dirty source"
+            )
+        if (
+            not isinstance(expected_revision, str)
+            or not expected_revision
+            or build.get("git_revision") != expected_revision
+        ):
+            failures.append(
+                f"Gate 12: live-sources build {index} has the wrong revision"
+            )
+    attempted_v2 = [
+        build for build in readable if build.get("research_version") == 2
+    ]
+    incomplete_v2 = [
+        build
+        for build in attempted_v2
+        if build.get("status") != "success"
+        or build.get("production_orchestration") is not True
+    ]
+    if incomplete_v2:
+        failures.append(
+            "Gate 12: live-sources contains "
+            f"{len(incomplete_v2)} incomplete V2 production build(s)"
+        )
+    completed_v2 = [
+        build
+        for build in attempted_v2
+        if build.get("status") == "success"
+        and build.get("production_orchestration") is True
+    ]
+    if len(completed_v2) < MIN_COMPLETED_V2_LIVE_BUILDS:
+        failures.append(
+            "Gate 12: live-sources requires at least "
+            f"{MIN_COMPLETED_V2_LIVE_BUILDS} completed V2 production builds, "
+            f"got {len(completed_v2)}"
+        )
+
+    configured_sources = report.get("configured_sources")
+    declared_source_lists: list[list[str]] = []
+    if isinstance(configured_sources, list):
+        declared_source_lists.append(configured_sources)
+    for build in completed_v2:
+        coverage = build.get("source_coverage")
+        if isinstance(coverage, dict) and isinstance(
+            coverage.get("requested_sources"),
+            list,
+        ):
+            declared_source_lists.append(coverage["requested_sources"])
+    valid_source_lists = [
+        [source.strip() for source in sources]
+        for sources in declared_source_lists
+        if sources
+        and all(isinstance(source, str) and source.strip() for source in sources)
+    ]
+    if not valid_source_lists:
+        failures.append(
+            "Gate 12: live-sources must declare configured source identities "
+            "in configured_sources or per-build source_coverage"
+        )
+        configured: set[str] = set()
+    else:
+        configured = set(valid_source_lists[0])
+        if len(configured) != len(valid_source_lists[0]):
+            failures.append(
+                "Gate 12: live-sources configured source list contains duplicates"
+            )
+        if any(set(sources) != configured for sources in valid_source_lists[1:]):
+            failures.append(
+                "Gate 12: live-sources configured source identities are inconsistent"
+            )
+        if len(valid_source_lists) != len(declared_source_lists):
+            failures.append(
+                "Gate 12: live-sources contains a malformed configured source list"
+            )
+    summary = report.get("summary")
+    if isinstance(summary, dict) and configured:
+        requested = summary.get("adapters_requested")
+        if (
+            isinstance(requested, bool)
+            or not isinstance(requested, int)
+            or requested != len(configured)
+        ):
+            failures.append(
+                "Gate 12: adapters_requested does not match configured_sources"
+            )
+    for index, build in enumerate(completed_v2):
+        completed_sources = {
+            str(adapter.get("source")).strip()
+            for adapter in (
+                build.get("adapters")
+                if isinstance(build.get("adapters"), list)
+                else []
+            )
+            if isinstance(adapter, dict)
+            and adapter.get("status") in COMPLETED_ADAPTER_STATUSES
+            and isinstance(adapter.get("source"), str)
+            and str(adapter["source"]).strip()
+        }
+        missing = sorted(configured - completed_sources)
+        if missing:
+            failures.append(
+                "Gate 12: completed V2 build "
+                f"{index} did not complete configured source(s): {', '.join(missing)}"
+            )
+
+    completed_v1 = [
+        build
+        for build in readable
+        if build.get("research_version") == 1
+        and build.get("status") == "success"
+        and build.get("production_orchestration") is True
+    ]
+    pairing_supported = any(
+        _quality_pair_id(build) is not None
+        for build in [*completed_v1, *completed_v2]
+    )
+    paired_comparisons = 0
+    if pairing_supported:
+        pair_builds: dict[str, list[dict[str, Any]]] = {}
+        for build in [*completed_v1, *completed_v2]:
+            pair_id = _quality_pair_id(build)
+            if pair_id is not None:
+                pair_builds.setdefault(pair_id, []).append(build)
+        paired_comparisons = sum(
+            len(pair) == 2
+            and {int(build["research_version"]) for build in pair} == {1, 2}
+            and len({str(build.get("scenario_id")) for build in pair}) == 1
+            and len({str(build.get("sample_id")) for build in pair}) == 1
+            and all(_finite_value(build.get("quality_score")) is not None for build in pair)
+            for pair in pair_builds.values()
+        )
+        if paired_comparisons < MIN_PAIRED_QUALITY_COMPARISONS:
+            failures.append(
+                "Gate 12: live-sources requires at least "
+                f"{MIN_PAIRED_QUALITY_COMPARISONS} paired V1/V2 quality "
+                f"comparisons, got {paired_comparisons}"
+            )
+
+    def finite_values(key: str) -> list[float]:
+        return [
+            value
+            for build in completed_v2
+            if (value := _finite_value(build.get(key))) is not None
+        ]
+
+    durations = finite_values("duration_s")
+    model_calls = finite_values("build_model_call_count")
+    if len(durations) != len(completed_v2):
+        failures.append(
+            "Gate 12: a completed V2 build lacks a measured duration"
+        )
+    if len(model_calls) != len(completed_v2):
+        failures.append(
+            "Gate 12: a completed V2 build lacks a measured model-call count"
+        )
+    full_retry_values = finite_values("full_pipeline_retries")
+    source_retry_values = finite_values("source_only_retries")
+    if len(full_retry_values) != len(completed_v2):
+        failures.append(
+            "Gate 12: a completed V2 build lacks a full-pipeline retry count"
+        )
+    if len(source_retry_values) != len(completed_v2):
+        failures.append(
+            "Gate 12: a completed V2 build lacks a source-only retry count"
+        )
+    source_retry_builds = [
+        build
+        for build in completed_v2
+        if (_finite_value(build.get("source_only_retries")) or 0) > 0
+    ]
+    reused_source_retry_builds = [
+        build
+        for build in source_retry_builds
+        if build.get("source_artifact_reuse_observed") is True
+    ]
+
+    v1_scores = [
+        score
+        for build in completed_v1
+        if (score := _finite_value(build.get("quality_score"))) is not None
+    ]
+    v2_scores = finite_values("quality_score")
+    primary_payloads = finite_values("max_primary_endpoint_bytes")
+    admin_payload = report.get("admin_payload")
+    admin_bytes = (
+        _finite_value(admin_payload.get("bytes"))
+        if isinstance(admin_payload, dict)
+        and admin_payload.get("status") == "success"
+        else None
+    )
+    return {
+        "completed_v2_count": len(completed_v2),
+        "full_pipeline_retry_rate_pct": (
+            100.0
+            * sum(value > 0 for value in full_retry_values)
+            / len(completed_v2)
+            if completed_v2 and len(full_retry_values) == len(completed_v2)
+            else None
+        ),
+        "v2_full_pipeline_retry_count": sum(full_retry_values),
+        "source_only_retry_count": sum(source_retry_values),
+        "source_artifact_reuse_rate_pct": (
+            100.0 * len(reused_source_retry_builds) / len(source_retry_builds)
+            if source_retry_builds
+            else None
+        ),
+        "median_total_model_calls_per_completed_brief": (
+            statistics.median(model_calls)
+            if model_calls and len(model_calls) == len(completed_v2)
+            else None
+        ),
+        "median_build_duration_s": (
+            statistics.median(durations)
+            if durations and len(durations) == len(completed_v2)
+            else None
+        ),
+        "p95_build_duration_s": (
+            sorted(durations)[
+                min(
+                    len(durations) - 1,
+                    max(0, int(round((len(durations) - 1) * 0.95))),
+                )
+            ]
+            if durations and len(durations) == len(completed_v2)
+            else None
+        ),
+        "max_primary_endpoint_bytes": (
+            max(primary_payloads) if primary_payloads else None
+        ),
+        "max_admin_payload_bytes": admin_bytes,
+        "v1_quality_score": (
+            statistics.mean(v1_scores) if v1_scores else None
+        ),
+        "v2_quality_score": (
+            statistics.mean(v2_scores) if v2_scores else None
+        ),
+        "paired_quality_comparisons": paired_comparisons,
+        "pairing_supported": pairing_supported,
+        "configured_source_count": len(configured),
+    }
 
 
 def check_offline_qualification(report: Dict[str, Any]) -> list[str]:
@@ -598,9 +880,13 @@ def check_release_gates(
 ) -> tuple[bool, list[str]]:
     """Validate the twelve approved production gates from measured evidence."""
     failures = check_offline_qualification(reports["offline"])
-    offline = reports["offline"]["summary"]
-    inference = reports["live-inference"]["summary"]
-    sources = reports["live-sources"]["summary"]
+    offline = reports["offline"].get("summary")
+    inference = reports["live-inference"].get("summary")
+    sources = reports["live-sources"].get("summary")
+    offline = offline if isinstance(offline, dict) else {}
+    inference = inference if isinstance(inference, dict) else {}
+    sources = sources if isinstance(sources, dict) else {}
+    source_metrics = _live_v2_gate_metrics(reports["live-sources"], failures)
 
     zero_questions = _number(
         inference,
@@ -614,7 +900,7 @@ def check_release_gates(
         )
 
     retry_rate = _number(
-        sources,
+        source_metrics,
         "full_pipeline_retry_rate_pct",
         failures,
         report="live-sources",
@@ -622,7 +908,7 @@ def check_release_gates(
     if retry_rate is not None and retry_rate >= 10.0:
         failures.append(f"Gate 6: full-pipeline retry rate is {retry_rate:g}%, not below 10%")
     v2_full_retries = _number(
-        sources,
+        source_metrics,
         "v2_full_pipeline_retry_count",
         failures,
         report="live-sources",
@@ -633,18 +919,17 @@ def check_release_gates(
             f"got {v2_full_retries:g}"
         )
     source_only_retry_count = _number(
-        sources,
+        source_metrics,
         "source_only_retry_count",
         failures,
         report="live-sources",
     )
-    live_reuse_rate = sources.get("source_artifact_reuse_rate_pct")
     if (
         source_only_retry_count is not None
         and source_only_retry_count > 0
     ):
         reuse = _number(
-            sources,
+            source_metrics,
             "source_artifact_reuse_rate_pct",
             failures,
             report="live-sources",
@@ -653,9 +938,10 @@ def check_release_gates(
             failures.append(
                 "Gate 6: every live source-only retry must prove artifact reuse"
             )
-    elif live_reuse_rate is not None:
+    else:
         failures.append(
-            "Gate 6: live reuse rate must be null when no source-only retry ran"
+            "Gate 6: at least one completed V2 build must exercise a "
+            "source-only retry with artifact reuse"
         )
 
     if (
@@ -665,28 +951,27 @@ def check_release_gates(
         failures.append(
             "Gate 7: model-call population must be completed V2 production builds"
         )
-    model_call_sample = _number(
-        sources,
-        "model_call_gate_sample_size",
-        failures,
-        report="live-sources",
-    )
-    if model_call_sample is not None and model_call_sample < 1:
+    if sources.get("qualification_eligible") is not True:
         failures.append(
-            "Gate 7: at least one completed V2 production brief is required"
+            "Gate 12: live-sources evidence is not production-qualification eligible"
         )
-    build_versions = _number(
-        sources,
-        "production_build_versions_observed",
+    model_call_sample = _number(
+        source_metrics,
+        "completed_v2_count",
         failures,
         report="live-sources",
     )
-    if build_versions is not None and build_versions < 2:
+    if (
+        model_call_sample is not None
+        and model_call_sample < MIN_COMPLETED_V2_LIVE_BUILDS
+    ):
         failures.append(
-            "Gate 7: the live harness must include the paired V1 and V2 builds"
+            "Gate 7: at least "
+            f"{MIN_COMPLETED_V2_LIVE_BUILDS} completed V2 production briefs "
+            "are required"
         )
     median_calls = _number(
-        sources,
+        source_metrics,
         "median_total_model_calls_per_completed_brief",
         failures,
         report="live-sources",
@@ -698,7 +983,7 @@ def check_release_gates(
         )
 
     median_build = _number(
-        sources,
+        source_metrics,
         "median_build_duration_s",
         failures,
         report="live-sources",
@@ -707,7 +992,7 @@ def check_release_gates(
         failures.append(f"Gate 8: median build duration is {median_build:g}s, not below 240s")
 
     p95_build = _number(
-        sources,
+        source_metrics,
         "p95_build_duration_s",
         failures,
         report="live-sources",
@@ -716,7 +1001,7 @@ def check_release_gates(
         failures.append(f"Gate 9: p95 build duration is {p95_build:g}s, not below 600s")
 
     admin_bytes = _number(
-        sources,
+        source_metrics,
         "max_admin_payload_bytes",
         failures,
         report="live-sources",
@@ -724,7 +1009,7 @@ def check_release_gates(
     if admin_bytes is not None and admin_bytes >= 150 * 1024:
         failures.append(f"Gate 10: Admin payload is {admin_bytes:g} bytes, not below 150 KB")
     primary_bytes = _number(
-        sources,
+        source_metrics,
         "max_primary_endpoint_bytes",
         failures,
         report="live-sources",
@@ -735,8 +1020,18 @@ def check_release_gates(
             f"{primary_bytes:g} bytes, not below 150 KB"
         )
 
-    v1_quality = _number(sources, "v1_quality_score", failures, report="live-sources")
-    v2_quality = _number(sources, "v2_quality_score", failures, report="live-sources")
+    v1_quality = _number(
+        source_metrics,
+        "v1_quality_score",
+        failures,
+        report="live-sources",
+    )
+    v2_quality = _number(
+        source_metrics,
+        "v2_quality_score",
+        failures,
+        report="live-sources",
+    )
     if (
         v1_quality is not None
         and v2_quality is not None
@@ -746,14 +1041,14 @@ def check_release_gates(
             f"Gate 12: V2 quality {v2_quality:g} is below V1 baseline {v1_quality:g}"
         )
 
-    adapter_successes = _number(
-        sources,
-        "adapters_succeeded",
+    configured_source_count = _number(
+        source_metrics,
+        "configured_source_count",
         failures,
         report="live-sources",
     )
-    if adapter_successes is not None and adapter_successes < 1:
-        failures.append("Gate 12: no public source adapter completed a live call")
+    if configured_source_count is not None and configured_source_count < 1:
+        failures.append("Gate 12: no configured public source was verified")
     model_successes = _number(
         inference,
         "successful_model_actions",
@@ -832,18 +1127,16 @@ def main() -> None:
         )
         if report is not None:
             loaded[mode] = report
-    if load_failures or len(loaded) != len(REPORT_FILENAMES):
+    gate_failures: list[str] = []
+    if len(loaded) == len(REPORT_FILENAMES):
+        _, gate_failures = check_release_gates(loaded)
+    all_failures = list(dict.fromkeys([*load_failures, *gate_failures]))
+    if all_failures or len(loaded) != len(REPORT_FILENAMES):
         print("PRODUCTION CUTOVER QUALIFICATION FAILED")
-        for failure in load_failures:
+        for failure in all_failures:
             print(f"- {failure}")
         raise SystemExit(1)
 
-    passed, failures = check_release_gates(loaded)
-    if not passed:
-        print("PRODUCTION CUTOVER QUALIFICATION FAILED")
-        for failure in failures:
-            print(f"- {failure}")
-        raise SystemExit(1)
     print("PRODUCTION CUTOVER QUALIFICATION PASSED")
 
 
