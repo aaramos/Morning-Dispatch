@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,6 +33,120 @@ _EXPLORATION_SUMMARY_PROGRESS_KEYS = (
     "error",
 )
 _EXPLORATION_SUMMARY_BRIEF_KEYS = ("title", "stats", "html_path", "candidate_count")
+_MAX_DECISION_EVENTS = 100
+_MAX_EVENT_SUMMARY_CHARS = 600
+_MAX_EVENT_DETAIL_CHARS = 2_000
+_EVENT_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:api[_-]?key|token|secret|password|credential|authorization)"
+)
+_EVENT_SECRET_RE = re.compile(
+    r"(?i)(?:sk-[a-z0-9_-]{8,}|bearer\s+[a-z0-9._-]+|"
+    r"(?:api[_-]?key|token|client_secret)\s*[=:]\s*\S+)"
+)
+
+
+def _bounded_text(value: object, limit: int) -> str:
+    text = _EVENT_SECRET_RE.sub("[REDACTED]", str(value or "").strip())
+    return text if len(text) <= limit else f"{text[: limit - 13]}… [truncated]"
+
+
+def _safe_event_details(details: dict[str, Any] | None) -> dict[str, Any]:
+    safe: dict[str, Any] = {}
+    for key, value in (details or {}).items():
+        if len(safe) >= 12:
+            break
+        if _EVENT_SECRET_KEY_RE.search(str(key)):
+            continue
+        normalized_key = _bounded_text(key, 80)
+        if value is None or isinstance(value, (bool, int, float)):
+            safe[normalized_key] = value
+        elif isinstance(value, str):
+            safe[normalized_key] = _bounded_text(value, _MAX_EVENT_DETAIL_CHARS)
+        elif isinstance(value, list):
+            safe[normalized_key] = [
+                _bounded_text(item, 240)
+                for item in value[:20]
+                if item is not None
+            ]
+        elif isinstance(value, dict):
+            safe[normalized_key] = {
+                _bounded_text(item_key, 80): _bounded_text(item_value, 240)
+                for item_key, item_value in list(value.items())[:20]
+                if not _EVENT_SECRET_KEY_RE.search(str(item_key))
+            }
+    return safe
+
+
+def _append_decision_event(
+    progress: dict[str, Any],
+    *,
+    event_type: str,
+    summary: str,
+    status: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    updated = dict(progress)
+    raw_events = updated.get("decision_events")
+    events = [
+        dict(item)
+        for item in (raw_events if isinstance(raw_events, list) else [])
+        if isinstance(item, dict)
+    ][-_MAX_DECISION_EVENTS:]
+    sequence = max(
+        (int(item.get("sequence") or 0) for item in events),
+        default=0,
+    ) + 1
+    event = {
+        "sequence": sequence,
+        "timestamp": utc_now(),
+        "event": _bounded_text(event_type, 80),
+        "summary": _bounded_text(summary, _MAX_EVENT_SUMMARY_CHARS),
+    }
+    if status:
+        event["status"] = _bounded_text(status, 40)
+    safe_details = _safe_event_details(details)
+    if safe_details:
+        event["details"] = safe_details
+    events.append(event)
+    updated["decision_events"] = events[-_MAX_DECISION_EVENTS:]
+    return updated
+
+
+def _progress_decision_summary(
+    previous: dict[str, Any],
+    current: dict[str, Any],
+) -> tuple[str, str, dict[str, Any]] | None:
+    previous_queue = previous.get("queue") if isinstance(previous.get("queue"), dict) else {}
+    current_queue = current.get("queue") if isinstance(current.get("queue"), dict) else {}
+    queue_signature = (
+        str(current_queue.get("status") or ""),
+        str(current_queue.get("message") or ""),
+    )
+    previous_queue_signature = (
+        str(previous_queue.get("status") or ""),
+        str(previous_queue.get("message") or ""),
+    )
+    if queue_signature != previous_queue_signature and any(queue_signature):
+        summary = queue_signature[1] or f"Build queue status changed to {queue_signature[0]}."
+        return "build_status", summary, {"queue_status": queue_signature[0]}
+
+    previous_pipeline = (
+        previous.get("pipeline") if isinstance(previous.get("pipeline"), dict) else {}
+    )
+    current_pipeline = (
+        current.get("pipeline") if isinstance(current.get("pipeline"), dict) else {}
+    )
+    changed_stages = {
+        str(stage): str(state)
+        for stage, state in current_pipeline.items()
+        if previous_pipeline.get(stage) != state
+    }
+    if changed_stages:
+        summary = "Build stages updated: " + ", ".join(
+            f"{stage}={state}" for stage, state in list(changed_stages.items())[:8]
+        )
+        return "build_progress", summary, {"stages": changed_stages}
+    return None
 
 def create_exploration(
     *,
@@ -52,6 +167,16 @@ def create_exploration(
         raise ValueError("execution_kind must be production or shadow")
     now = utc_now()
     exploration_id = new_id()
+    initial_progress = _append_decision_event(
+        {},
+        event_type="exploration_created",
+        summary=f"{mode.replace('_', ' ').title()} research build created.",
+        status=status,
+        details={
+            "research_version": research_version,
+            "execution_kind": execution_kind,
+        },
+    )
     with connect() as connection:
         connection.execute(
             """
@@ -60,7 +185,7 @@ def create_exploration(
               progress_json, brief_ref, emailed, research_version, execution_kind,
               started_at, finished_at
             )
-            VALUES (?, ?, ?, ?, ?, '{}', NULL, 0, ?, ?, ?, NULL)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, NULL)
             """,
             (
                 exploration_id,
@@ -68,6 +193,7 @@ def create_exploration(
                 mode,
                 json.dumps(source_selection, sort_keys=True),
                 status,
+                json.dumps(initial_progress, sort_keys=True),
                 research_version,
                 execution_kind,
                 now,
@@ -104,6 +230,24 @@ def get_latest_exploration(
         row = connection.execute(query, tuple(values)).fetchone()
     return _exploration_row_to_dict(row) if row else None
 
+
+def get_latest_completed_production_exploration() -> dict[str, Any] | None:
+    """Return the newest readable production brief candidate across topics."""
+    with connect() as connection:
+        row = connection.execute(
+            """
+            SELECT *
+            FROM explorations
+            WHERE execution_kind = 'production'
+              AND status = 'complete'
+              AND deleted_at IS NULL
+              AND brief_ref IS NOT NULL
+            ORDER BY COALESCE(finished_at, started_at) DESC
+            LIMIT 1
+            """
+        ).fetchone()
+    return _exploration_row_to_dict(row) if row else None
+
 def update_exploration_status(
     exploration_id: str,
     *,
@@ -126,6 +270,12 @@ def update_exploration_status(
         else:
             queue["message"] = "Build failed."
         progress["queue"] = queue
+        progress = _append_decision_event(
+            progress,
+            event_type="exploration_completed" if status == "complete" else "exploration_failed",
+            summary=str(queue.get("message") or f"Build {status}."),
+            status=status,
+        )
     with connect() as connection:
         connection.execute(
             """
@@ -185,6 +335,24 @@ def update_exploration_progress(
     *,
     progress: dict[str, Any],
 ) -> bool:
+    existing = get_exploration(exploration_id)
+    if existing is None:
+        return False
+    previous = dict(existing.get("progress") or {})
+    updated = dict(progress)
+    previous_events = previous.get("decision_events")
+    if "decision_events" not in updated and isinstance(previous_events, list):
+        updated["decision_events"] = previous_events
+    decision = _progress_decision_summary(previous, updated)
+    if decision:
+        event_type, summary, details = decision
+        updated = _append_decision_event(
+            updated,
+            event_type=event_type,
+            summary=summary,
+            status=str(existing.get("status") or ""),
+            details=details,
+        )
     with connect() as connection:
         cursor = connection.execute(
             """
@@ -192,9 +360,53 @@ def update_exploration_progress(
             SET progress_json = ?
             WHERE exploration_id = ?
             """,
-            (json.dumps(progress, sort_keys=True), exploration_id),
+            (json.dumps(updated, sort_keys=True), exploration_id),
         )
         return cursor.rowcount > 0
+
+
+def append_exploration_event(
+    exploration_id: str,
+    *,
+    event_type: str,
+    summary: str,
+    status: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> bool:
+    existing = get_exploration(exploration_id)
+    if existing is None:
+        return False
+    progress = _append_decision_event(
+        dict(existing.get("progress") or {}),
+        event_type=event_type,
+        summary=summary,
+        status=status or str(existing.get("status") or ""),
+        details=details,
+    )
+    with connect() as connection:
+        cursor = connection.execute(
+            "UPDATE explorations SET progress_json = ? WHERE exploration_id = ?",
+            (json.dumps(progress, sort_keys=True), exploration_id),
+        )
+    return cursor.rowcount > 0
+
+
+def list_exploration_events(
+    exploration_id: str,
+    *,
+    after: int = 0,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    exploration = get_exploration(exploration_id)
+    if exploration is None:
+        return []
+    raw_events = exploration.get("progress", {}).get("decision_events")
+    events = raw_events if isinstance(raw_events, list) else []
+    return [
+        dict(event)
+        for event in events
+        if isinstance(event, dict) and int(event.get("sequence") or 0) > max(0, after)
+    ][: max(1, min(int(limit), 100))]
 
 def claim_next_queued_exploration() -> dict[str, Any] | None:
     now = utc_now()
@@ -306,6 +518,71 @@ def list_explorations(
         for record in records:
             record["progress"] = _summarize_exploration_progress(record["progress"])
     return records
+
+
+def list_explorations_page(
+    *,
+    page: int = 1,
+    page_size: int = 25,
+    search: str = "",
+    status: str | None = None,
+    only_deleted: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return production exploration summaries with server-side filtering."""
+    safe_page = max(1, int(page))
+    safe_page_size = max(1, min(int(page_size), 100))
+    conditions = ["e.execution_kind = 'production'"]
+    values: list[Any] = []
+    if only_deleted:
+        conditions.append("e.deleted_at IS NOT NULL")
+    else:
+        conditions.append("e.deleted_at IS NULL")
+    if status:
+        if status not in {"queued", "running", "complete", "failed"}:
+            raise ValueError("Unsupported exploration status filter")
+        conditions.append("e.status = ?")
+        values.append(status)
+    normalized_search = search.strip().casefold()
+    if normalized_search:
+        conditions.append(
+            """
+            (
+              LOWER(e.exploration_id) LIKE ?
+              OR LOWER(e.topic_id) LIKE ?
+              OR LOWER(COALESCE(t.statement, '')) LIKE ?
+            )
+            """
+        )
+        pattern = f"%{normalized_search}%"
+        values.extend((pattern, pattern, pattern))
+    where = " AND ".join(conditions)
+    with connect() as connection:
+        total = int(
+            connection.execute(
+                f"""
+                SELECT COUNT(*) AS count
+                FROM explorations e
+                LEFT JOIN topic_profiles t ON t.topic_id = e.topic_id
+                WHERE {where}
+                """,
+                tuple(values),
+            ).fetchone()["count"]
+        )
+        rows = connection.execute(
+            f"""
+            SELECT e.*
+            FROM explorations e
+            LEFT JOIN topic_profiles t ON t.topic_id = e.topic_id
+            WHERE {where}
+            ORDER BY COALESCE(e.finished_at, e.started_at) DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*values, safe_page_size, (safe_page - 1) * safe_page_size),
+        ).fetchall()
+    records = [_exploration_row_to_dict(row) for row in rows]
+    for record in records:
+        record["progress"] = _summarize_exploration_progress(record["progress"])
+    return records, total
 
 def soft_delete_exploration(
     exploration_id: str,

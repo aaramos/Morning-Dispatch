@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from backend.app.core.config import get_settings
 from backend.app.db import database
+from backend.app.db.explorations import get_latest_completed_production_exploration
 from backend.app.services import brief_settings, digest_runner, email_delivery, explore, foreign_article_translation, refinement, scheduler
 from backend.app.services.brief_strategy import selected_source_labels, summarize_search_strategy
 from backend.app.services.brief_title import tight_brief_title
@@ -1031,21 +1032,6 @@ def setup_collections() -> dict[str, Any]:
     return explore.setup_collections()
 
 
-@router.get("/admin/library")
-def admin_library() -> dict[str, Any]:
-    _purge_expired_explorations_safely()
-    return {
-        "explorations": database.list_explorations(limit=200),
-        "deleted_explorations": database.list_explorations(limit=200, only_deleted=True),
-        "topics": database.list_topic_profiles(),
-        "digests": [
-            _scheduled_topic_profile_response(topic)
-            for topic in database.list_scheduled_topic_profiles(include_paused=True)
-        ],
-        "legacy_digests": database.list_digests(include_archived=True),
-    }
-
-
 def _scheduled_topic_profile_response(topic: dict[str, Any]) -> dict[str, Any]:
     topic_id = str(topic["topic_id"])
     latest = database.get_latest_exploration(topic_id=topic_id, mode="scheduled")
@@ -1146,6 +1132,20 @@ def create_feedback(payload: FeedbackCreate) -> dict[str, Any]:
 
 @delivery_router.get("/brief", response_class=HTMLResponse, include_in_schema=False)
 def latest_brief_html() -> HTMLResponse:
+    exploration = get_latest_completed_production_exploration()
+    if exploration is not None:
+        html = explore.read_brief_html(str(exploration["exploration_id"]))
+        if html is not None:
+            return HTMLResponse(
+                _issue_html_for_display(
+                    html,
+                    exploration.get("finished_at"),
+                    exploration=exploration,
+                )
+            )
+
+    # Legacy issue storage remains a readability fallback for installations
+    # that have not produced a production exploration brief yet.
     digest = _canonical_digest()
     if digest is None:
         return HTMLResponse(_empty_brief_html("No active digest is configured yet."), status_code=404)

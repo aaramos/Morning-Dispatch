@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ChangeEvent } from "react";
+import type { ChangeEvent, FormEvent } from "react";
 import { api } from "../../lib/api";
 import { loadSessionValue } from "../../lib/drafts";
 import { BrandMark } from "../BrandMark";
@@ -50,6 +50,12 @@ import { GmailAllowlistGroup } from "./GmailAllowlistGroup";
 import { LibrarySection } from "./LibrarySection";
 import { ReportingTabContent } from "./ReportingTabContent";
 import { SecretHealthPanel } from "./SecretHealthPanel";
+import {
+  mergeLibraryActivity,
+  type AdminLibraryActivity,
+  type AdminLibraryMeta,
+  type AdminLibraryResponse,
+} from "./adminLibrary";
 
 export function AdminApp() {
   const requestedTab = new URLSearchParams(window.location.search).get("tab") ?? "status";
@@ -73,6 +79,10 @@ export function AdminApp() {
   const [status, setStatus] = useState<AdminStatus | null>(null);
   const [sources, setSources] = useState<SourceStatusResponse | null>(null);
   const [library, setLibrary] = useState<LibraryResponse>({ explorations: [], deleted_explorations: [], topics: [], digests: [], legacy_digests: [] });
+  const [libraryMeta, setLibraryMeta] = useState<AdminLibraryMeta | null>(null);
+  const [libraryPage, setLibraryPage] = useState(1);
+  const [librarySearch, setLibrarySearch] = useState("");
+  const [librarySearchDraft, setLibrarySearchDraft] = useState("");
   const [message, setMessage] = useState("Loading Admin...");
   const [busy, setBusy] = useState(false);
   const [explorationSort, setExplorationSort] = useState<SortMode>(() => loadSessionValue("admin.explorationSort", "recent"));
@@ -165,10 +175,15 @@ export function AdminApp() {
   }, [library.digests, library.explorations]);
 
   const loadAdmin = useCallback(async () => {
+    const libraryParams = new URLSearchParams({
+      page: String(libraryPage),
+      page_size: "25",
+    });
+    if (librarySearch) libraryParams.set("search", librarySearch);
     const [nextStatus, nextSources, nextLibrary, nextBriefSettings, nextAllowlist] = await Promise.all([
       api<AdminStatus>("/api/admin/status").catch(() => null),
       api<SourceStatusResponse>("/api/explore/source-status").catch(() => null),
-      api<LibraryResponse>("/api/admin/library").catch(() => ({ explorations: [], deleted_explorations: [], topics: [], digests: [], legacy_digests: [] })),
+      api<AdminLibraryResponse>(`/api/admin/library?${libraryParams}`).catch(() => null),
       api<BriefSettingsResponse>("/api/admin/brief-settings").catch(() => null),
       api<GmailAllowlistResponse>("/api/admin/gmail/allowlist").catch(() => null),
     ]);
@@ -180,7 +195,10 @@ export function AdminApp() {
       setDefaultControlsDraft(nextBriefSettings.defaults);
       setPipelineLimitsDraft(nextBriefSettings.pipeline_limits ?? defaultPipelineLimits);
     }
-    setLibrary(nextLibrary);
+    if (nextLibrary) {
+      setLibrary(nextLibrary);
+      setLibraryMeta(nextLibrary.meta);
+    }
     const preferredLocalModel = nextStatus?.model?.catalog.selected_local_model
       ?? nextStatus?.model?.local_model
       ?? nextStatus?.model?.catalog.models[0]?.id
@@ -189,7 +207,7 @@ export function AdminApp() {
     setJobModel((current) => current || preferredLocalModel);
     setModelRoutes(routeDraftFromStatus(nextStatus));
     setMessage(nextStatus?.health?.headline ?? "Admin ready");
-  }, []);
+  }, [libraryPage, librarySearch]);
 
   useEffect(() => {
     void loadAdmin();
@@ -198,10 +216,16 @@ export function AdminApp() {
   useEffect(() => {
     if (!hasActiveLibraryBuilds) return;
     const timer = window.setInterval(() => {
-      void loadAdmin();
+      void api<AdminLibraryActivity>("/api/admin/library/activity")
+        .then((activity) => {
+          const merged = mergeLibraryActivity(library, activity);
+          setLibrary(merged.library);
+          if (merged.terminalDetected) void loadAdmin();
+        })
+        .catch(() => undefined);
     }, 2200);
     return () => window.clearInterval(timer);
-  }, [hasActiveLibraryBuilds, loadAdmin]);
+  }, [hasActiveLibraryBuilds, library, loadAdmin]);
 
   useEffect(() => {
     if (!issueRun) return;
@@ -239,6 +263,12 @@ export function AdminApp() {
     const url = new URL(window.location.href);
     url.searchParams.set("tab", nextTab);
     window.history.replaceState(null, "", url);
+  }
+
+  function submitLibrarySearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLibraryPage(1);
+    setLibrarySearch(librarySearchDraft.trim());
   }
 
   async function runVerification(publish = false, forcePodcastRefresh = false) {
@@ -1237,6 +1267,37 @@ export function AdminApp() {
 
       {tab === "library" ? (
         <section className="admin-panel">
+          <form className="settings-grid" onSubmit={submitLibrarySearch}>
+            <label>
+              Search saved research
+              <input
+                type="search"
+                value={librarySearchDraft}
+                onChange={(event) => setLibrarySearchDraft(event.target.value)}
+                placeholder="Topic, statement, or run ID"
+              />
+            </label>
+            <div className="button-row">
+              <button type="submit">Search</button>
+              {librarySearch ? (
+                <button
+                  type="button"
+                  className="secondary-action"
+                  onClick={() => {
+                    setLibrarySearchDraft("");
+                    setLibrarySearch("");
+                    setLibraryPage(1);
+                  }}
+                >
+                  Clear
+                </button>
+              ) : null}
+            </div>
+            <small className="muted">
+              Page {libraryMeta?.page ?? libraryPage}
+              {libraryMeta ? ` · ${libraryMeta.totals.explorations ?? 0} builds` : ""}
+            </small>
+          </form>
           {scheduledDeliveryFailures.length ? (
             <ScheduledDeliveryAlert failures={scheduledDeliveryFailures} onChanged={loadAdmin} />
           ) : null}
@@ -1403,6 +1464,24 @@ export function AdminApp() {
               );
             })}
           </LibrarySection>
+          <div className="button-row">
+            <button
+              type="button"
+              className="secondary-action"
+              disabled={libraryPage <= 1}
+              onClick={() => setLibraryPage((current) => Math.max(1, current - 1))}
+            >
+              Previous page
+            </button>
+            <button
+              type="button"
+              className="secondary-action"
+              disabled={!libraryMeta?.has_more}
+              onClick={() => setLibraryPage((current) => current + 1)}
+            >
+              Next page
+            </button>
+          </div>
           {library.deleted_explorations.length ? (
             <section className="library-section deleted-library-section">
               <div className="library-section-header">

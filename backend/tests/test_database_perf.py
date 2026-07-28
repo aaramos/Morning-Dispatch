@@ -101,7 +101,11 @@ def test_update_exploration_progress_returns_bool(monkeypatch, tmp_path) -> None
 
     stored = database.get_exploration(exploration["exploration_id"])
     assert stored is not None
-    assert stored["progress"] == {"queue": {"status": "running"}}
+    assert stored["progress"]["queue"] == {"status": "running"}
+    assert [event["event"] for event in stored["progress"]["decision_events"]] == [
+        "exploration_created",
+        "build_status",
+    ]
 
 
 def test_list_explorations_summary_only_trims_heavy_progress(monkeypatch, tmp_path) -> None:

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -19,6 +19,12 @@ from backend.agents.digestor.gmail import required_scopes
 from backend.agents.digestor.podcast import discover_podcasts
 from backend.app.core.config import Settings, ensure_runtime_dirs, get_settings, reset_settings_cache
 from backend.app.db import database
+from backend.app.db.explorations import (
+    get_exploration,
+    list_exploration_events,
+    list_explorations_page,
+)
+from backend.app.db.research import get_brief_evaluation
 from backend.app.services import (
     email_delivery,
     brief_settings,
@@ -134,6 +140,23 @@ def require_admin_network(request: Request) -> None:
 
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(require_admin_network)])
+
+_ADMIN_LIBRARY_MAX_BYTES = 150 * 1024
+_ADMIN_DETAIL_MAX_BYTES = 128 * 1024
+_TOPIC_PROFILE_SUMMARY_KEYS = {
+    "name",
+    "statement",
+    "scope",
+    "source_selection",
+    "lookback_hours",
+    "recency_weighting",
+    "content_limits",
+    "pipeline_limits",
+    "schedule_config",
+    "delivery_config",
+    "status",
+    "scheduled_research_version",
+}
 
 
 @router.get("/gmail/status")
@@ -276,6 +299,304 @@ def v2_shadow_runs(
             limit=max(1, min(limit, 200)),
         ),
     }
+
+
+def _topic_library_summary(topic: dict[str, Any]) -> dict[str, Any]:
+    profile = topic.get("profile") if isinstance(topic.get("profile"), dict) else {}
+    summarized_profile = {
+        key: profile[key]
+        for key in _TOPIC_PROFILE_SUMMARY_KEYS
+        if key in profile
+    }
+    summarized_profile.setdefault("statement", topic.get("statement"))
+    return {
+        "topic_id": topic.get("topic_id"),
+        "statement": topic.get("statement"),
+        "schedule": topic.get("schedule"),
+        "scheduled_research_version": int(
+            topic.get("scheduled_research_version") or 1
+        ),
+        "created_at": topic.get("created_at"),
+        "updated_at": topic.get("updated_at"),
+        "profile": summarized_profile,
+    }
+
+
+def _filter_topic_page(
+    topics: list[dict[str, Any]],
+    *,
+    search: str,
+    page: int,
+    page_size: int,
+) -> tuple[list[dict[str, Any]], int]:
+    needle = search.strip().casefold()
+    filtered = [
+        topic
+        for topic in topics
+        if not needle
+        or needle in str(topic.get("topic_id") or "").casefold()
+        or needle in str(topic.get("statement") or "").casefold()
+        or needle in str(topic.get("profile", {}).get("name") or "").casefold()
+    ]
+    start = (page - 1) * page_size
+    return filtered[start : start + page_size], len(filtered)
+
+
+def _scheduled_topic_summary(topic: dict[str, Any]) -> dict[str, Any]:
+    summary = _topic_library_summary(topic)
+    latest = database.get_latest_exploration(
+        topic_id=str(topic["topic_id"]),
+        mode="scheduled",
+    )
+    if latest is not None:
+        latest["progress"] = database._summarize_exploration_progress(
+            dict(latest.get("progress") or {})
+        )
+    summary["latest_exploration"] = latest
+    summary["next_run_at"] = scheduler.next_topic_profile_run_at(
+        topic,
+        latest,
+    ).isoformat(timespec="seconds")
+    return summary
+
+
+def _payload_bytes(payload: dict[str, Any]) -> int:
+    return len(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+
+
+def _compact_exploration_summary(exploration: dict[str, Any]) -> dict[str, Any]:
+    compact = dict(exploration)
+    progress = dict(compact.get("progress") or {})
+    for key in (
+        "requested_source_issues",
+        "source_audit_issues",
+        "source_filter_notes",
+    ):
+        value = progress.get(key)
+        if isinstance(value, list):
+            progress[key] = value[:10]
+    sources = progress.get("sources")
+    if isinstance(sources, dict):
+        progress["sources"] = dict(list(sources.items())[:25])
+    compact["progress"] = progress
+    return compact
+
+
+def _enforce_library_payload_bound(payload: dict[str, Any]) -> dict[str, Any]:
+    meta = payload["meta"]
+    meta["payload_limit_bytes"] = _ADMIN_LIBRARY_MAX_BYTES
+    meta["truncated_for_payload"] = False
+    meta["payload_bytes"] = 0
+    while _payload_bytes(payload) >= _ADMIN_LIBRARY_MAX_BYTES:
+        removable = max(
+            (
+                ("explorations", len(payload["explorations"])),
+                ("deleted_explorations", len(payload["deleted_explorations"])),
+                ("topics", len(payload["topics"])),
+                ("digests", len(payload["digests"])),
+                ("legacy_digests", len(payload["legacy_digests"])),
+            ),
+            key=lambda item: item[1],
+        )
+        if removable[1] <= 0:
+            break
+        payload[removable[0]].pop()
+        meta["truncated_for_payload"] = True
+    meta["payload_bytes"] = _payload_bytes(payload)
+    meta["payload_bytes"] = _payload_bytes(payload)
+    return payload
+
+
+@router.get("/library")
+def admin_library(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    search: str = Query(default="", max_length=200),
+    status: str | None = Query(default=None),
+) -> dict[str, Any]:
+    try:
+        database.purge_expired_deleted_explorations()
+    except Exception:
+        logger.exception("Retention purge failed while loading Admin library")
+    try:
+        explorations, exploration_total = list_explorations_page(
+            page=page,
+            page_size=page_size,
+            search=search,
+            status=status,
+        )
+        deleted, deleted_total = list_explorations_page(
+            page=page,
+            page_size=min(page_size, 25),
+            search=search,
+            only_deleted=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    topics, topic_total = _filter_topic_page(
+        database.list_topic_profiles(),
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+    scheduled_topics, digest_total = _filter_topic_page(
+        database.list_scheduled_topic_profiles(include_paused=True),
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+    legacy = database.list_digests(include_archived=True)
+    needle = search.strip().casefold()
+    if needle:
+        legacy = [
+            digest
+            for digest in legacy
+            if needle in str(digest.get("name") or "").casefold()
+            or needle in str(digest.get("interest") or "").casefold()
+        ]
+    legacy_total = len(legacy)
+    start = (page - 1) * page_size
+    payload = {
+        "explorations": [_compact_exploration_summary(item) for item in explorations],
+        "deleted_explorations": [
+            _compact_exploration_summary(item) for item in deleted
+        ],
+        "topics": [_topic_library_summary(topic) for topic in topics],
+        "digests": [_scheduled_topic_summary(topic) for topic in scheduled_topics],
+        "legacy_digests": legacy[start : start + page_size],
+        "meta": {
+            "page": page,
+            "page_size": page_size,
+            "search": search,
+            "status": status,
+            "totals": {
+                "explorations": exploration_total,
+                "deleted_explorations": deleted_total,
+                "topics": topic_total,
+                "digests": digest_total,
+                "legacy_digests": legacy_total,
+            },
+            "has_more": any(
+                total > page * page_size
+                for total in (
+                    exploration_total,
+                    topic_total,
+                    digest_total,
+                    legacy_total,
+                )
+            ),
+            "detail_path_template": (
+                "/api/admin/library/explorations/{exploration_id}"
+            ),
+        },
+    }
+    return _enforce_library_payload_bound(payload)
+
+
+@router.get("/library/activity")
+def admin_library_activity() -> dict[str, Any]:
+    queued, _ = list_explorations_page(
+        page=1,
+        page_size=100,
+        status="queued",
+    )
+    running, _ = list_explorations_page(
+        page=1,
+        page_size=100,
+        status="running",
+    )
+    items = sorted(
+        [_compact_exploration_summary(item) for item in (*queued, *running)],
+        key=lambda item: str(item.get("started_at") or ""),
+        reverse=True,
+    )
+    active_count = len(items)
+    payload = {
+        "items": items,
+        "meta": {
+            "active_count": active_count,
+            "returned": len(items),
+            "truncated": False,
+            "poll_after_ms": 2_200,
+            "payload_bytes": 0,
+        },
+    }
+    while _payload_bytes(payload) >= 64 * 1024 and payload["items"]:
+        payload["items"].pop()
+        payload["meta"]["returned"] = len(payload["items"])
+        payload["meta"]["truncated"] = True
+    payload["meta"]["payload_bytes"] = _payload_bytes(payload)
+    return payload
+
+
+def _bounded_detail_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    payload["meta"]["payload_bytes"] = 0
+    if _payload_bytes(payload) < _ADMIN_DETAIL_MAX_BYTES:
+        payload["meta"]["payload_bytes"] = _payload_bytes(payload)
+        return payload
+    exploration = payload["exploration"]
+    progress = dict(exploration.get("progress") or {})
+    progress.pop("_intermediates", None)
+    brief = progress.get("brief")
+    if isinstance(brief, dict):
+        brief.pop("snapshot", None)
+    exploration["progress"] = progress
+    payload["meta"]["truncated"] = True
+    if _payload_bytes(payload) >= _ADMIN_DETAIL_MAX_BYTES:
+        exploration["progress"] = database._summarize_exploration_progress(progress)
+    if _payload_bytes(payload) >= _ADMIN_DETAIL_MAX_BYTES:
+        payload["topic"] = (
+            _topic_library_summary(payload["topic"])
+            if isinstance(payload.get("topic"), dict)
+            else None
+        )
+    while (
+        _payload_bytes(payload) >= _ADMIN_DETAIL_MAX_BYTES
+        and payload.get("events")
+    ):
+        payload["events"].pop(0)
+    payload["meta"]["payload_bytes"] = _payload_bytes(payload)
+    payload["meta"]["payload_bytes"] = _payload_bytes(payload)
+    return payload
+
+
+@router.get("/library/explorations/{exploration_id}")
+def admin_library_detail(exploration_id: str) -> dict[str, Any]:
+    exploration = get_exploration(exploration_id)
+    if (
+        exploration is None
+        or str(exploration.get("execution_kind") or "production") != "production"
+    ):
+        raise HTTPException(status_code=404, detail="Exploration not found")
+    topic = database.get_topic_profile(str(exploration["topic_id"]))
+    evaluation = get_brief_evaluation(exploration_id)
+    payload = {
+        "exploration": exploration,
+        "topic": topic,
+        "events": list_exploration_events(exploration_id, limit=100),
+        "evaluation": (
+            {
+                "evaluation_id": evaluation.evaluation_id,
+                "objective_coverage": evaluation.objective_coverage,
+                "evidence_quality": evaluation.evidence_quality,
+                "source_diversity": evaluation.source_diversity,
+                "duplication_score": evaluation.duplication_score,
+                "user_rating": evaluation.user_rating,
+                "feedback_reason": evaluation.feedback_reason,
+                "evaluated_at": evaluation.evaluated_at,
+            }
+            if evaluation
+            else None
+        ),
+        "meta": {
+            "payload_limit_bytes": _ADMIN_DETAIL_MAX_BYTES,
+            "truncated": False,
+        },
+    }
+    return _bounded_detail_payload(payload)
 
 
 def _release_info() -> dict[str, str | None]:
