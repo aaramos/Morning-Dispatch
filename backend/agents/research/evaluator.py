@@ -70,7 +70,9 @@ def _objective_coverage(
     return _score(sum(objective in corpus for objective in objectives) / len(objectives))
 
 
-def _unsupported_claim_rate(items: List[Dict[str, Any]]) -> float:
+def _unsupported_claim_rate(
+    items: List[Dict[str, Any]],
+) -> tuple[float, bool]:
     unsupported = 0.0
     total = 0.0
     for item in items:
@@ -84,7 +86,7 @@ def _unsupported_claim_rate(items: List[Dict[str, Any]]) -> float:
             unsupported += 1
         elif item.get("supported") is True:
             total += 1
-    return _score(unsupported / total) if total else 0.0
+    return (_score(unsupported / total), True) if total else (0.0, False)
 
 
 def _query_efficiency(items: List[Dict[str, Any]], context: Mapping[str, Any]) -> float:
@@ -192,18 +194,22 @@ def evaluate_completed_brief(
         if items
         else 0.0
     )
-    novelty = _average(
-        [
-            _score(
-                item.get("novelty_score")
-                if item.get("novelty_score") is not None
-                else 0.0
-                if item.get("previously_seen")
-                else 1.0
-            )
-            for item in items
-        ],
-        0.0,
+    novelty_measurements = [
+        _score(
+            item.get("novelty_score")
+            if item.get("novelty_score") is not None
+            else 0.0
+        )
+        for item in items
+        if item.get("novelty_score") is not None
+        or item.get("previously_seen") is True
+    ]
+    novelty = _average(novelty_measurements, 0.0)
+    unsupported_claim_rate, claims_measured = _unsupported_claim_rate(items)
+    raw_model_cost = (
+        context.get("model_cost")
+        if context.get("model_cost") is not None
+        else context.get("model_cost_usd")
     )
     feedback_score = (
         _score((int(user_rating) - 1) / 4.0)
@@ -219,16 +225,12 @@ def evaluate_completed_brief(
         duplication_score=uniqueness,
         uniqueness_score=uniqueness,
         novelty_score=novelty,
-        unsupported_claim_rate=_unsupported_claim_rate(items),
+        unsupported_claim_rate=unsupported_claim_rate,
         query_efficiency=_query_efficiency(items, context),
         source_failure_rate=_source_failure_rate(context),
         reading_target_adherence=_reading_target_adherence(items, context),
         user_feedback_score=feedback_score,
-        model_cost=_nonnegative(
-            context.get("model_cost")
-            or context.get("model_cost_usd")
-            or context.get("model_call_count")
-        ),
+        model_cost=_nonnegative(raw_model_cost),
         time_cost_seconds=_nonnegative(
             context.get("time_cost_seconds")
             or context.get("duration_seconds")
@@ -249,6 +251,14 @@ def evaluate_completed_brief(
             "productive_query_count": int(
                 _nonnegative(context.get("productive_query_count"))
             ),
+            "model_call_count": int(
+                _nonnegative(context.get("model_call_count"))
+            ),
+            "measured_dimensions": {
+                "novelty": bool(novelty_measurements),
+                "unsupported_claim_rate": claims_measured,
+                "model_cost": raw_model_cost is not None,
+            },
         },
         user_rating=int(user_rating) if user_rating is not None else None,
         feedback_reason=_bounded_reason(feedback_reason),

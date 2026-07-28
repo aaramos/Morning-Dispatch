@@ -57,3 +57,71 @@ def test_duplication_score_is_measured_from_items():
     evaluation = evaluate_completed_brief(exp["exploration_id"], items)
 
     assert evaluation.duplication_score == pytest.approx(0.67)
+
+
+def test_unmeasured_dimensions_are_not_reported_as_perfect_or_monetary_cost():
+    from backend.app.db.topics import upsert_topic_profile
+    from backend.app.db.explorations import create_exploration
+
+    topic = upsert_topic_profile(
+        {"topic_id": "top_eval_unmeasured", "statement": "Unmeasured dimensions"}
+    )
+    exp = create_exploration(
+        topic_id=topic["topic_id"],
+        mode="show_now",
+        source_selection={"web_search": True},
+    )
+
+    evaluation = evaluate_completed_brief(
+        exp["exploration_id"],
+        [{"url": "https://example.com/a", "title": "Story", "score": 0.8}],
+        context={"model_call_count": 7},
+    )
+
+    assert evaluation.novelty_score == 0.0
+    assert evaluation.unsupported_claim_rate == 0.0
+    assert evaluation.model_cost == 0.0
+    assert evaluation.metrics["model_call_count"] == 7
+    assert evaluation.metrics["measured_dimensions"] == {
+        "novelty": False,
+        "unsupported_claim_rate": False,
+        "model_cost": False,
+    }
+
+
+def test_explicit_quality_dimensions_are_marked_as_measured():
+    from backend.app.db.topics import upsert_topic_profile
+    from backend.app.db.explorations import create_exploration
+
+    topic = upsert_topic_profile(
+        {"topic_id": "top_eval_measured", "statement": "Measured dimensions"}
+    )
+    exp = create_exploration(
+        topic_id=topic["topic_id"],
+        mode="show_now",
+        source_selection={"web_search": True},
+    )
+
+    evaluation = evaluate_completed_brief(
+        exp["exploration_id"],
+        [
+            {
+                "url": "https://example.com/a",
+                "title": "Story",
+                "score": 0.8,
+                "novelty_score": 0.75,
+                "claim_count": 4,
+                "unsupported_claims": 1,
+            }
+        ],
+        context={"model_cost_usd": 0.0125, "model_call_count": 3},
+    )
+
+    assert evaluation.novelty_score == 0.75
+    assert evaluation.unsupported_claim_rate == 0.25
+    assert evaluation.model_cost == 0.0125
+    assert evaluation.metrics["measured_dimensions"] == {
+        "novelty": True,
+        "unsupported_claim_rate": True,
+        "model_cost": True,
+    }
