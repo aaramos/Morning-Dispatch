@@ -863,7 +863,10 @@ class _DeterministicModelClient:
                 "items": [
                     {
                         "id": str(item["id"]),
-                        "title": f"Benchmark evidence {item['id']}",
+                        "title": (
+                            f"Benchmark evidence: "
+                            f"{str(item.get('title') or item['id'])}"
+                        )[:180],
                         "summary": (
                             "Grounded deterministic summary preserving the "
                             "benchmark-required evidence."
