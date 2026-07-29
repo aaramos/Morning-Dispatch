@@ -17,12 +17,14 @@ describe("ResearchStartPanel", () => {
     );
 
     expect(screen.getByRole("heading", { name: "What should Dispatch research?" })).toBeTruthy();
+    const request = screen.getByLabelText("Research request");
     expect(screen.getByDisplayValue("Track important AI releases")).toBeTruthy();
+    expect(request.getAttribute("rows")).toBe("9");
     expect(screen.queryByText("Current interpretation")).toBeNull();
     expect(screen.queryByText("Reading level")).toBeNull();
     expect(screen.queryByText("Source window")).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("Research request"), {
+    fireEvent.change(request, {
       target: { value: "Track reliable agent systems" },
     });
     expect(onChange).toHaveBeenCalledWith("Track reliable agent systems");
