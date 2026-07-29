@@ -15,12 +15,15 @@ async def attempt_structured_repair(
     raw_response: str,
     validation_error: str,
     repair_llm_call: Callable[[str, str], Awaitable[str]],
+    *,
+    contract: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Attempt one structured repair turn on an invalid planner response."""
     user_prompt = (
         f"The following JSON response failed validation:\n"
         f"Validation Error: {validation_error}\n\n"
         f"Original Response:\n{raw_response}\n\n"
+        f"{contract}\n\n"
         f"Please repair the JSON and return only valid JSON adhering to the schema."
     )
 

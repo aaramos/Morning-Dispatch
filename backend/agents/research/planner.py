@@ -725,6 +725,8 @@ def _planner_prompt(
     seen: set[StructuralIdentity],
     allowed_actions: set[PlannerActionKind],
     budget: ResearchExecutionBudget,
+    *,
+    require_interview_profile_patch: bool = False,
 ) -> str:
     seen_payload = [
         {"kind": kind, "target": target, "purpose_key": purpose}
@@ -741,7 +743,7 @@ def _planner_prompt(
         0,
         budget.limits.max_probe_actions - budget.probe_actions,
     )
-    return (
+    prompt = (
         f"Current UTC date: {datetime.now(UTC).date().isoformat()}\n"
         f"Research Statement: {statement}\n"
         f"Current Profile: {json.dumps(profile, sort_keys=True)}\n"
@@ -752,6 +754,89 @@ def _planner_prompt(
         "Determine the next action using only the allowed actions. Do not repeat any "
         "listed structural uncertainty. Never probe a source listed as already probed; "
         "each source probe already performs bounded adaptive query mutation internally."
+    )
+    if profile.get("_interview_required", True) is True:
+        prompt += _interview_output_contract(
+            allowed_actions,
+            require_profile_patch=require_interview_profile_patch,
+        )
+    return prompt
+
+
+def _interview_output_contract(
+    allowed_actions: set[PlannerActionKind],
+    *,
+    require_profile_patch: bool,
+) -> str:
+    """Make the interview union visible to models that ignore response_format.
+
+    oMLX receives the strict JSON Schema out-of-band, but some local chat
+    templates only honor the JSON-object constraint and never expose nested
+    required fields to the model. This prompt-side contract contains structure,
+    not question content, so every user-facing question remains model-generated.
+    """
+
+    shapes: list[str] = []
+    if PlannerActionKind.ASK in allowed_actions:
+        ask_shape: Dict[str, Any] = {
+            "action": "ask",
+            "confidence": "<number from 0 to 1>",
+            "summary": (
+                "<brief topic-specific acknowledgement; no question here>"
+            ),
+            "uncertainty": {
+                "kind": (
+                    "<choose exactly one of: "
+                    + ", ".join(kind.value for kind in UncertaintyKind)
+                    + ">"
+                ),
+                "target": "<topic-specific missing requirement>",
+                "question": "<one natural topic-specific question>",
+                "reason": "<how the answer changes the search strategy>",
+                "expected_information_gain": "<number from 0.5 to 1>",
+            },
+        }
+        if require_profile_patch:
+            ask_shape["profile_patch"] = {
+                "search_queries": [
+                    "<query rebuilt from the request and interview answers>"
+                ]
+            }
+        shapes.append(json.dumps(ask_shape, ensure_ascii=False))
+
+    if PlannerActionKind.START_BUILD in allowed_actions:
+        start_shape: Dict[str, Any] = {
+            "action": "start_build",
+            "confidence": "<number from 0 to 1>",
+            "summary": "<natural acknowledgement that research can begin>",
+        }
+        if require_profile_patch:
+            start_shape["profile_patch"] = {
+                "search_queries": [
+                    "<query rebuilt from the request and interview answers>"
+                ]
+            }
+        shapes.append(json.dumps(start_shape, ensure_ascii=False))
+
+    if PlannerActionKind.REPORT_BLOCKER in allowed_actions:
+        shapes.append(
+            json.dumps(
+                {
+                    "action": "report_blocker",
+                    "confidence": "<number from 0 to 1>",
+                    "summary": "<specific capability or model blocker>",
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    return (
+        "\n\nINTERVIEW JSON CONTRACT\n"
+        "Return exactly one JSON object using one allowed shape below. Include every "
+        "field shown for that shape. Replace every angle-bracketed description with "
+        "content derived from this user's request; never copy placeholder text. Do "
+        "not add fields from another shape.\n"
+        + "\n".join(shapes)
     )
 
 
@@ -793,7 +878,25 @@ async def _parse_with_one_repair(
         return None, "model_calls_budget_exhausted"
     metrics["repairs"] = int(metrics.get("repairs", 0)) + 1
     metrics["model_calls"] = int(metrics.get("model_calls", 0)) + 1
-    repaired = await attempt_structured_repair(raw_response, error, llm_call)
+    interview_actions = {
+        PlannerActionKind.ASK,
+        PlannerActionKind.START_BUILD,
+        PlannerActionKind.REPORT_BLOCKER,
+    }
+    repair_contract = (
+        _interview_output_contract(
+            allowed_actions,
+            require_profile_patch=require_interview_profile_patch,
+        )
+        if allowed_actions <= interview_actions
+        else ""
+    )
+    repaired = await attempt_structured_repair(
+        raw_response,
+        error,
+        llm_call,
+        contract=repair_contract,
+    )
     if not repaired:
         return None, error
     repaired["session_id"] = session_id
@@ -871,6 +974,7 @@ async def plan_next_action(
         seen,
         allowed_actions,
         budget,
+        require_interview_profile_patch=require_interview_profile_patch,
     )
     action: Optional[PlannerAction] = None
     error: Optional[str] = None

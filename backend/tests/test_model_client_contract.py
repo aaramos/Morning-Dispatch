@@ -246,7 +246,13 @@ async def test_opening_interview_schema_only_allows_question_or_honest_blocker(
             json_mode: bool,
             response_schema: dict | None = None,
         ):
-            calls.append({"system": system, "schema": response_schema})
+            calls.append(
+                {
+                    "system": system,
+                    "prompt": prompt,
+                    "schema": response_schema,
+                }
+            )
 
             class FakeResp:
                 content = json.dumps(
@@ -300,6 +306,10 @@ async def test_opening_interview_schema_only_allows_question_or_honest_blocker(
         for branch in calls[0]["schema"]["oneOf"]
     }
     assert allowed == {"ask", "report_blocker"}
+    assert "INTERVIEW JSON CONTRACT" in calls[0]["prompt"]
+    assert '"expected_information_gain"' in calls[0]["prompt"]
+    assert "<one natural topic-specific question>" in calls[0]["prompt"]
+    assert "Which decisions should" not in calls[0]["prompt"]
     assert action.action_kind == PlannerActionKind.ASK
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from backend.agents.research.planner import plan_next_action
 from backend.agents.research.types import (
@@ -116,3 +118,67 @@ async def test_model_budget_blocks_repair_before_second_model_call():
     assert action.action_kind == PlannerActionKind.REPORT_BLOCKER
     assert action.metrics["stop_reason"] == "model_calls_budget_exhausted"
     assert action.metrics["budget"]["model_calls"] == 1
+
+
+@pytest.mark.anyio
+async def test_incomplete_local_interview_payload_repairs_with_visible_contract():
+    from backend.app.db.research import create_research_session
+
+    statement = "Plan a two-week bus trip through Baja California"
+    session = create_research_session(statement, {})
+    prompts: list[str] = []
+
+    async def local_model(system: str, user: str) -> str:
+        prompts.append(user)
+        if len(prompts) == 1:
+            return json.dumps(
+                {
+                    "action": "ask",
+                    "summary": "I can help shape the route.",
+                    "uncertainty": {
+                        "question": (
+                            "Where should the Baja bus journey begin and end?"
+                        )
+                    },
+                }
+            )
+        assert "INTERVIEW JSON CONTRACT" in user
+        assert '"kind"' in user
+        assert '"expected_information_gain"' in user
+        return json.dumps(
+            {
+                "action": "ask",
+                "confidence": 0.94,
+                "summary": (
+                    "I can map the two-week route around realistic bus legs."
+                ),
+                "uncertainty": {
+                    "kind": "scope_boundary",
+                    "target": "route_endpoints",
+                    "question": (
+                        "Where should the Baja bus journey begin and end?"
+                    ),
+                    "reason": (
+                        "The endpoints determine the feasible route and stops."
+                    ),
+                    "expected_information_gain": 0.9,
+                },
+            }
+        )
+
+    action = await plan_next_action(
+        session_id=session["session_id"],
+        statement=statement,
+        profile=session["profile"],
+        resolved_uncertainty_ids=[],
+        llm_call=local_model,
+    )
+
+    assert len(prompts) == 2
+    assert "INTERVIEW JSON CONTRACT" in prompts[0]
+    assert action.action_kind == PlannerActionKind.ASK
+    assert action.uncertainty is not None
+    assert action.uncertainty.question == (
+        "Where should the Baja bus journey begin and end?"
+    )
+    assert action.metrics["repairs"] == 1
