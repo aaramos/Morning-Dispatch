@@ -16,14 +16,32 @@ export type AdminLibraryResponse = LibraryResponse & {
   meta: AdminLibraryMeta;
 };
 
+export type AdminLibraryActivityItem = Exploration & {
+  display_name: string;
+  queue_position: number | null;
+  current_stage: string | null;
+  elapsed_seconds: number;
+  heartbeat_at: string;
+  latest_event: {
+    sequence?: number;
+    timestamp?: string;
+    event?: string;
+    summary?: string;
+    status?: string;
+  } | null;
+};
+
 export type AdminLibraryActivity = {
-  items: Exploration[];
+  items: AdminLibraryActivityItem[];
+  recent_items?: AdminLibraryActivityItem[];
   meta: {
     active_count: number;
     returned: number;
+    recent_count?: number;
     truncated: boolean;
     poll_after_ms: number;
     payload_bytes: number;
+    server_time?: string;
   };
 };
 

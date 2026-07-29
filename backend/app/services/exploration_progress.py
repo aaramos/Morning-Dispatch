@@ -46,6 +46,16 @@ def _set_pipeline_stage(progress: dict[str, Any], stage: str, value: str) -> Non
     progress["pipeline"] = pipeline
 
 
+def _fail_running_pipeline_stages(progress: dict[str, Any]) -> None:
+    """Prevent terminal builds from retaining a misleading running stage."""
+    pipeline = dict(progress.get("pipeline", {}))
+    for stage, value in pipeline.items():
+        if value == "running":
+            pipeline[stage] = "failed"
+    pipeline["done"] = "failed"
+    progress["pipeline"] = pipeline
+
+
 def _set_source_status(progress: dict[str, Any], adapter_status: Any) -> None:
     sources = dict(progress.get("sources", {}))
     source_status = {

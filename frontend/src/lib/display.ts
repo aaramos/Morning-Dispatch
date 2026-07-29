@@ -64,7 +64,15 @@ export function progressDetail(exploration: Exploration): string {
     && exploration.research_version === 2
     && exploration.progress.agentic_blocker?.status === "blocked"
   ) {
-    return "A required V2 AI step could not complete. You can retry the same V2 build.";
+    const blocker = exploration.progress.agentic_blocker;
+    const stage = formatStage(blocker.stage);
+    if (blocker.code === "model_timeout") {
+      return `${stage} model processing timed out before the brief was finished. No brief was generated.`;
+    }
+    if (blocker.code === "budget_exhausted") {
+      return `${stage} could not finish within the configured execution limits. No brief was generated.`;
+    }
+    return `${stage} AI processing could not complete. No brief was generated.`;
   }
   if (exploration.status === "failed") return exploration.progress.error ?? "The build stopped before the brief was ready.";
   if (isModelDegraded(exploration)) return modelDegradedMessage(exploration);

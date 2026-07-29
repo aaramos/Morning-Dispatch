@@ -50,12 +50,12 @@ import { GmailAllowlistGroup } from "./GmailAllowlistGroup";
 import { LibrarySection } from "./LibrarySection";
 import { ReportingTabContent } from "./ReportingTabContent";
 import { SecretHealthPanel } from "./SecretHealthPanel";
+import { ActiveExplorationsPanel } from "./ActiveExplorationsPanel";
 import {
-  mergeLibraryActivity,
-  type AdminLibraryActivity,
   type AdminLibraryMeta,
   type AdminLibraryResponse,
 } from "./adminLibrary";
+import { useAdminLibraryActivity } from "./useAdminLibraryActivity";
 
 export function AdminApp() {
   const requestedTab = new URLSearchParams(window.location.search).get("tab") ?? "status";
@@ -165,15 +165,6 @@ export function AdminApp() {
     [library.digests, status],
   );
   const modelOptions = status?.model?.catalog.models ?? [];
-  const hasActiveLibraryBuilds = useMemo(() => {
-    const activeExploration = library.explorations.some((item) => item.status === "queued" || item.status === "running");
-    const activeDigest = library.digests.some((topic) => {
-      const latest = topic.latest_exploration;
-      return latest?.status === "queued" || latest?.status === "running";
-    });
-    return activeExploration || activeDigest;
-  }, [library.digests, library.explorations]);
-
   const loadAdmin = useCallback(async () => {
     const libraryParams = new URLSearchParams({
       page: String(libraryPage),
@@ -213,19 +204,27 @@ export function AdminApp() {
     void loadAdmin();
   }, [loadAdmin]);
 
-  useEffect(() => {
-    if (!hasActiveLibraryBuilds) return;
-    const timer = window.setInterval(() => {
-      void api<AdminLibraryActivity>("/api/admin/library/activity")
-        .then((activity) => {
-          const merged = mergeLibraryActivity(library, activity);
-          setLibrary(merged.library);
-          if (merged.terminalDetected) void loadAdmin();
-        })
-        .catch(() => undefined);
-    }, 2200);
-    return () => window.clearInterval(timer);
-  }, [hasActiveLibraryBuilds, library, loadAdmin]);
+  const handleActivityTerminal = useCallback(() => {
+    void loadAdmin();
+  }, [loadAdmin]);
+  const activeLibraryState = useAdminLibraryActivity(
+    tab === "library",
+    handleActivityTerminal,
+  );
+  const activeLibraryItems = useMemo(
+    () => activeLibraryState.activity?.items ?? [],
+    [activeLibraryState.activity],
+  );
+  const activeExplorationIds = useMemo(
+    () => new Set(activeLibraryItems.map((item) => item.exploration_id)),
+    [activeLibraryItems],
+  );
+  const historicalExplorations = useMemo(
+    () => sortedExplorations.filter(
+      (item) => item.kind === "topic" || !activeExplorationIds.has(item.exploration.exploration_id),
+    ),
+    [activeExplorationIds, sortedExplorations],
+  );
 
   useEffect(() => {
     if (!issueRun) return;
@@ -572,6 +571,21 @@ export function AdminApp() {
       setMessage("Rebuild queued. Progress is shown in the row.");
     } catch (error) {
       setMessage(errorMessage(error, "Could not rebuild"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelActiveExploration(explorationId: string) {
+    setBusy(true);
+    try {
+      await api(`/api/explore/explorations/${explorationId}/cancel`, {
+        method: "POST",
+      });
+      await loadAdmin();
+      setMessage("Build stopped.");
+    } catch (error) {
+      setMessage(errorMessage(error, "Could not stop the build"));
     } finally {
       setBusy(false);
     }
@@ -1301,6 +1315,14 @@ export function AdminApp() {
           {scheduledDeliveryFailures.length ? (
             <ScheduledDeliveryAlert failures={scheduledDeliveryFailures} onChanged={loadAdmin} />
           ) : null}
+          <ActiveExplorationsPanel
+            items={activeLibraryItems}
+            recentItems={activeLibraryState.activity?.recent_items ?? []}
+            lastUpdatedAt={activeLibraryState.lastUpdatedAt}
+            connectionError={activeLibraryState.connectionError}
+            busy={busy}
+            onCancel={(explorationId) => void cancelActiveExploration(explorationId)}
+          />
           {issueDetails?.built_with_issues ? (
             <div className="issue-note admin-issue-note">
               <strong>Built with issues</strong>
@@ -1310,14 +1332,14 @@ export function AdminApp() {
             </div>
           ) : null}
           <LibrarySection
-            title="Explorations"
+            title="Exploration history"
             sort={explorationSort}
             onSort={setExplorationSort}
-            count={sortedExplorations.length}
+            count={historicalExplorations.length}
             expanded={explorationsExpanded}
             onToggle={() => setExplorationsExpanded((current) => !current)}
           >
-            {sortedExplorations.map((item) => {
+            {historicalExplorations.map((item) => {
               if (item.kind === "topic") {
                 return (
                   <article className="library-row" key={`topic-${item.topic.topic_id}`}>
@@ -1350,11 +1372,23 @@ export function AdminApp() {
               const isScheduledDigest = Boolean(item.topic?.schedule);
               return (
                 <article className="library-row" key={item.exploration.exploration_id}>
+                  <div className="library-row-heading">
+                    <div>
+                      <strong>{explorationLibraryName(item)}</strong>
+                      <small>
+                        {formatDateTime(item.exploration.finished_at ?? item.exploration.started_at)} · {formatSourceSelection(item.exploration.source_selection)}
+                        {item.topic ? ` · ${topicRecencyLabel(item.topic, defaultControlsDraft.lookback_hours)}` : ""}
+                      </small>
+                    </div>
+                    <span className={`status-pill ${item.exploration.status}`}>
+                      {formatStage(item.exploration.status)}
+                    </span>
+                  </div>
                   <div>
-                    <strong>{explorationLibraryName(item)}</strong>
                     <small>
-                      {formatDateTime(item.exploration.finished_at ?? item.exploration.started_at)} · {formatSourceSelection(item.exploration.source_selection)}
-                      {item.topic ? ` · ${topicRecencyLabel(item.topic, defaultControlsDraft.lookback_hours)}` : ""}
+                      {item.exploration.status === "failed" && !item.exploration.brief_ref
+                        ? "No brief was generated."
+                        : null}
                     </small>
                     {isModelDegraded(item.exploration) ? (
                       <p className="warning-text">Built with AI issues.</p>
@@ -1381,7 +1415,9 @@ export function AdminApp() {
                     ) : null}
                   </div>
                   <div className="button-row">
-                    <button type="button" className="secondary-action" onClick={() => openPath(briefPath(item.exploration))} disabled={!briefPath(item.exploration)}>Open</button>
+                    <button type="button" className="secondary-action" onClick={() => openPath(briefPath(item.exploration))} disabled={!briefPath(item.exploration)}>
+                      {briefPath(item.exploration) ? "Open" : "No brief generated"}
+                    </button>
                     {item.exploration.status === "complete" ? (
                       <button
                         type="button"
@@ -1398,7 +1434,9 @@ export function AdminApp() {
                     <button type="button" className="secondary-action" onClick={() => item.topic && startEditingRecency(item.topic)} disabled={busy || !item.topic}>Recency</button>
                     <button type="button" className="secondary-action" onClick={() => refineFromAdmin(item.exploration)} disabled={busy || item.exploration.status === "queued" || item.exploration.status === "running"}>Refine</button>
                     <button type="button" className="secondary-action" onClick={() => void cloneAndRefineFromAdmin(item.exploration)} disabled={busy || item.exploration.status === "queued" || item.exploration.status === "running"}>Clone and refine</button>
-                    <button type="button" className="secondary-action" onClick={() => void rebuildFromAdmin(item.exploration)} disabled={busy}>Rebuild</button>
+                    <button type="button" className="secondary-action" onClick={() => void rebuildFromAdmin(item.exploration)} disabled={busy}>
+                      {item.exploration.status === "failed" && item.exploration.research_version === 2 ? "Retry V2" : "Rebuild"}
+                    </button>
                     <button
                       type="button"
                       className="secondary-action"
@@ -1415,7 +1453,7 @@ export function AdminApp() {
                     </button>
                     <button type="button" className="secondary-action destructive" onClick={() => void deleteExplorationFromAdmin(item.exploration)} disabled={busy}>Delete</button>
                   </div>
-                  {item.exploration.status === "queued" || item.exploration.status === "running" || isModelDegraded(item.exploration) ? (
+                  {item.exploration.status === "queued" || item.exploration.status === "running" || item.exploration.status === "failed" || isModelDegraded(item.exploration) ? (
                     <LibraryBuildProgress exploration={item.exploration} />
                   ) : null}
                   {item.topic && editingDigest?.topicId === item.topic.topic_id ? (

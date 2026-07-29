@@ -142,6 +142,11 @@ def client_for_agent(
                     }
                 return {
                     "action": "start_build",
+                    "profile_patch": {
+                        "search_queries": [
+                            "production agent framework reliability evaluation harnesses"
+                        ],
+                    },
                     "summary": "The request is clear after the structural answer.",
                 }
 

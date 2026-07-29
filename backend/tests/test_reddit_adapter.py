@@ -10,6 +10,7 @@ from backend.agents.discovery import adapters
 from backend.agents.discovery.adapters import RedditSourceAdapter
 from backend.agents.discovery.types import AdapterUnavailable, SourceAdapterContext, TopicProfile
 from backend.agents.discovery.reddit_expander import expand_reddit_targets, clean_subreddit_name
+from backend.agents.discovery import reddit_expander
 import backend.app.services.model_routing as model_routing
 
 
@@ -97,6 +98,40 @@ def test_expand_reddit_targets_fallback(monkeypatch, tmp_path) -> None:
     assert targets.subreddits == ["python"]
     # queries fallback to search_queries + keywords (capped at 5)
     assert targets.search_queries == ["best ai coding tools 2026", "llm", "coding"]
+
+
+def test_expand_reddit_targets_times_out_to_profile_queries(monkeypatch, tmp_path) -> None:
+    _runtime(monkeypatch, tmp_path)
+    monkeypatch.setattr(reddit_expander, "_REDDIT_EXPANSION_TIMEOUT_SECONDS", 0.01)
+
+    class SlowClient:
+        async def complete_json(self, **_kwargs):
+            await asyncio.sleep(1)
+            return {"subreddits": ["never-returned"], "search_queries": []}
+
+    monkeypatch.setattr(
+        model_routing,
+        "client_for_agent",
+        lambda *_args, **_kwargs: SimpleNamespace(client=SlowClient()),
+    )
+    profile = TopicProfile.from_dict({
+        "statement": "Baja bus travel",
+        "scope": "Affordable overland trip",
+        "source_queries": {
+            "reddit": ["Baja California bus itinerary advice"],
+        },
+        "search_queries": ["Baja travel"],
+        "keywords": ["budget travel"],
+    })
+
+    targets = asyncio.run(expand_reddit_targets(profile))
+
+    assert targets.subreddits == []
+    assert targets.search_queries == [
+        "Baja California bus itinerary advice",
+        "Baja travel",
+        "budget travel",
+    ]
 
 
 # --- Adapter Query/Fetch Tests ---
@@ -577,3 +612,62 @@ def test_reddit_adapter_backfills_throttled_subreddit_via_web(monkeypatch, tmp_p
     assert candidates[0].payload.metadata["subreddit"] == "python"
     assert any("site:reddit.com/r/python" in q for q in search_queries_seen)
 
+
+def test_reddit_comment_enrichment_stops_after_anonymous_throttle(monkeypatch, tmp_path) -> None:
+    _runtime(monkeypatch, tmp_path)
+    from backend.agents.discovery.web_search import SearchHit
+
+    async def mock_search_web(*_args, **_kwargs) -> list[SearchHit]:
+        return [
+            SearchHit(
+                provider="test",
+                title=f"Thread {index}",
+                url=f"https://www.reddit.com/r/BajaCalifornia/comments/post{index}/thread_{index}/",
+                snippet="Useful Baja travel discussion.",
+                score=0.8,
+                published_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            )
+            for index in range(3)
+        ]
+
+    comment_requests = 0
+
+    class FakeResponse:
+        status_code = 429
+        text = ""
+        headers: dict[str, str] = {}
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def get(self, url: str, **_kwargs) -> FakeResponse:
+            nonlocal comment_requests
+            if "/comments/" in url:
+                comment_requests += 1
+            return FakeResponse()
+
+    async def mock_expand(*_args) -> Any:
+        return SimpleNamespace(subreddits=[], search_queries=["Baja bus travel"])
+
+    monkeypatch.setattr(adapters, "expand_reddit_targets", mock_expand)
+    monkeypatch.setattr(adapters, "search_web", mock_search_web)
+    monkeypatch.setattr("httpx.AsyncClient", FakeClient)
+
+    candidates = asyncio.run(
+        RedditSourceAdapter().query(
+            TopicProfile.from_dict({"statement": "Baja bus travel"}),
+            SourceAdapterContext(exploration_id="explore-test", lookback_hours=24 * 30),
+        )
+    )
+
+    assert len(candidates) == 3
+    # The first comment request receives one retry; later thread tasks observe
+    # the lane circuit breaker and retain their posts without more requests.
+    assert comment_requests == 2

@@ -120,7 +120,7 @@ test("shows a retryable V2 blocker when startup fails before session creation", 
   const workspace = page.getByTestId("agentic-research-workspace");
   await expect(workspace).toBeVisible();
   await expect(workspace.getByRole("alert")).toContainText(
-    "Retry this planning step without changing your request.",
+    "The V2 planner could not start.",
   );
   await expect(workspace.getByRole("alert")).not.toContainText("fallback");
   await expect(

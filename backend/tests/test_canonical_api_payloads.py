@@ -388,6 +388,98 @@ def test_admin_payload_metadata_matches_encoded_response() -> None:
     json.dumps(payload["explorations"])
 
 
+def test_admin_activity_is_fifo_named_and_exposes_live_progress() -> None:
+    running = _exploration(statement="Running research", status="running", research_version=2)
+    oldest = _exploration(statement="Oldest queued research", status="queued", research_version=2)
+    newest = _exploration(statement="Newest queued research", status="queued", research_version=2)
+    database.update_exploration_progress(
+        running["exploration_id"],
+        progress={
+            "queue": {"status": "running", "message": "Building now."},
+            "pipeline": {"discovery": "done", "rank": "running"},
+            "sources": {
+                "web_search": {
+                    "status": "completed",
+                    "candidate_count": 12,
+                    "elapsed_ms": 1_500,
+                }
+            },
+        },
+    )
+    with connect() as connection:
+        connection.execute(
+            "UPDATE explorations SET started_at = ? WHERE exploration_id = ?",
+            ("2026-07-29T03:00:00+00:00", oldest["exploration_id"]),
+        )
+        connection.execute(
+            "UPDATE explorations SET started_at = ? WHERE exploration_id = ?",
+            ("2026-07-29T03:01:00+00:00", newest["exploration_id"]),
+        )
+
+    client = TestClient(create_app(), client=("127.0.0.1", 50000))
+    response = client.get("/api/admin/library/activity")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["meta"]["active_count"] == 3
+    assert payload["meta"]["server_time"]
+    assert payload["items"][0]["exploration_id"] == running["exploration_id"]
+    assert payload["items"][0]["display_name"] == "Running research"
+    assert payload["items"][0]["current_stage"] == "rank"
+    assert payload["items"][0]["latest_event"]["summary"]
+    assert payload["items"][1]["exploration_id"] == oldest["exploration_id"]
+    assert payload["items"][1]["queue_position"] == 1
+    assert payload["items"][2]["exploration_id"] == newest["exploration_id"]
+    assert payload["items"][2]["queue_position"] == 2
+
+
+def test_admin_library_failed_v2_summary_keeps_safe_blocker() -> None:
+    exploration = _exploration(status="running", research_version=2)
+    database.update_exploration_progress(
+        exploration["exploration_id"],
+        progress={
+            "pipeline": {"rank": "failed", "done": "failed"},
+            "agentic_blocker": {
+                "status": "blocked",
+                "stage": "librarian",
+                "code": "model_timeout",
+                "attempts": 1,
+                "model_status": "timeout",
+                "safe_to_retry": True,
+                "semantic_fallback_used": False,
+            },
+            "error": "Required librarian inference blocked (model_timeout:timeout)",
+        },
+    )
+    database.update_exploration_status(
+        exploration["exploration_id"],
+        status="failed",
+    )
+
+    client = TestClient(create_app(), client=("127.0.0.1", 50000))
+    response = client.get("/api/admin/library?page_size=10")
+    activity = client.get("/api/admin/library/activity")
+
+    assert response.status_code == 200
+    item = response.json()["explorations"][0]
+    assert item["status"] == "failed"
+    assert item["brief_ref"] is None
+    assert item["progress"]["agentic_blocker"] == {
+        "status": "blocked",
+        "stage": "librarian",
+        "code": "model_timeout",
+        "attempts": 1,
+        "model_status": "timeout",
+        "safe_to_retry": True,
+        "semantic_fallback_used": False,
+    }
+    assert activity.status_code == 200
+    recent = activity.json()["recent_items"]
+    assert recent[0]["exploration_id"] == exploration["exploration_id"]
+    assert recent[0]["status"] == "failed"
+    assert recent[0]["brief_ref"] is None
+
+
 def test_persisted_decision_event_history_is_bounded() -> None:
     exploration = _exploration()
     for index in range(140):

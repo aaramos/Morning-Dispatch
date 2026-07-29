@@ -40,6 +40,27 @@ def test_search_web_is_not_configured_by_default(monkeypatch, tmp_path) -> None:
         )
 
 
+def test_search_web_failure_does_not_expose_provider_request_secrets(monkeypatch) -> None:
+    class FailingBackend:
+        name = "failing"
+
+        async def search(self, **_kwargs):
+            raise RuntimeError("https://provider.test/search?api_key=do-not-log")
+
+    monkeypatch.setattr(
+        web_search,
+        "_providers_from_config",
+        lambda: [FailingBackend()],
+    )
+
+    with pytest.raises(AdapterUnavailable) as error:
+        asyncio.run(web_search.search_web("safe query", limit=2))
+
+    assert "api_key" not in str(error.value)
+    assert "do-not-log" not in str(error.value)
+    assert "RuntimeError" in str(error.value)
+
+
 def test_search_web_uses_tavily_payload_shape(monkeypatch, tmp_path) -> None:
     class FakeResponse:
         def __init__(self, payload: dict):

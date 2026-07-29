@@ -50,6 +50,7 @@ class PipelineBudgetTracker:
     max_model_calls: int = 20
     max_probe_rounds: int = 3
     max_build_minutes: float = 4.0
+    enforce_build_time_limit: bool = True
 
     current_model_calls: int = 0
     current_probe_rounds: int = 0
@@ -79,7 +80,7 @@ class PipelineBudgetTracker:
         return self.remaining_model_calls(stage=stage) > 0
 
     def remaining_model_calls(self, *, stage: str | None = None) -> int:
-        if self.remaining_seconds() <= 0:
+        if self.enforce_build_time_limit and self.remaining_seconds() <= 0:
             return 0
         global_remaining = max(
             0,
@@ -147,17 +148,15 @@ class PipelineBudgetTracker:
             for reserved_stage, reservation in reservations.items()
             if _is_later_model_stage(reserved_stage, stage_key)
         )
-        available = (
-            0
-            if self.remaining_seconds() <= 0
-            else min(
-                max(
-                    0,
-                    stage_limit - self.stage_model_calls.get(stage_key, 0),
-                ),
-                max(0, global_remaining - reserved_for_later_stages),
-            )
+        available = min(
+            max(
+                0,
+                stage_limit - self.stage_model_calls.get(stage_key, 0),
+            ),
+            max(0, global_remaining - reserved_for_later_stages),
         )
+        if self.enforce_build_time_limit and self.remaining_seconds() <= 0:
+            available = 0
         if required > available:
             raise ModelCallBudgetExceeded(
                 stage=stage_key,
@@ -228,7 +227,7 @@ class PipelineBudgetTracker:
         return max(0.0, (max(0.01, self.max_build_minutes) * 60.0) - elapsed)
 
     def exhausted_reason(self) -> str | None:
-        if self.remaining_seconds() <= 0:
+        if self.enforce_build_time_limit and self.remaining_seconds() <= 0:
             return "time_budget_exhausted"
         if self.current_probe_rounds >= self.max_probe_rounds:
             return "query_budget_exhausted"
@@ -258,6 +257,8 @@ class PipelineBudgetTracker:
                 "elapsed_seconds": round(self.refresh_elapsed(), 3),
                 "limit_seconds": round(self.max_build_minutes * 60.0, 3),
                 "remaining_seconds": round(self.remaining_seconds(), 3),
+                "enforced": self.enforce_build_time_limit,
+                "target_exceeded": self.remaining_seconds() <= 0,
             },
             "stage_seconds": dict(self.stage_seconds),
             "attempt_stage_seconds": list(self.attempt_stage_seconds),
@@ -287,11 +288,13 @@ def activate_model_call_budget(
     *,
     max_probe_rounds: int = 3,
     max_build_minutes: float = 4.0,
+    enforce_build_time_limit: bool = True,
 ) -> tuple[PipelineBudgetTracker, Token[PipelineBudgetTracker | None]]:
     tracker = PipelineBudgetTracker(
         max_model_calls=max(1, int(max_model_calls)),
         max_probe_rounds=max(1, int(max_probe_rounds)),
         max_build_minutes=max(0.01, float(max_build_minutes)),
+        enforce_build_time_limit=bool(enforce_build_time_limit),
     )
     return tracker, _MODEL_CALL_BUDGET.set(tracker)
 
@@ -334,7 +337,7 @@ def consume_model_call(*, stage: str | None = None) -> None:
     if not tracker.can_make_model_call(stage=stage):
         reason = (
             "time_budget_exhausted"
-            if tracker.remaining_seconds() <= 0
+            if tracker.enforce_build_time_limit and tracker.remaining_seconds() <= 0
             else "stage_or_reserved_budget_exhausted"
         )
         raise ModelCallBudgetExceeded(

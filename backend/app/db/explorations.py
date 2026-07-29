@@ -30,6 +30,8 @@ _EXPLORATION_SUMMARY_PROGRESS_KEYS = (
     "requested_source_issues",
     "model_health",
     "built_with_issues",
+    "agentic_blocker",
+    "agentic_inference",
     "error",
 )
 _EXPLORATION_SUMMARY_BRIEF_KEYS = ("title", "stats", "html_path", "candidate_count")

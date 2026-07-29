@@ -57,6 +57,7 @@ from backend.app.services.source_window import (  # noqa: F401 — re-exported f
 from backend.app.services.exploration_progress import (  # noqa: F401 — re-exported for tests
     _PIPELINE_STAGES,
     _discard_progress_persist_state,
+    _fail_running_pipeline_stages,
     _init_reasoning_bucket,
     _initial_progress,
     _persist_progress,
@@ -95,7 +96,11 @@ from backend.app.services.source_retry import artifact_reuse_record
 from backend.agents.editor import prepare_issue_articles
 from backend.agents.editorial_decisions import apply_editorial_decisions
 from backend.agents.librarian.articles import ArticleFetchResult, fetch_articles_for_payloads
-from backend.agents.librarian.enrichment import enrich_articles, refine_ranked_articles_with_model
+from backend.agents.librarian.enrichment import (
+    MAX_FOREIGN_TRANSLATIONS_PER_RUN,
+    enrich_articles,
+    refine_ranked_articles_with_model,
+)
 from backend.agents.source_audit import apply_source_audit
 from backend.app.core.config import ensure_runtime_dirs, get_settings
 from backend.app.core.prompt_loader import load_prompt
@@ -691,7 +696,11 @@ async def _run_exploration(
         pipeline_budget = active_model_call_budget()
         if pipeline_budget is None:
             pipeline_budget, pipeline_budget_token = activate_model_call_budget(
-                _v2_budget_limit(profile, "max_model_calls", 20),
+                _v2_budget_limit(
+                    profile,
+                    "max_model_calls",
+                    _v2_default_model_call_limit(profile),
+                ),
                 max_probe_rounds=_v2_budget_limit(
                     profile,
                     "max_query_rounds",
@@ -701,6 +710,12 @@ async def _run_exploration(
                     _v2_budget_limit(profile, "max_build_seconds", 240)
                     / 60.0
                 ),
+                # The build-time value is an operator target, not a kill switch.
+                # Required inference remains bounded by per-call timeouts and the
+                # aggregate model-call cap. Enforcing this target as a hard
+                # deadline cancelled healthy local-model responses midway through
+                # the librarian stage and left the user with no brief.
+                enforce_build_time_limit=False,
             )
     database.update_exploration_status(exploration_id, status="running")
     progress = _initial_progress(merged_selection)
@@ -1310,7 +1325,7 @@ async def _run_exploration(
             exploration_id,
             topic_id,
         )
-        _set_pipeline_stage(progress, "done", "failed")
+        _fail_running_pipeline_stages(progress)
         progress["error"] = str(exc)
         await _persist_progress_async(exploration_id, progress, flush=True)
         database.update_exploration_status(
@@ -1352,7 +1367,7 @@ async def _persist_required_inference_blocker(
     error: RequiredInferenceError,
 ) -> None:
     """Persist the safe blocker that build-event streams expose to clients."""
-    _set_pipeline_stage(progress, "done", "failed")
+    _fail_running_pipeline_stages(progress)
     required_progress = _ensure_required_inference_progress(progress)
     required_progress.update(
         {
@@ -2785,7 +2800,7 @@ async def _run_digest_core(
         )
 
     refine_timeout = _RANK_REFINE_BUDGET_SECONDS
-    if budget_tracker is not None:
+    if budget_tracker is not None and budget_tracker.enforce_build_time_limit:
         refine_timeout = max(
             0.001,
             min(refine_timeout, budget_tracker.remaining_seconds()),
@@ -3596,6 +3611,34 @@ def _v2_budget_limit(
     except (TypeError, ValueError):
         value = default
     return max(1, value)
+
+
+def _v2_default_model_call_limit(profile: TopicProfile) -> int:
+    """Derive the hard ceiling from the pipeline's configured maximum workload."""
+    settings = get_settings()
+    limits = brief_settings.pipeline_limits_for_profile(settings, profile)
+    librarian_items = min(
+        int(settings.librarian_model_max_items),
+        int(limits["model_refinement_items"]),
+        _EXPLORE_MODEL_REFINEMENT_LIMIT,
+    )
+    librarian_calls = (
+        (librarian_items + _V2_LIBRARIAN_BATCH_SIZE - 1)
+        // _V2_LIBRARIAN_BATCH_SIZE
+    )
+    source_audit_calls = (
+        int(limits["source_audit_candidates"]) + 3
+    ) // 4
+    repair_calls = 2
+    editorial_and_critic_calls = 4
+    return max(
+        1,
+        librarian_calls
+        + source_audit_calls
+        + MAX_FOREIGN_TRANSLATIONS_PER_RUN
+        + repair_calls
+        + editorial_and_critic_calls,
+    )
 
 
 def _synchronize_query_budget(

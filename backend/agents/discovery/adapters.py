@@ -1216,6 +1216,7 @@ class RedditSourceAdapter:
         # lets the limiter pace listings and comment threads smoothly.
         fetch_semaphore = asyncio.Semaphore(2)
         comments_semaphore = asyncio.Semaphore(1)
+        comment_fetch_blocked = False
 
         ua = "MorningDispatchScout/1.0 (contact: scout@morningdispatch.com)"
         headers = {
@@ -1380,10 +1381,19 @@ class RedditSourceAdapter:
             """
             url = f"https://www.reddit.com/r/{sub}/comments/{post_id}.rss"
             async with comments_semaphore:
+                nonlocal comment_fetch_blocked
+                if comment_fetch_blocked:
+                    return "", None
                 try:
                     response = await _reddit_rate_limited_get(client, url, headers=headers, timeout=request_timeout)
                     if response is None or response.status_code != 200:
                         status = response.status_code if response is not None else "no response"
+                        if status == 429:
+                            # Comment requests share the same anonymous rate wall.
+                            # Once one thread exhausts its retry, later optional
+                            # comment enrichment in this lane will fail identically;
+                            # keep the discovered posts and stop wasting the lane.
+                            comment_fetch_blocked = True
                         logger.warning("Comments RSS returned status %s for post %s, continuing without comments", status, post_id)
                         return "", None
 
@@ -1448,6 +1458,36 @@ class RedditSourceAdapter:
                     logger.warning("Exception fetching comments RSS for post %s: %s", post_id, exc)
                     return "", None
 
+        async def gather_with_lane_budget(awaitables: list[Any]) -> list[Any]:
+            """Collect completed work in order and cancel only the over-budget tail."""
+            if not awaitables:
+                return []
+            tasks = [asyncio.create_task(awaitable) for awaitable in awaitables]
+            remaining = max(
+                0.001,
+                _REDDIT_OVERALL_BUDGET_SECONDS
+                - (time.monotonic() - lane_started_at),
+            )
+            done, pending = await asyncio.wait(tasks, timeout=remaining)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+                logger.info(
+                    "Reddit lane returned partial results after its %.0fs internal budget.",
+                    _REDDIT_OVERALL_BUDGET_SECONDS,
+                )
+            results: list[Any] = []
+            for task in tasks:
+                if task not in done:
+                    results.append(TimeoutError("Reddit lane budget elapsed"))
+                    continue
+                try:
+                    results.append(task.result())
+                except Exception as exc:
+                    results.append(exc)
+            return results
+
         # Run initial fetch. The client-level timeout is a safety net so one stuck
         # connection cannot hold the stage's asyncio.gather open indefinitely (P9);
         # individual reddit requests pass a stricter per-request timeout.
@@ -1456,7 +1496,7 @@ class RedditSourceAdapter:
             subreddit_tasks = [fetch_subreddit_listing(client, sub) for sub in targets.subreddits]
             search_tasks = [fetch_search_via_web(q) for q in targets.search_queries]
 
-            results = await asyncio.gather(*(subreddit_tasks + search_tasks), return_exceptions=True)
+            results = await gather_with_lane_budget(subreddit_tasks + search_tasks)
 
             # Aggregate and deduplicate by permalink URL
             seen_permalinks = set()
@@ -1526,9 +1566,14 @@ class RedditSourceAdapter:
             else:
                 commented_posts = target_raw[:max_comment_fetches]
             comment_tasks = [fetch_comments_for_post(client, post["subreddit"], post["id"]) for post in commented_posts]
-            comments_results = await asyncio.gather(*comment_tasks) if comment_tasks else []
+            comments_results = await gather_with_lane_budget(comment_tasks)
             comments_by_post = {
-                id(post): result for post, result in zip(commented_posts, comments_results, strict=True)
+                id(post): (
+                    result
+                    if isinstance(result, tuple)
+                    else ("", None)
+                )
+                for post, result in zip(commented_posts, comments_results, strict=True)
             }
 
             # Build Candidates list
@@ -1577,16 +1622,30 @@ class RedditSourceAdapter:
                 )
 
         # 4. Query Refinement (Low-Yield Recovery)
-        if len(candidates) < 3:
+        if (
+            len(candidates) < 3
+            and time.monotonic() - lane_started_at
+            < _REDDIT_OVERALL_BUDGET_SECONDS
+        ):
             logger.info("Low-yield detected for Reddit adapter. Initiating query refinement...")
             try:
                 from backend.agents.discovery.query_refiner import refine_queries_for_adapter
-                refined_queries = await refine_queries_for_adapter(
-                    adapter_name=self.name,
-                    profile=profile,
-                    initial_results=candidates,
-                    initial_queries=targets.search_queries,
-                    lookback_hours=context.lookback_hours,
+                refined_queries = await asyncio.wait_for(
+                    refine_queries_for_adapter(
+                        adapter_name=self.name,
+                        profile=profile,
+                        initial_results=candidates,
+                        initial_queries=targets.search_queries,
+                        lookback_hours=context.lookback_hours,
+                    ),
+                    timeout=min(
+                        15.0,
+                        max(
+                            0.001,
+                            _REDDIT_OVERALL_BUDGET_SECONDS
+                            - (time.monotonic() - lane_started_at),
+                        ),
+                    ),
                 )
             except Exception as exc:
                 logger.warning("Failed to refine queries for Reddit adapter: %s", exc)
@@ -1596,7 +1655,7 @@ class RedditSourceAdapter:
                 refined_queries = refined_queries[:3]
                 async with httpx.AsyncClient(http2=True, follow_redirects=True, timeout=reddit_timeout) as client:
                     ref_search_tasks = [fetch_search_via_web(q) for q in refined_queries]
-                    ref_results = await asyncio.gather(*ref_search_tasks, return_exceptions=True)
+                    ref_results = await gather_with_lane_budget(ref_search_tasks)
 
                     ref_raw_candidates = []
                     for res in ref_results:
@@ -1657,9 +1716,14 @@ class RedditSourceAdapter:
                     else:
                         ref_commented_posts = ref_target_raw[:ref_comment_budget]
                     ref_comment_tasks = [fetch_comments_for_post(client, post["subreddit"], post["id"]) for post in ref_commented_posts]
-                    ref_comments_results = await asyncio.gather(*ref_comment_tasks) if ref_comment_tasks else []
+                    ref_comments_results = await gather_with_lane_budget(ref_comment_tasks)
                     ref_comments_by_post = {
-                        id(post): result for post, result in zip(ref_commented_posts, ref_comments_results, strict=True)
+                        id(post): (
+                            result
+                            if isinstance(result, tuple)
+                            else ("", None)
+                        )
+                        for post, result in zip(ref_commented_posts, ref_comments_results, strict=True)
                     }
 
                     # Build refined candidates

@@ -200,7 +200,14 @@ export type Exploration = {
   source_selection: Record<string, boolean>;
   progress: {
     pipeline?: Record<string, string>;
-    sources?: Record<string, { status: string; candidate_count: number; message?: string | null }>;
+    sources?: Record<string, {
+      status: string;
+      candidate_count: number;
+      elapsed_ms?: number;
+      timeout_seconds?: number | null;
+      reason_code?: string | null;
+      message?: string | null;
+    }>;
     candidate_count?: number;
     requested_source_issues?: ExplorationIssue[];
     source_audit_issues?: ExplorationIssue[];

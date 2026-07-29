@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -13,6 +14,7 @@ from backend.app.services import model_routing
 logger = logging.getLogger(__name__)
 
 SUBREDDIT_PATTERN = re.compile(r"^[a-zA-Z0-9_]+$")
+_REDDIT_EXPANSION_TIMEOUT_SECONDS = 15.0
 
 
 @dataclass
@@ -75,10 +77,16 @@ async def expand_reddit_targets(profile: TopicProfile) -> RedditTargets:
             prompt_str = json.dumps(prompt_data, ensure_ascii=False)
 
             logger.info("Calling LLM to expand Reddit targets...")
-            payload = await client.complete_json(
-                system=system_prompt,
-                prompt=prompt_str,
-                max_tokens=600,
+            payload = await asyncio.wait_for(
+                client.complete_json(
+                    system=system_prompt,
+                    prompt=prompt_str,
+                    max_tokens=600,
+                ),
+                timeout=min(
+                    _REDDIT_EXPANSION_TIMEOUT_SECONDS,
+                    max(1.0, float(settings.model_timeout_seconds)),
+                ),
             )
 
             if isinstance(payload, dict):
@@ -110,7 +118,12 @@ async def expand_reddit_targets(profile: TopicProfile) -> RedditTargets:
         # Graceful fallback: derive search queries directly from keywords and search_queries,
         # with no subreddit browsing beyond explicitly requested subreddits.
         fallback_queries = []
-        for q in list(profile.search_queries) + list(profile.keywords):
+        source_queries = (
+            list(profile.source_queries.get("reddit", []))
+            if isinstance(profile.source_queries, dict)
+            else []
+        )
+        for q in source_queries + list(profile.search_queries) + list(profile.keywords):
             q_str = str(q or "").strip()
             if q_str and q_str not in fallback_queries:
                 fallback_queries.append(q_str)
@@ -126,7 +139,12 @@ async def expand_reddit_targets(profile: TopicProfile) -> RedditTargets:
 
         max_subreddits = max(1, int(getattr(settings, "reddit_max_subreddits", 8) or 8))
         final_subs = merged_subs[:max_subreddits]
-        final_queries = ai_queries[:5]
+        source_queries = (
+            list(profile.source_queries.get("reddit", []))
+            if isinstance(profile.source_queries, dict)
+            else []
+        )
+        final_queries = (ai_queries or source_queries)[:5]
 
     logger.info(
         "Reddit expansion complete. Target subreddits: %s, search queries: %s",

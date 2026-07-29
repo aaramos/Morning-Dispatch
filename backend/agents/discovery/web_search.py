@@ -518,7 +518,7 @@ async def search_web(
                 query=query, limit=limit, language=language, days=days, vertical=vertical
             )
         except Exception as exc:
-            errors.append(f"{backend.name}: {exc}")
+            errors.append(f"{backend.name}: {_provider_error_summary(exc)}")
             continue
         any_success = True
         logger.info(
@@ -536,3 +536,12 @@ async def search_web(
     if any_success:
         return []
     raise AdapterUnavailable("Web search failed across configured providers: " + "; ".join(errors))
+
+
+def _provider_error_summary(error: Exception) -> str:
+    """Return diagnostics without serializing request URLs or embedded API keys."""
+    response = getattr(error, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if status_code is not None:
+        return f"HTTP {status_code}"
+    return type(error).__name__

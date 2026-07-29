@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
+from backend.agents.discovery.types import TopicProfile
 from backend.app.services.exploration_executor import execute_exploration_build
-from backend.app.services import model_routing
+from backend.app.services import explore, model_routing
 from backend.app.services.pipeline_budget import (
     ModelCallBudgetExceeded,
     PipelineBudgetTracker,
@@ -37,6 +39,53 @@ def test_pipeline_budget_tracker():
     assert budget.can_make_model_call() is True
     budget.record_model_call(5)
     assert budget.can_make_model_call() is False
+
+
+def test_advisory_build_time_target_does_not_cancel_required_model_calls():
+    budget = PipelineBudgetTracker(
+        max_model_calls=3,
+        max_build_minutes=0.01,
+        enforce_build_time_limit=False,
+    )
+    budget._started_at -= 120
+
+    assert budget.remaining_seconds() == 0
+    assert budget.can_make_model_call() is True
+    budget.configure_model_call_stage(
+        "librarian",
+        planned_calls=1,
+        downstream_reservations={"critic": 1},
+    )
+    budget.record_model_call(stage="librarian")
+
+    snapshot = budget.to_dict()
+    assert snapshot["time"]["target_exceeded"] is True
+    assert snapshot["time"]["enforced"] is False
+    assert snapshot["exhausted_reason"] is None
+
+
+def test_v2_model_call_ceiling_is_derived_from_configured_pipeline(monkeypatch):
+    monkeypatch.setattr(
+        explore,
+        "get_settings",
+        lambda: SimpleNamespace(librarian_model_max_items=150),
+    )
+    monkeypatch.setattr(
+        explore.brief_settings,
+        "pipeline_limits_for_profile",
+        lambda *_args: {
+            "model_refinement_items": 150,
+            "source_audit_candidates": 28,
+        },
+    )
+
+    limit = explore._v2_default_model_call_limit(
+        TopicProfile.from_dict({"statement": "AI infrastructure"})
+    )
+
+    # 19 librarian batches + 7 audit chunks + 12 translations + two repairs
+    # + two editorial and two critic calls.
+    assert limit == 44
 
 
 def test_scoped_model_call_budget_fails_closed_and_resets():

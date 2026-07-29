@@ -3,6 +3,7 @@ import type { Exploration, LibraryResponse } from "../../lib/types";
 import {
   mergeLibraryActivity,
   type AdminLibraryActivity,
+  type AdminLibraryActivityItem,
 } from "./adminLibrary";
 
 function exploration(
@@ -24,6 +25,21 @@ function exploration(
   };
 }
 
+function activityExploration(
+  exploration_id: string,
+  status: Exploration["status"],
+): AdminLibraryActivityItem {
+  return {
+    ...exploration(exploration_id, status),
+    display_name: "Test exploration",
+    queue_position: status === "queued" ? 1 : null,
+    current_stage: status === "running" ? "discovery" : null,
+    elapsed_seconds: 10,
+    heartbeat_at: "2026-07-27T12:00:10Z",
+    latest_event: null,
+  };
+}
+
 function library(item: Exploration): LibraryResponse {
   return {
     explorations: [item],
@@ -37,7 +53,7 @@ function library(item: Exploration): LibraryResponse {
 describe("mergeLibraryActivity", () => {
   it("updates an active row from the compact polling response", () => {
     const activity: AdminLibraryActivity = {
-      items: [exploration("run-1", "running")],
+      items: [activityExploration("run-1", "running")],
       meta: {
         active_count: 1,
         returned: 1,

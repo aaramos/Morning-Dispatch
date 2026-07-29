@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -387,6 +387,55 @@ def _compact_exploration_summary(exploration: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+def _active_exploration_summary(
+    exploration: dict[str, Any],
+    *,
+    queue_position: int | None,
+    now: datetime,
+) -> dict[str, Any]:
+    """Return the bounded, reader-facing state needed by the activity panel."""
+    full = database.get_exploration(str(exploration["exploration_id"])) or exploration
+    compact = _compact_exploration_summary(exploration)
+    progress = dict(compact.get("progress") or {})
+    full_progress = dict(full.get("progress") or {})
+    raw_events = full_progress.get("decision_events", [])
+    events = [dict(item) for item in raw_events if isinstance(item, dict)]
+    latest_event = events[-1] if events else None
+    pipeline = progress.get("pipeline")
+    current_stage = None
+    if isinstance(pipeline, dict):
+        current_stage = next(
+            (str(stage) for stage, state in pipeline.items() if state == "running"),
+            None,
+        )
+
+    started_at = str(compact.get("started_at") or "")
+    elapsed_seconds = 0
+    if started_at:
+        try:
+            started = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+            elapsed_seconds = max(0, int((now - started.astimezone(UTC)).total_seconds()))
+        except ValueError:
+            elapsed_seconds = 0
+
+    topic = database.get_topic_profile(str(compact.get("topic_id") or ""))
+    display_name = str((topic or {}).get("statement") or "").strip()
+    if not display_name and isinstance((topic or {}).get("profile"), dict):
+        display_name = str(topic["profile"].get("name") or "").strip()
+
+    compact["progress"] = progress
+    compact["display_name"] = display_name or str(compact.get("topic_id") or "Exploration")
+    compact["queue_position"] = queue_position
+    compact["current_stage"] = current_stage
+    compact["elapsed_seconds"] = elapsed_seconds
+    compact["heartbeat_at"] = (
+        str((latest_event or {}).get("timestamp") or "")
+        or started_at
+    )
+    compact["latest_event"] = latest_event
+    return compact
+
+
 def _enforce_library_payload_bound(payload: dict[str, Any]) -> dict[str, Any]:
     meta = payload["meta"]
     meta["payload_limit_bytes"] = _ADMIN_LIBRARY_MAX_BYTES
@@ -501,35 +550,90 @@ def admin_library(
 
 @router.get("/library/activity")
 def admin_library_activity() -> dict[str, Any]:
-    queued, _ = list_explorations_page(
+    queued, queued_total = list_explorations_page(
         page=1,
         page_size=100,
         status="queued",
     )
-    running, _ = list_explorations_page(
+    running, running_total = list_explorations_page(
         page=1,
         page_size=100,
         status="running",
     )
-    items = sorted(
-        [_compact_exploration_summary(item) for item in (*queued, *running)],
-        key=lambda item: str(item.get("started_at") or ""),
+    now = datetime.now(UTC)
+    queued = sorted(queued, key=lambda item: str(item.get("started_at") or ""))
+    running = sorted(running, key=lambda item: str(item.get("started_at") or ""))
+    items = [
+        *[
+            _active_exploration_summary(
+                item,
+                queue_position=None,
+                now=now,
+            )
+            for item in running
+        ],
+        *[
+            _active_exploration_summary(
+                item,
+                queue_position=position,
+                now=now,
+            )
+            for position, item in enumerate(queued, start=1)
+        ],
+    ]
+    recent_cutoff = now - timedelta(minutes=15)
+    recent_terminal: list[dict[str, Any]] = []
+    for terminal_status in ("failed", "complete"):
+        terminal_items, _ = list_explorations_page(
+            page=1,
+            page_size=25,
+            status=terminal_status,
+        )
+        for item in terminal_items:
+            finished_at = str(item.get("finished_at") or "")
+            if not finished_at:
+                continue
+            try:
+                finished = datetime.fromisoformat(
+                    finished_at.replace("Z", "+00:00")
+                ).astimezone(UTC)
+            except ValueError:
+                continue
+            if finished < recent_cutoff:
+                continue
+            recent_terminal.append(
+                _active_exploration_summary(
+                    item,
+                    queue_position=None,
+                    now=now,
+                )
+            )
+    recent_terminal.sort(
+        key=lambda item: str(item.get("finished_at") or ""),
         reverse=True,
     )
-    active_count = len(items)
+    recent_terminal = recent_terminal[:10]
+    active_count = queued_total + running_total
     payload = {
         "items": items,
+        "recent_items": recent_terminal,
         "meta": {
             "active_count": active_count,
             "returned": len(items),
+            "recent_count": len(recent_terminal),
             "truncated": False,
             "poll_after_ms": 2_200,
             "payload_bytes": 0,
+            "server_time": now.isoformat(timespec="seconds"),
         },
     }
-    while _payload_bytes(payload) >= 64 * 1024 and payload["items"]:
-        payload["items"].pop()
+    while _payload_bytes(payload) >= 64 * 1024 and (
+        payload["recent_items"] or payload["items"]
+    ):
+        target = "recent_items" if payload["recent_items"] else "items"
+        payload[target].pop()
         payload["meta"]["returned"] = len(payload["items"])
+        payload["meta"]["recent_count"] = len(payload["recent_items"])
         payload["meta"]["truncated"] = True
     payload["meta"]["payload_bytes"] = _payload_bytes(payload)
     return payload

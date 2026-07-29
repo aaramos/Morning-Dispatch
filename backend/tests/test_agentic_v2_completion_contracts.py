@@ -2311,7 +2311,7 @@ async def test_required_blocker_is_safe_persisted_and_reports_zero_fallbacks():
         source_selection={"web_search": True},
         research_version=2,
     )
-    progress = {"pipeline": {"done": "pending"}}
+    progress = {"pipeline": {"rank": "running", "done": "pending"}}
     _ensure_required_inference_progress(progress)
     error = required_model_unavailable("editorial")
 
@@ -2324,6 +2324,8 @@ async def test_required_blocker_is_safe_persisted_and_reports_zero_fallbacks():
     persisted = get_exploration(exploration["exploration_id"])
     assert persisted is not None
     assert persisted["status"] == "failed"
+    assert persisted["progress"]["pipeline"]["rank"] == "failed"
+    assert persisted["progress"]["pipeline"]["done"] == "failed"
     assert persisted["progress"]["agentic_blocker"] == error.to_progress()
     assert (
         persisted["progress"]["agentic_inference"]["semantic_fallback_count"]
