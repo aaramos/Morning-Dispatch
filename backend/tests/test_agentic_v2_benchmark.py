@@ -531,6 +531,90 @@ def test_live_hn_fault_wraps_initial_progress_and_counts_extra_retry():
     assert fault.evidence()["active"] is False
 
 
+def test_live_hn_fault_is_applied_before_downstream_candidate_screening():
+    initial = _live_hn_result(attempt_id="initial-attempt")
+    retry = _live_hn_result(attempt_id="retry-attempt")
+
+    class FilteringRunner:
+        def __init__(self, _registry):
+            self.calls = 0
+
+        async def _run_adapter_adaptive(
+            self,
+            adapter,
+            _profile,
+            _context,
+            callback=None,
+        ):
+            source = initial if self.calls == 0 else retry
+            self.calls += 1
+            candidates = [
+                candidate
+                for candidate in source.candidates
+                if candidate.adapter == adapter.name
+            ]
+            status = next(
+                item
+                for item in source.statuses
+                if item.name == adapter.name
+            )
+            if callback:
+                callback(status)
+            return candidates, status, f"query-{self.calls}"
+
+        async def run(self, profile, **kwargs):
+            selection = kwargs["source_selection"]
+            candidates, status, _query = await self._run_adapter_adaptive(
+                SimpleNamespace(name="hacker_news"),
+                profile,
+                None,
+                callback=kwargs.get("on_adapter_status"),
+            )
+            if selection.get("google_news") is True:
+                candidates = []
+            return DiscoveryResult(
+                profile=profile,
+                candidates=tuple(candidates),
+                statuses=(status,),
+            )
+
+    explore = SimpleNamespace(DiscoveryRunner=FilteringRunner)
+
+    async def exercise():
+        with benchmark._live_hn_recovery_fault_context(
+            explore,
+            enabled=True,
+            configured_sources=["google_news", "hacker_news"],
+        ) as fault:
+            runner = explore.DiscoveryRunner(object())
+            first = await runner.run(
+                initial.profile,
+                source_selection={
+                    "google_news": True,
+                    "hacker_news": True,
+                },
+                adaptive_search=True,
+            )
+            second = await runner.run(
+                retry.profile,
+                source_selection={
+                    "google_news": False,
+                    "hacker_news": True,
+                },
+                adaptive_search=True,
+            )
+            return fault, first, second
+
+    fault, first, second = asyncio.run(exercise())
+
+    assert first.candidates == ()
+    assert len(second.candidates) == 3
+    assert fault.initial_adapter_candidate_count == 3
+    assert fault.capped_candidate_count == 1
+    assert fault.retry_adapter_candidate_count == 3
+    assert fault.evidence()["active"] is True
+
+
 @pytest.mark.parametrize(
     ("research_version", "required", "scenario", "synthetic", "expected"),
     [

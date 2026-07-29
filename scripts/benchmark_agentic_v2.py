@@ -351,6 +351,8 @@ def _live_hn_recovery_fault_context(
     if not enabled:
         yield fault
         return
+    from backend.agents.discovery.types import DiscoveryResult
+
     original_runner = getattr(explore, "DiscoveryRunner")
 
     class _FaultInjectingDiscoveryRunner:
@@ -385,12 +387,63 @@ def _live_hn_recovery_fault_context(
                     callback(status)
 
                 kwargs["on_adapter_status"] = _capped_callback
-            result = await self._delegate.run(profile, **kwargs)
-            return _apply_live_hn_recovery_fault(
-                result,
-                source_selection=selection,
-                fault=fault,
+            original_adaptive = getattr(
+                self._delegate,
+                "_run_adapter_adaptive",
+                None,
             )
+            if not callable(original_adaptive):
+                result = await self._delegate.run(profile, **kwargs)
+                return _apply_live_hn_recovery_fault(
+                    result,
+                    source_selection=selection,
+                    fault=fault,
+                )
+
+            async def _faulting_adaptive(
+                adapter: object,
+                adapter_profile: object,
+                context: object,
+                callback: object = None,
+            ) -> object:
+                result = await original_adaptive(
+                    adapter,
+                    adapter_profile,
+                    context,
+                    callback=callback,
+                )
+                if getattr(adapter, "name", None) != "hacker_news":
+                    return result
+                candidates, status, final_query = result
+                raw_result = DiscoveryResult(
+                    profile=adapter_profile,
+                    candidates=tuple(candidates),
+                    statuses=(status,),
+                )
+                observed = _apply_live_hn_recovery_fault(
+                    raw_result,
+                    source_selection=selection,
+                    fault=fault,
+                )
+                return (
+                    list(observed.candidates),
+                    observed.statuses[0],
+                    final_query,
+                )
+
+            setattr(
+                self._delegate,
+                "_run_adapter_adaptive",
+                _faulting_adaptive,
+            )
+            try:
+                return await self._delegate.run(profile, **kwargs)
+            finally:
+                setattr(
+                    self._delegate,
+                    "_run_adapter_adaptive",
+                    original_adaptive,
+                )
 
     with patch.object(
         explore,
