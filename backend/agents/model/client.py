@@ -57,7 +57,13 @@ async def aclose_shared_model_clients() -> None:
                 await client.aclose()
             except Exception:  # pragma: no cover - best-effort shutdown
                 pass
-_RETRYABLE_STATUSES = {"model_error", "timeout"}
+_RETRYABLE_STATUSES = {
+    "model_error",
+    "timeout",
+    "rate_limited",
+    "service_unavailable",
+    MODEL_CAPACITY_STATUS,
+}
 _RETRYABLE_ERROR_FRAGMENTS = (
     "peer closed connection",
     "incomplete chunked read",
@@ -795,6 +801,8 @@ def _status_for_http(status_code: int) -> str:
         return MODEL_CAPACITY_STATUS
     if status_code == 429:
         return "rate_limited"
+    if status_code in {408, 425, 500, 502, 503, 504}:
+        return "service_unavailable"
     return "http_error"
 
 
@@ -807,14 +815,19 @@ def _retry_attempts(config: ModelClientConfig) -> int:
 def _should_retry(exc: ModelClientError) -> bool:
     if exc.status not in _RETRYABLE_STATUSES:
         return False
-    text = str(exc).lower()
-    if exc.status == "timeout":
+    if exc.status in {
+        "timeout",
+        "rate_limited",
+        "service_unavailable",
+        MODEL_CAPACITY_STATUS,
+    }:
         return True
+    text = str(exc).lower()
     return any(fragment in text for fragment in _RETRYABLE_ERROR_FRAGMENTS)
 
 
 def _retry_delay_seconds(attempt: int) -> float:
-    return min(1.5, 0.25 * (attempt + 1))
+    return min(2.0, 1.0 * (attempt + 1))
 
 
 def _http_error_message(exc: httpx.HTTPStatusError) -> str:

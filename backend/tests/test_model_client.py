@@ -128,6 +128,70 @@ def test_model_client_retries_transient_connection_drop(monkeypatch):
     assert attempts == 2
 
 
+def test_model_client_retries_transient_http_service_error(monkeypatch):
+    client = ModelClient(
+        ModelClientConfig(
+            base_url="http://127.0.0.1:1234/v1",
+            model="local-model",
+            provider="local",
+        )
+    )
+    attempts = 0
+
+    async def no_delay(_seconds):
+        return None
+
+    async def unavailable_once(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ModelClientError(
+                "503 Service Unavailable",
+                status="service_unavailable",
+            )
+        return ModelResponse(
+            content='{"ok": true}',
+            queue_wait_ms=0,
+            ttft_ms=None,
+            generation_ms=1,
+            total_ms=1,
+            prompt_tokens=1,
+            completion_tokens=1,
+            tokens_per_sec=1.0,
+        )
+
+    monkeypatch.setattr(model_client_module.asyncio, "sleep", no_delay)
+    monkeypatch.setattr(client, "_complete_response_once", unavailable_once)
+
+    response = asyncio.run(
+        client.complete_response(
+            system="system",
+            prompt="prompt",
+            max_tokens=8,
+        )
+    )
+
+    assert response.content == '{"ok": true}'
+    assert attempts == 2
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [
+        (429, "rate_limited"),
+        (500, "service_unavailable"),
+        (503, "service_unavailable"),
+        (507, "model_capacity"),
+        (401, "http_error"),
+    ],
+)
+def test_model_client_classifies_retryable_http_statuses(
+    status_code: int,
+    expected: str,
+):
+    assert model_client_module._status_for_http(status_code) == expected
+
+
 def test_model_client_does_not_retry_auth_error(monkeypatch):
     client = ModelClient(
         ModelClientConfig(
