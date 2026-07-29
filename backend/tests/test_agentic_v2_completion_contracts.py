@@ -791,6 +791,49 @@ async def test_librarian_rejects_payloads_outside_exact_batch_contract(
 
 
 @pytest.mark.anyio
+async def test_librarian_bounds_repaired_summary_without_semantic_fallback():
+    verbose_summary = " ".join(
+        f"grounded{index}" for index in range(60)
+    )
+
+    class VerboseRepairModel:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = type("Config", (), {"model": "batch-model"})()
+
+        async def complete_json(self, **_kwargs):
+            self.calls += 1
+            return {
+                "items": [
+                    {
+                        "id": "0",
+                        "title": "Clean title",
+                        "summary": verbose_summary,
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                ]
+            }
+
+    model = VerboseRepairModel()
+    refined = await refine_ranked_articles_with_model(
+        [_article("Story")],
+        model_client=model,
+        model_max_items=1,
+        batch_size=2,
+        required_inference=True,
+    )
+
+    assert model.calls == 2
+    assert refined[0].enrichment_source == "model"
+    assert refined[0].editor_summary is not None
+    assert len(refined[0].editor_summary.split()) == 45
+    assert refined[0].editor_summary.startswith("grounded0 grounded1")
+    assert "grounded44" in refined[0].editor_summary
+    assert "grounded45" not in refined[0].editor_summary
+
+
+@pytest.mark.anyio
 async def test_librarian_ignores_harmless_extra_item_fields_without_repair():
     class ExtraFieldModel:
         config = type("Config", (), {"model": "extra-field-model"})()

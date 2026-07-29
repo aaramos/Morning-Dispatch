@@ -728,6 +728,20 @@ async def _enrich_librarian_batch(
             payload,
             len(results),
         )
+        if (
+            structural_issue == "summary"
+            and schema_attempt == max_attempts
+        ):
+            normalized_payload = _normalize_librarian_summary_word_limits(
+                payload,
+            )
+            normalized_issue = _librarian_batch_payload_issue(
+                normalized_payload,
+                len(results),
+            )
+            if normalized_issue is None:
+                payload = normalized_payload
+                structural_issue = None
         if structural_issue is None:
             raw_items = payload["items"]
             break
@@ -1098,6 +1112,48 @@ def _librarian_batch_payload_issue(
     if actual_ids != expected_ids:
         return "id_order"
     return None
+
+
+def _normalize_librarian_summary_word_limits(
+    payload: object,
+) -> object:
+    """Bound model-authored summaries after the single structured repair.
+
+    JSON Schema enforces summary type and character length, but cannot express
+    a word limit. If the repaired response's only remaining defect is verbosity,
+    preserve the model's words in order and clip them to the published contract
+    instead of treating a formatting violation as a model outage.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list):
+        return payload
+    normalized_items: list[object] = []
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            return payload
+        summary = raw_item.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            return payload
+        matches = list(re.finditer(r"\b\w+\b", summary))
+        if len(matches) <= MAX_MODEL_SUMMARY_WORDS:
+            normalized_items.append(dict(raw_item))
+            continue
+        clipped = summary[: matches[MAX_MODEL_SUMMARY_WORDS - 1].end()]
+        clipped = clipped.rstrip(" ,;:-")
+        if clipped and clipped[-1] not in ".!?…":
+            clipped = f"{clipped}…"
+        normalized_items.append(
+            {
+                **raw_item,
+                "summary": clipped,
+            }
+        )
+    return {
+        **payload,
+        "items": normalized_items,
+    }
 
 
 def _valid_librarian_batch_payload(
