@@ -1235,6 +1235,63 @@ async def test_librarian_preflights_batches_repair_and_downstream_calls():
 
 
 @pytest.mark.anyio
+async def test_v2_librarian_batching_fits_normal_build_inside_default_budget():
+    class BudgetedValidModel:
+        config = type("Config", (), {"model": "v2-normal-build-model"})()
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete_json(self, *, prompt, **_kwargs):
+            consume_model_call(stage="librarian")
+            self.calls += 1
+            request = json.loads(prompt)
+            return {
+                "items": [
+                    {
+                        "id": item["id"],
+                        "title": f"Clean {item['id']}",
+                        "summary": "Complete summary.",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                    for item in request["items"]
+                ]
+            }
+
+    model = BudgetedValidModel()
+    tracker, token = activate_model_call_budget(20)
+    try:
+        refined = await refine_ranked_articles_with_model(
+            [_article(f"Story {index}") for index in range(24)],
+            model_client=model,
+            model_max_items=24,
+            batch_size=8,
+            required_inference=True,
+        )
+    finally:
+        reset_model_call_budget(token)
+
+    assert len(refined) == 24
+    assert model.calls == 3
+    assert tracker.current_model_calls == 3
+    assert tracker.stage_planned_model_calls["librarian"] == 3
+    assert tracker.stage_model_call_limits["librarian"] == 4
+    assert tracker.stage_model_call_reservations == {
+        "source_audit": 7,
+        "editorial": 2,
+        "critic": 2,
+    }
+    conservative_worst_case = (
+        tracker.current_model_calls
+        + tracker.stage_model_repair_limits["librarian"]
+        + sum(tracker.stage_model_call_reservations.values())
+    )
+    assert conservative_worst_case == 15
+    assert conservative_worst_case <= tracker.max_model_calls
+
+
+@pytest.mark.anyio
 async def test_librarian_source_retry_preflight_fits_aggregate_budget():
     class BudgetedValidModel:
         config = type("Config", (), {"model": "retry-budget-model"})()

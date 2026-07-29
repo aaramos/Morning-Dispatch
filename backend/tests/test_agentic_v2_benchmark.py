@@ -862,7 +862,7 @@ def test_run_offline_benchmark():
     assert by_id["scenario_01_clear_current_events"]["per_agent_model_calls"] == {
         "critic": 1,
         "editorial": 1,
-        "librarian": 3,
+        "librarian": 1,
         "source_audit": 2,
         "translation": 0,
     }

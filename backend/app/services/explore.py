@@ -108,6 +108,11 @@ from backend.agents.discovery.markets import markets_available
 logger = logging.getLogger(__name__)
 
 _EXPLORE_MODEL_REFINEMENT_LIMIT = 250
+# V2 sends multiple independently-scored articles in each Librarian request.
+# Eight keeps the response comfortably inside the existing bounded JSON schema
+# while allowing the normal 24-30 article refinement workload to leave model-call
+# capacity for source audit, editorial, and critic stages.
+_V2_LIBRARIAN_BATCH_SIZE = 8
 # Hard wall-clock ceiling on the rank-stage model refinement (per-article librarian
 # enrichment + foreign translation). That stage fans out one model call per article,
 # serialized by the model server's concurrency=1; a foreign-heavy or contended run can
@@ -2787,7 +2792,7 @@ async def _run_digest_core(
         )
     refinement_kwargs: dict[str, Any] = {}
     if agentic_v2:
-        refinement_kwargs["batch_size"] = 2
+        refinement_kwargs["batch_size"] = _V2_LIBRARIAN_BATCH_SIZE
         refinement_kwargs["required_inference"] = True
     try:
         article_results = await asyncio.wait_for(
