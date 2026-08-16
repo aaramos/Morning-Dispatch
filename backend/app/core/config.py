@@ -56,6 +56,7 @@ class Settings:
     article_fetch_cache_ttl_seconds: int = 0
     model_routes: dict[str, dict[str, object]] = field(default_factory=lambda: dict(DEFAULT_MODEL_ROUTES))
     web_search_provider: str = "tavily"
+    web_search_router_enabled: bool = True
     web_search_tavily_api_key: str | None = None
     web_search_brave_api_key: str | None = None
     web_search_serpapi_api_key: str | None = None
@@ -442,6 +443,7 @@ def _build_settings() -> Settings:
         google_news_unfurl_links=_bool_from_env("MORNING_DISPATCH_GOOGLE_NEWS_UNFURL_LINKS", True),
         google_news_serper_fallback=_bool_from_env("MORNING_DISPATCH_GOOGLE_NEWS_SERPER_FALLBACK", True),
         google_news_locale=os.environ.get("MORNING_DISPATCH_GOOGLE_NEWS_LOCALE", "en-US:US").strip(),
+        web_search_router_enabled=_bool_from_env("MORNING_DISPATCH_WEB_SEARCH_ROUTER_ENABLED", True),
         research_version=rv,
     )
 

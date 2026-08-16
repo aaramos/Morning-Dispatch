@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -66,6 +67,120 @@ class WebSearchBackend(Protocol):
         vertical: str = "auto",
     ) -> list[SearchHit]:
         ...
+
+
+@dataclass(frozen=True)
+class RouterBackend:
+    """Routes web search through the oMLX MCP gateway to the web_search router.
+
+    Calls the router's web_search__web_search tool via oMLX's /mcp/execute
+    endpoint. The router handles provider selection, constraint filtering,
+    and fallback internally.
+    """
+
+    timeout_seconds: float = 15.0
+    name: str = "router"
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        *,
+        language: str | None = None,
+        days: int | None = None,
+        vertical: str = "auto",
+    ) -> list[SearchHit]:
+        settings = get_settings()
+        if not settings.model_base_url:
+            raise AdapterUnavailable("oMLX model base URL is not configured for web search router")
+        if not settings.model_api_key:
+            raise AdapterUnavailable("oMLX API key is not configured for web search router")
+
+        url = f"{settings.model_base_url.rstrip('/')}/mcp/execute"
+        headers = {
+            "Authorization": f"Bearer {settings.model_api_key}",
+            "Content-Type": "application/json",
+        }
+        req_args: dict[str, Any] = {"query": query, "limit": max(1, min(limit, 50))}
+        if language is not None:
+            req_args["language"] = language
+        if days is not None:
+            req_args["days"] = days
+        if vertical is not None:
+            req_args["vertical"] = vertical
+        payload = {"tool_name": "web_search__web_search", "arguments": {"req": req_args}}
+
+        client = shared_async_client(purpose="web_search", timeout=self.timeout_seconds)
+        try:
+            response = await client.post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
+            response.raise_for_status()
+        except Exception as exc:
+            raise AdapterUnavailable(f"web search router unreachable: {type(exc).__name__}") from exc
+
+        data = response.json()
+        if data.get("is_error"):
+            error_msg = str(data.get("error_message") or "web search router returned an error")
+            raise AdapterUnavailable(f"web search router error: {error_msg}")
+
+        content = data.get("content")
+        if isinstance(content, str) and content.strip():
+            content = json.loads(content)
+        if not isinstance(content, dict):
+            content = {}
+
+        results = content.get("results") or []
+        served_by = content.get("served_by") or "unknown"
+        honored = content.get("honored") or {}
+
+        # Check hard constraints: if a requested hard constraint was not
+        # honored, treat as failure (the cascade will have no other provider
+        # to fall back to, but we still raise for legibility).
+        if language is not None and honored.get("language") is False:
+            raise AdapterUnavailable(
+                f"web search router did not honor language={language} (served_by={served_by})"
+            )
+        if days is not None and honored.get("days") is False:
+            raise AdapterUnavailable(
+                f"web search router did not honor days={days} (served_by={served_by})"
+            )
+
+        # Soft constraint (vertical) not honored → accept and log
+        if vertical == "news" and honored.get("vertical") is False:
+            logger.info(
+                "web search router degraded vertical=news to organic (served_by=%s) for %r",
+                served_by,
+                query[:80],
+            )
+
+        # Log advisory language if applicable
+        if language is not None and honored.get("language") == "advisory":
+            logger.info(
+                "web search router served language=%s as advisory (served_by=%s) for %r",
+                language,
+                served_by,
+                query[:80],
+            )
+
+        hits: list[SearchHit] = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            raw_url = str(item.get("url") or "").strip()
+            if not raw_url:
+                continue
+            parsed_url = _normalize_url(raw_url)
+            if not parsed_url:
+                continue
+            hits.append(
+                SearchHit(
+                    provider=f"router:{served_by}",
+                    title=_repair_text_encoding(item.get("title") or parsed_url)[:220],
+                    url=parsed_url,
+                    snippet=_repair_text_encoding(item.get("content") or "").strip()[:600],
+                    score=0.58,
+                )
+            )
+        return hits
 
 
 @dataclass(frozen=True)
@@ -361,6 +476,19 @@ def _clean_query(value: str, *, max_length: int = 380) -> str:
 
 def _providers_from_config() -> list[WebSearchBackend]:
     settings = get_settings()
+
+    # When the router is enabled, it is the sole provider — the router's
+    # internal cascade (Firecrawl → Tavily → Brave) handles fallback.
+    if settings.web_search_router_enabled:
+        if not settings.model_base_url or not settings.model_api_key:
+            raise AdapterUnavailable(
+                "Web search router is enabled but oMLX is not configured "
+                "(MORNING_DISPATCH_MODEL_BASE_URL / model API key missing)"
+            )
+        return [RouterBackend()]
+
+    # Legacy path: direct paid-provider backends (kept for fallback if router
+    # is disabled via MORNING_DISPATCH_WEB_SEARCH_ROUTER_ENABLED=false).
     preferred = str(settings.web_search_provider or "auto").strip().lower()
     providers: list[WebSearchBackend] = []
     seen: set[str] = set()
@@ -500,16 +628,8 @@ async def search_web(
     language: str | None = None,
     days: int | None = None,
     vertical: str = "auto",
-    prefer_provider: str | None = None,
 ) -> list[SearchHit]:
     providers = _providers_from_config()
-    if prefer_provider:
-        # Try the preferred provider first while keeping the rest as fallbacks
-        # (stable sort preserves the configured order). Used by the foreign-media
-        # lane to lead with a language-aware index (serper/Google honors hl=xx and
-        # returns native-language results) and fall back to Tavily when it's
-        # unavailable (e.g. out of credits → it errors and the loop moves on).
-        providers = sorted(providers, key=lambda b: 0 if b.name == prefer_provider else 1)
     errors: list[str] = []
     any_success = False
     for backend in providers:

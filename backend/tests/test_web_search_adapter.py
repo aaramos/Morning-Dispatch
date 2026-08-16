@@ -26,6 +26,7 @@ def _runtime(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("MORNING_DISPATCH_SERPAPI_API_KEY", "")
     monkeypatch.setenv("MORNING_DISPATCH_TAVILY_API_KEY", "")
     monkeypatch.setenv("MORNING_DISPATCH_SHARED_SEARCH_ENV_PATH", str(tmp_path / "missing-hermes.env"))
+    monkeypatch.setenv("MORNING_DISPATCH_WEB_SEARCH_ROUTER_ENABLED", "false")
 
 
 def test_search_web_is_not_configured_by_default(monkeypatch, tmp_path) -> None:
@@ -731,3 +732,288 @@ def test_web_search_adapter_refines_on_stale_hits(monkeypatch, tmp_path) -> None
     assert len(refinement_queries_called) == 1
     # Check that we got candidates from both initial and refined results
     assert len(candidates) == 2
+
+
+# ---------------------------------------------------------------------------
+# RouterBackend tests
+# ---------------------------------------------------------------------------
+
+
+def _router_runtime(monkeypatch, tmp_path) -> None:
+    """Env setup with router enabled and oMLX configured."""
+    _runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("MORNING_DISPATCH_WEB_SEARCH_ROUTER_ENABLED", "true")
+    monkeypatch.setenv("MORNING_DISPATCH_MODEL_BASE_URL", "http://127.0.0.1:1234/v1")
+    monkeypatch.setenv("MORNING_DISPATCH_MODEL_API_KEY", "test-omlx-key")
+
+
+class _FakeRouterResponse:
+    def __init__(self, payload: dict):
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _FakeRouterClient:
+    def __init__(self, response_payload: dict):
+        self._payload = response_payload
+        self.captured_url: str | None = None
+        self.captured_headers: dict | None = None
+        self.captured_json: dict | None = None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args) -> None:
+        return None
+
+    async def post(self, url, *, headers=None, json=None, **_kwargs):
+        self.captured_url = url
+        self.captured_headers = headers
+        self.captured_json = json
+        return _FakeRouterResponse(self._payload)
+
+
+def test_router_backend_maps_results_to_search_hits(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {
+        "results": [
+            {"title": "Firecrawl hit", "url": "https://example.com/a", "content": "Snippet A"},
+            {"title": "Another hit", "url": "https://example.com/b", "content": "Snippet B"},
+        ],
+        "served_by": "firecrawl",
+        "honored": {"language": "advisory", "days": True, "vertical": True},
+    }
+    client = _FakeRouterClient({"is_error": False, "content": payload})
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    hits = asyncio.run(web_search.search_web("test query", limit=5))
+
+    assert len(hits) == 2
+    assert hits[0].provider == "router:firecrawl"
+    assert hits[0].title == "Firecrawl hit"
+    assert hits[0].url == "https://example.com/a"
+    assert hits[0].snippet == "Snippet A"
+    assert hits[1].provider == "router:firecrawl"
+    assert hits[1].url == "https://example.com/b"
+
+
+def test_router_backend_content_as_json_string(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    inner = {
+        "results": [{"title": "Str", "url": "https://example.com/s", "content": "c"}],
+        "served_by": "tavily",
+        "honored": {"language": False, "days": True, "vertical": True},
+    }
+    payload = {"is_error": False, "content": json.dumps(inner)}
+    client = _FakeRouterClient(payload)
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    hits = asyncio.run(web_search.search_web("q", limit=2))
+
+    assert len(hits) == 1
+    assert hits[0].provider == "router:tavily"
+    assert hits[0].title == "Str"
+
+
+def test_router_backend_sends_correct_payload(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {
+        "results": [{"title": "T", "url": "https://e.com/x", "content": ""}],
+        "served_by": "firecrawl",
+        "honored": {"language": "enforced", "days": True, "vertical": True},
+    }
+    client = _FakeRouterClient({"is_error": False, "content": payload})
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    asyncio.run(
+        web_search.search_web("korean news", limit=10, language="ko", days=7, vertical="news")
+    )
+
+    assert client.captured_url == "http://127.0.0.1:1234/v1/mcp/execute"
+    assert client.captured_headers["Authorization"] == "Bearer test-omlx-key"
+    assert client.captured_json["tool_name"] == "web_search__web_search"
+    req = client.captured_json["arguments"]["req"]
+    assert req["query"] == "korean news"
+    assert req["limit"] == 10
+    assert req["language"] == "ko"
+    assert req["days"] == 7
+    assert req["vertical"] == "news"
+
+
+def test_router_backend_raises_on_unhonored_language(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {
+        "results": [{"title": "T", "url": "https://e.com/x", "content": "c"}],
+        "served_by": "firecrawl",
+        "honored": {"language": False, "days": True, "vertical": True},
+    }
+    client = _FakeRouterClient({"is_error": False, "content": payload})
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    backend = web_search.RouterBackend()
+    with pytest.raises(AdapterUnavailable, match="did not honor language=ko"):
+        asyncio.run(backend.search("q", limit=2, language="ko"))
+
+
+def test_router_backend_raises_on_unhonored_days(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {
+        "results": [{"title": "T", "url": "https://e.com/x", "content": "c"}],
+        "served_by": "firecrawl",
+        "honored": {"language": "advisory", "days": False, "vertical": True},
+    }
+    client = _FakeRouterClient({"is_error": False, "content": payload})
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    backend = web_search.RouterBackend()
+    with pytest.raises(AdapterUnavailable, match="did not honor days=3"):
+        asyncio.run(backend.search("q", limit=2, days=3))
+
+
+def test_router_backend_accepts_soft_vertical_degradation(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {
+        "results": [{"title": "T", "url": "https://e.com/x", "content": "c"}],
+        "served_by": "firecrawl",
+        "honored": {"language": "advisory", "days": True, "vertical": False},
+    }
+    client = _FakeRouterClient({"is_error": False, "content": payload})
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    backend = web_search.RouterBackend()
+    hits = asyncio.run(backend.search("q", limit=2, vertical="news"))
+
+    assert len(hits) == 1
+    assert hits[0].title == "T"
+
+
+def test_router_backend_raises_on_omlx_error_flag(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {"is_error": True, "error_message": "router cascade exhausted"}
+    client = _FakeRouterClient(payload)
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    backend = web_search.RouterBackend()
+    with pytest.raises(AdapterUnavailable, match="router error: router cascade exhausted"):
+        asyncio.run(backend.search("q", limit=2))
+
+
+def test_router_backend_raises_on_http_failure(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+
+    class FailingClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: FailingClient())
+
+    backend = web_search.RouterBackend()
+    with pytest.raises(AdapterUnavailable, match="router unreachable"):
+        asyncio.run(backend.search("q", limit=2))
+
+
+def test_router_backend_returns_empty_on_zero_results(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {
+        "results": [],
+        "served_by": "firecrawl",
+        "honored": {"language": "advisory", "days": True, "vertical": True},
+    }
+    client = _FakeRouterClient({"is_error": False, "content": payload})
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    hits = asyncio.run(web_search.search_web("q", limit=2))
+    assert hits == []
+
+
+def test_providers_from_config_returns_router_when_enabled(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+
+    providers = web_search._providers_from_config()
+    assert len(providers) == 1
+    assert providers[0].name == "router"
+
+
+def test_providers_from_config_raises_when_router_enabled_but_omlx_unconfigured(monkeypatch, tmp_path) -> None:
+    _runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("MORNING_DISPATCH_WEB_SEARCH_ROUTER_ENABLED", "true")
+    monkeypatch.setenv("MORNING_DISPATCH_MODEL_BASE_URL", "")
+    monkeypatch.setenv("MORNING_DISPATCH_MODEL_API_KEY", "")
+
+    with pytest.raises(AdapterUnavailable, match="router is enabled but oMLX is not configured"):
+        web_search._providers_from_config()
+
+
+def test_providers_from_config_falls_back_to_legacy_when_router_disabled(monkeypatch, tmp_path) -> None:
+    _runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("MORNING_DISPATCH_TAVILY_API_KEY", "legacy-key")
+
+    providers = web_search._providers_from_config()
+    assert len(providers) >= 1
+    assert providers[0].name == "tavily"
+    assert all(p.name != "router" for p in providers)
+
+
+def test_router_backend_skips_missing_url_items(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {
+        "results": [
+            {"title": "Good", "url": "https://example.com/good", "content": "c"},
+            {"title": "No URL", "url": "", "content": "c"},
+            {"title": "No url key", "content": "c"},
+            {"title": "Also good", "url": "https://example.com/also", "content": "c2"},
+        ],
+        "served_by": "brave",
+        "honored": {"language": "enforced", "days": True, "vertical": True},
+    }
+    client = _FakeRouterClient({"is_error": False, "content": payload})
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    hits = asyncio.run(web_search.search_web("q", limit=10))
+
+    assert len(hits) == 2
+    assert [h.url for h in hits] == ["https://example.com/good", "https://example.com/also"]
+
+
+def test_router_backend_clamps_limit_to_50(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {
+        "results": [],
+        "served_by": "firecrawl",
+        "honored": {"language": "advisory", "days": True, "vertical": True},
+    }
+    client = _FakeRouterClient({"is_error": False, "content": payload})
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    asyncio.run(web_search.search_web("q", limit=100))
+
+    assert client.captured_json["arguments"]["req"]["limit"] == 50
+
+
+def test_router_backend_omits_optional_constraints_when_not_set(monkeypatch, tmp_path) -> None:
+    _router_runtime(monkeypatch, tmp_path)
+    payload = {
+        "results": [{"title": "T", "url": "https://e.com/x", "content": "c"}],
+        "served_by": "firecrawl",
+        "honored": {"language": "advisory", "days": True, "vertical": True},
+    }
+    client = _FakeRouterClient({"is_error": False, "content": payload})
+    monkeypatch.setattr(web_search, "shared_async_client", lambda **_kwargs: client)
+
+    asyncio.run(web_search.search_web("q", limit=5))
+
+    req = client.captured_json["arguments"]["req"]
+    assert "language" not in req
+    assert "days" not in req
+    assert req["vertical"] == "auto"
