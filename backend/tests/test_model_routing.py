@@ -29,10 +29,10 @@ def test_routes_are_local_only(monkeypatch, tmp_path):
 
     status = model_routing.routes_status(settings)
 
-    assert [provider["id"] for provider in status["providers"]] == ["local"]
+    assert [provider["id"] for provider in status["providers"]] == ["local", "ollama"]
     assert status["routes"]["editorial"]["provider"] == "local"
     assert status["routes"]["editorial"]["effective_model"] == "local-default"
-    assert status["defaults"] == {"local": "local-default"}
+    assert status["defaults"] == {"local": "local-default", "ollama": None}
 
 
 def test_routes_can_set_per_agent_local_model(monkeypatch, tmp_path):
@@ -95,3 +95,109 @@ def test_streaming_http_error_detail_does_not_mask_model_fallback():
     detail = model_client_module._response_detail(response)
 
     assert detail == "Unauthorized"
+
+
+def test_ollama_route_resolves_to_ollama_client(monkeypatch, tmp_path):
+    runtime = configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("MORNING_DISPATCH_OLLAMA_API_KEY", "ollama-key")
+    monkeypatch.setenv("MORNING_DISPATCH_OLLAMA_DEFAULT_MODEL", "deepseek-v4-flash")
+    settings = get_settings()
+
+    model_routing.save_routes(
+        settings,
+        {"translation": {"provider": "ollama", "model": "glm-5.2"}},
+    )
+    reset_settings_cache()
+    resolution = model_routing.client_for_agent("translation", settings=get_settings(), items=[])
+
+    assert resolution.client is not None
+    assert resolution.client.config.provider == "ollama"
+    assert resolution.client.config.api_mode == "ollama"
+    assert resolution.client.config.model == "glm-5.2"
+    assert resolution.client.config.base_url == "https://ollama.com/api"
+    assert resolution.privacy_forced_local is False
+    assert resolution.fallback_configured is False
+
+
+def test_ollama_route_falls_back_to_local_when_key_missing(monkeypatch, tmp_path):
+    configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.delenv("MORNING_DISPATCH_OLLAMA_API_KEY", raising=False)
+    settings = get_settings()
+
+    model_routing.save_routes(
+        settings,
+        {"translation": {"provider": "ollama", "model": "glm-5.2"}},
+    )
+    reset_settings_cache()
+    resolution = model_routing.client_for_agent("translation", settings=get_settings(), items=[])
+
+    assert resolution.client is not None
+    assert resolution.client.config.provider == "local"
+    assert resolution.fallback_configured is True
+
+
+def test_ollama_route_privacy_forces_local_for_private_sources(monkeypatch, tmp_path):
+    configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("MORNING_DISPATCH_OLLAMA_API_KEY", "ollama-key")
+    monkeypatch.setenv("MORNING_DISPATCH_OLLAMA_DEFAULT_MODEL", "deepseek-v4-flash")
+    settings = get_settings()
+
+    model_routing.save_routes(
+        settings,
+        {"librarian": {"provider": "ollama", "model": "glm-5.2", "allow_private_cloud": False}},
+    )
+    reset_settings_cache()
+    private_items = [{"payload": {"source_type": "gmail"}}]
+    resolution = model_routing.client_for_agent("librarian", settings=get_settings(), items=private_items)
+
+    assert resolution.client is not None
+    assert resolution.client.config.provider == "local"
+    assert resolution.privacy_forced_local is True
+
+
+def test_ollama_route_allows_private_cloud_when_opted_in(monkeypatch, tmp_path):
+    configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("MORNING_DISPATCH_OLLAMA_API_KEY", "ollama-key")
+    monkeypatch.setenv("MORNING_DISPATCH_OLLAMA_DEFAULT_MODEL", "deepseek-v4-flash")
+    settings = get_settings()
+
+    model_routing.save_routes(
+        settings,
+        {"librarian": {"provider": "ollama", "model": "glm-5.2", "allow_private_cloud": True}},
+    )
+    reset_settings_cache()
+    private_items = [{"payload": {"source_type": "gmail"}}]
+    resolution = model_routing.client_for_agent("librarian", settings=get_settings(), items=private_items)
+
+    assert resolution.client is not None
+    assert resolution.client.config.provider == "ollama"
+    assert resolution.privacy_forced_local is False
+
+
+def test_save_routes_round_trips_provider_and_privacy(monkeypatch, tmp_path):
+    runtime = configure_runtime(monkeypatch, tmp_path)
+    settings = get_settings()
+
+    model_routing.save_routes(
+        settings,
+        {"editorial": {"provider": "ollama", "model": "kimi-k2.6", "allow_private_cloud": True}},
+    )
+
+    payload = json.loads((runtime / "data" / "model-settings.json").read_text(encoding="utf-8"))
+    assert payload["model_routes"]["editorial"]["provider"] == "ollama"
+    assert payload["model_routes"]["editorial"]["model"] == "kimi-k2.6"
+    assert payload["model_routes"]["editorial"]["allow_private_cloud"] is True
+
+
+def test_save_ollama_api_key_writes_secret(monkeypatch, tmp_path):
+    runtime = configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.delenv("MORNING_DISPATCH_OLLAMA_API_KEY", raising=False)
+    settings = get_settings()
+
+    result = model_routing.save_ollama_api_key(settings, "sk-ollama-123")
+
+    assert result["configured"] is True
+    key_path = runtime / "secrets" / "ollama" / "api_key"
+    assert key_path.read_text(encoding="utf-8") == "sk-ollama-123"
+    reset_settings_cache()
+    assert get_settings().ollama_api_key == "sk-ollama-123"

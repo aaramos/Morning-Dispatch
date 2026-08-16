@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -97,3 +98,78 @@ def test_catalog_status_changed_base_url_misses_cache(monkeypatch, tmp_path):
     asyncio.run(model_catalog.catalog_status(replace(base, model_base_url="http://other.local/v1")))
 
     assert len(calls) == 2
+
+
+def test_catalog_status_includes_ollama_provider(monkeypatch, tmp_path):
+    async def fake_local(_settings):
+        return [{"id": "model-a", "owned_by": "omlx", "created": None}]
+
+    async def fake_ollama(_settings):
+        return [{"id": "deepseek-v4-flash", "owned_by": "ollama", "created": None}]
+
+    monkeypatch.setattr(model_catalog, "fetch_available_models", fake_local)
+    monkeypatch.setattr(model_catalog, "fetch_ollama_models", fake_ollama)
+
+    result = asyncio.run(model_catalog.catalog_status(settings(tmp_path)))
+
+    assert list(result["providers"].keys()) == ["local", "ollama"]
+    assert result["providers"]["ollama"]["available"] is True
+    assert [m["id"] for m in result["providers"]["ollama"]["models"]] == ["deepseek-v4-flash"]
+    # Top-level legacy fields still point at local.
+    assert result["available"] is True
+    assert [m["id"] for m in result["models"]] == ["model-a"]
+
+
+def test_ollama_catalog_auth_failure_blames_ollama(monkeypatch, tmp_path):
+    async def fake_local(_settings):
+        return [{"id": "model-a", "owned_by": "omlx", "created": None}]
+
+    async def fake_ollama(_settings):
+        raise model_catalog.ModelCatalogError("Ollama rejected the configured API key.")
+
+    monkeypatch.setattr(model_catalog, "fetch_available_models", fake_local)
+    monkeypatch.setattr(model_catalog, "fetch_ollama_models", fake_ollama)
+
+    result = asyncio.run(model_catalog.catalog_status(settings(tmp_path)))
+
+    assert result["providers"]["ollama"]["available"] is False
+    assert "Ollama" in result["providers"]["ollama"]["error"]
+    # Local is unaffected by the ollama failure.
+    assert result["providers"]["local"]["available"] is True
+
+
+def test_ollama_v1_models_url_maps_api_base():
+    assert model_catalog._ollama_v1_models_url("https://ollama.com/api") == "https://ollama.com/v1/models"
+    assert model_catalog._ollama_v1_models_url("https://ollama.com/api/") == "https://ollama.com/v1/models"
+    assert model_catalog._ollama_v1_models_url("http://127.0.0.1:11434/api") == "http://127.0.0.1:11434/v1/models"
+
+
+def test_save_selected_model_ollama_writes_ollama_key(monkeypatch, tmp_path):
+    base = settings(tmp_path)
+    model_catalog.save_selected_model(base, "glm-5.2", provider="ollama")
+
+    payload = json.loads((tmp_path / "data" / "model-settings.json").read_text(encoding="utf-8"))
+    assert payload["ollama_model"] == "glm-5.2"
+    assert "librarian_model" not in payload
+
+
+def test_selected_model_source_ollama_unsaved_is_environment(tmp_path):
+    base = settings(tmp_path)
+    # No ollama_model saved; ollama_default_model is None by default.
+    assert model_catalog.selected_model_source(base, provider="ollama") == "environment"
+
+
+def test_selected_model_source_ollama_saved_is_admin(tmp_path):
+    base = replace(settings(tmp_path), ollama_default_model="glm-5.2")
+    model_catalog.save_selected_model(base, "glm-5.2", provider="ollama")
+    assert model_catalog.selected_model_source(base, provider="ollama") == "admin"
+
+
+def test_restore_default_models_clears_ollama_model(tmp_path):
+    base = settings(tmp_path)
+    model_catalog.save_selected_model(base, "glm-5.2", provider="ollama")
+    model_catalog.restore_default_models(base)
+
+    payload = json.loads((tmp_path / "data" / "model-settings.json").read_text(encoding="utf-8"))
+    assert "ollama_model" not in payload
+    assert payload["librarian_model"] == model_catalog.DEFAULT_LIBRARIAN_MODEL

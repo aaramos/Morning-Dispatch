@@ -660,7 +660,11 @@ export function routeDraftFromStatus(status: AdminStatus | null): ModelRouteDraf
   const routes = status?.model?.routing?.routes ?? {};
   const draft: ModelRouteDraft = {};
   Object.entries(routes).forEach(([agent, route]) => {
-    draft[agent] = { model: route.model ?? "" };
+    draft[agent] = {
+      model: route.model ?? "",
+      provider: route.provider ?? "local",
+      allow_private_cloud: route.allow_private_cloud ?? false,
+    };
   });
   return draft;
 }

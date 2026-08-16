@@ -78,6 +78,12 @@ def status(settings: Settings) -> dict[str, Any]:
             settings.secrets_dir / "model" / "api_key",
             configured=bool(settings.model_api_key),
         ),
+        _secret_item(
+            "ollama_key",
+            "Ollama Cloud API key",
+            settings.secrets_dir / "ollama" / "api_key",
+            configured=bool(settings.ollama_api_key),
+        ),
     ]
     directory_permissions = _permission_summary(settings.secrets_dir)
     external_plaintext = _mcp_plaintext_findings(_MCP_CONFIG_PATH)

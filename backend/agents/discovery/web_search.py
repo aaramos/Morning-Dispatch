@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -71,10 +70,12 @@ class WebSearchBackend(Protocol):
 
 @dataclass(frozen=True)
 class RouterBackend:
-    """Routes web search through the oMLX MCP gateway to the web_search router.
+    """Routes web search to the standalone router's native HTTP transport.
 
-    Calls the router's web_search__web_search tool via oMLX's /mcp/execute
-    endpoint. The router handles provider selection, constraint filtering,
+    Calls POST {base_url}/web_search on the router (default
+    127.0.0.1:8101), authenticating with the router-owned bearer token and
+    identifying this client via ``X-Router-Client`` for per-client usage
+    attribution. The router handles provider selection, constraint filtering,
     and fallback internally.
     """
 
@@ -91,14 +92,16 @@ class RouterBackend:
         vertical: str = "auto",
     ) -> list[SearchHit]:
         settings = get_settings()
-        if not settings.model_base_url:
-            raise AdapterUnavailable("oMLX model base URL is not configured for web search router")
-        if not settings.model_api_key:
-            raise AdapterUnavailable("oMLX API key is not configured for web search router")
+        base_url = str(settings.web_search_router_base_url or "").strip().rstrip("/")
+        if not base_url:
+            raise AdapterUnavailable("Web search router base URL is not configured")
+        if not settings.web_search_router_api_key:
+            raise AdapterUnavailable("Web search router API key is not configured")
 
-        url = f"{settings.model_base_url.rstrip('/')}/mcp/execute"
+        url = f"{base_url}/web_search"
         headers = {
-            "Authorization": f"Bearer {settings.model_api_key}",
+            "Authorization": f"Bearer {settings.web_search_router_api_key}",
+            "X-Router-Client": str(settings.web_search_router_client_id or "unknown"),
             "Content-Type": "application/json",
         }
         req_args: dict[str, Any] = {"query": query, "limit": max(1, min(limit, 50))}
@@ -108,7 +111,7 @@ class RouterBackend:
             req_args["days"] = days
         if vertical is not None:
             req_args["vertical"] = vertical
-        payload = {"tool_name": "web_search__web_search", "arguments": {"req": req_args}}
+        payload = {"req": req_args}
 
         client = shared_async_client(purpose="web_search", timeout=self.timeout_seconds)
         try:
@@ -118,19 +121,12 @@ class RouterBackend:
             raise AdapterUnavailable(f"web search router unreachable: {type(exc).__name__}") from exc
 
         data = response.json()
-        if data.get("is_error"):
-            error_msg = str(data.get("error_message") or "web search router returned an error")
-            raise AdapterUnavailable(f"web search router error: {error_msg}")
+        if not isinstance(data, dict):
+            raise AdapterUnavailable("web search router returned a non-object response")
 
-        content = data.get("content")
-        if isinstance(content, str) and content.strip():
-            content = json.loads(content)
-        if not isinstance(content, dict):
-            content = {}
-
-        results = content.get("results") or []
-        served_by = content.get("served_by") or "unknown"
-        honored = content.get("honored") or {}
+        results = data.get("results") or []
+        served_by = data.get("served_by") or "unknown"
+        honored = data.get("honored") or {}
 
         # Check hard constraints: if a requested hard constraint was not
         # honored, treat as failure (the cascade will have no other provider
@@ -480,10 +476,10 @@ def _providers_from_config() -> list[WebSearchBackend]:
     # When the router is enabled, it is the sole provider — the router's
     # internal cascade (Firecrawl → Tavily → Brave) handles fallback.
     if settings.web_search_router_enabled:
-        if not settings.model_base_url or not settings.model_api_key:
+        if not settings.web_search_router_base_url or not settings.web_search_router_api_key:
             raise AdapterUnavailable(
-                "Web search router is enabled but oMLX is not configured "
-                "(MORNING_DISPATCH_MODEL_BASE_URL / model API key missing)"
+                "Web search router is enabled but the router HTTP transport is not configured "
+                "(MORNING_DISPATCH_WEB_SEARCH_ROUTER_BASE_URL / ROUTER_API_KEY missing)"
             )
         return [RouterBackend()]
 

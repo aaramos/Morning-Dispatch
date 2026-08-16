@@ -111,6 +111,7 @@ def configure_runtime(monkeypatch, tmp_path) -> None:
     )
     monkeypatch.setenv("MORNING_DISPATCH_LIBRARIAN_USE_MODEL", "false")
     monkeypatch.setenv("MORNING_DISPATCH_SHARED_SEARCH_ENV_PATH", str(runtime / "missing-hermes.env"))
+    monkeypatch.setenv("MORNING_DISPATCH_WEB_SEARCH_ROUTER_ENABLED", "false")
 
 
 def test_topic_profile_infers_numeric_lookback_from_interest_text() -> None:

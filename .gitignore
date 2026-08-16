@@ -32,3 +32,5 @@ secrets/
 *client_secret*.json
 Docs/
 deploy/com.morning-dispatch.plist
+.worktrees/
+.hermes_*

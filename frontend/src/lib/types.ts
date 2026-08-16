@@ -324,16 +324,18 @@ export type AdminStatus = {
       error: string | null;
       providers?: {
         local?: { available: boolean; models: Array<{ id: string }>; error: string | null; selected_model?: string | null };
+        ollama?: { available: boolean; models: Array<{ id: string }>; error: string | null; selected_model?: string | null; base_url?: string | null };
       };
     };
     routing?: {
       agents: Array<{ id: string; label: string; description: string }>;
       providers: Array<{ id: string; label: string; configured: boolean; privacy: string }>;
-      routes: Record<string, { provider: string; model: string | null; effective_model?: string | null; label?: string }>;
+      routes: Record<string, { provider: string; model: string | null; allow_private_cloud?: boolean; effective_model?: string | null; label?: string }>;
       local: { configured: boolean; base_url: string | null; key_path: string; default_model?: string | null };
-      defaults?: { local?: string | null };
+      ollama?: { configured: boolean; base_url: string | null; key_path: string; default_model?: string | null };
+      defaults?: { local?: string | null; ollama?: string | null };
     };
-    selection_sources?: { local?: string };
+    selection_sources?: { local?: string; ollama?: string };
   };
   delivery?: {
     email: {
@@ -423,7 +425,7 @@ export type ScheduledDeliveryFailure = {
   latest_exploration_id?: string | null;
 };
 
-export type ModelRouteDraft = Record<string, { model: string }>;
+export type ModelRouteDraft = Record<string, { model: string; provider: string; allow_private_cloud: boolean }>;
 
 export type EditingDigestDraft = {
   topicId: string;

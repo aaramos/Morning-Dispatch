@@ -12,8 +12,10 @@ DEFAULT_MODEL_TIMEOUT_SECONDS = 90.0
 DEFAULT_SCHEDULER_DAILY_RUN_TIME = "05:00"
 DEFAULT_SCHEDULER_TIMEZONE = "America/Los_Angeles"
 MODEL_ROUTE_AGENTS = ("refinement", "foreign_media", "librarian", "translation", "source_audit", "editorial", "critic")
-# Models run on a single local OpenAI-compatible server. Cloud routing was removed.
-MODEL_ROUTE_PROVIDERS = ("local",)
+# "local" is the on-device OpenAI-compatible server (oMLX/LM Studio). "ollama" is
+# the hosted Ollama Cloud API (native /api transport). Cloud routing is opt-in per
+# agent route and blocked for private sources unless explicitly allowed.
+MODEL_ROUTE_PROVIDERS = ("local", "ollama")
 DEFAULT_MODEL_ROUTES: dict[str, dict[str, object]] = {
     agent: {"provider": "local", "model": None, "allow_private_cloud": False}
     for agent in MODEL_ROUTE_AGENTS
@@ -44,6 +46,9 @@ class Settings:
     podcast_staleness_days: int = 60
     model_base_url: str | None = None
     model_api_key: str | None = None
+    ollama_base_url: str = "https://ollama.com/api"
+    ollama_api_key: str | None = None
+    ollama_default_model: str | None = None
     librarian_model: str | None = DEFAULT_LIBRARIAN_MODEL
     librarian_use_model: bool = False
     librarian_model_max_items: int = DEFAULT_LIBRARIAN_MODEL_MAX_ITEMS
@@ -57,6 +62,9 @@ class Settings:
     model_routes: dict[str, dict[str, object]] = field(default_factory=lambda: dict(DEFAULT_MODEL_ROUTES))
     web_search_provider: str = "tavily"
     web_search_router_enabled: bool = True
+    web_search_router_base_url: str = "http://127.0.0.1:8101"
+    web_search_router_api_key: str | None = None
+    web_search_router_client_id: str = "morning-dispatch"
     web_search_tavily_api_key: str | None = None
     web_search_brave_api_key: str | None = None
     web_search_serpapi_api_key: str | None = None
@@ -152,6 +160,15 @@ def _shared_search_env_path() -> Path | None:
     if raw_value:
         return Path(raw_value).expanduser()
     return Path.home() / ".hermes" / ".env"
+
+
+def _router_env_path() -> Path | None:
+    raw_value = os.environ.get("MORNING_DISPATCH_WEB_SEARCH_ROUTER_ENV_PATH")
+    if raw_value is not None and not raw_value.strip():
+        return None
+    if raw_value:
+        return Path(raw_value).expanduser()
+    return Path.home() / ".firecrawl-router" / ".env"
 
 
 def _float_from_env(name: str, default: float) -> float:
@@ -284,6 +301,14 @@ def _build_settings() -> Settings:
         or os.environ.get("LM_API_KEY")
         or _secret_text(secrets_dir / "model" / "api_key")
     )
+    ollama_api_key = (
+        os.environ.get("MORNING_DISPATCH_OLLAMA_API_KEY")
+        or _secret_text(secrets_dir / "ollama" / "api_key")
+    )
+    ollama_default_model = (
+        _runtime_model_value(model_settings_path, "ollama_model")
+        or os.environ.get("MORNING_DISPATCH_OLLAMA_DEFAULT_MODEL")
+    )
     librarian_model = (
         _librarian_model_from_runtime(model_settings_path)
         or os.environ.get("MORNING_DISPATCH_LIBRARIAN_MODEL", DEFAULT_LIBRARIAN_MODEL)
@@ -299,6 +324,11 @@ def _build_settings() -> Settings:
     )
     web_search_provider = (os.environ.get("MORNING_DISPATCH_WEB_SEARCH_PROVIDER") or "tavily").strip().lower()
     shared_search_env_path = _shared_search_env_path()
+    router_env_path = _router_env_path()
+    web_search_router_api_key = (
+        os.environ.get("MORNING_DISPATCH_WEB_SEARCH_ROUTER_API_KEY")
+        or _env_file_value(router_env_path, ("ROUTER_API_KEY",))
+    )
     web_search_tavily_api_key = (
         os.environ.get("MORNING_DISPATCH_TAVILY_API_KEY")
         or _secret_text(secrets_dir / "tavily" / "api_key")
@@ -377,6 +407,9 @@ def _build_settings() -> Settings:
         podcast_staleness_days=_int_from_env("MORNING_DISPATCH_PODCAST_STALENESS_DAYS", 60),
         model_base_url=os.environ.get("MORNING_DISPATCH_MODEL_BASE_URL", "http://127.0.0.1:1234/v1"),
         model_api_key=model_api_key,
+        ollama_base_url=os.environ.get("MORNING_DISPATCH_OLLAMA_BASE_URL", "https://ollama.com/api"),
+        ollama_api_key=ollama_api_key,
+        ollama_default_model=ollama_default_model,
         librarian_model=librarian_model,
         librarian_use_model=_model_enabled(
             os.environ.get("MORNING_DISPATCH_LIBRARIAN_USE_MODEL"),
@@ -392,6 +425,13 @@ def _build_settings() -> Settings:
         article_fetch_cache_ttl_seconds=max(0, _int_from_env("MORNING_DISPATCH_ARTICLE_FETCH_CACHE_TTL_SECONDS", 0)),
         model_routes=_model_routes_from_runtime(model_settings_path),
         web_search_provider=web_search_provider,
+        web_search_router_base_url=(
+            os.environ.get("MORNING_DISPATCH_WEB_SEARCH_ROUTER_BASE_URL") or "http://127.0.0.1:8101"
+        ).strip() or None,
+        web_search_router_api_key=web_search_router_api_key,
+        web_search_router_client_id=(
+            os.environ.get("MORNING_DISPATCH_WEB_SEARCH_ROUTER_CLIENT_ID") or "morning-dispatch"
+        ).strip() or "morning-dispatch",
         web_search_tavily_api_key=web_search_tavily_api_key,
         web_search_brave_api_key=web_search_brave_api_key,
         web_search_serpapi_api_key=web_search_serpapi_api_key,
@@ -492,6 +532,7 @@ def ensure_runtime_dirs(settings: Settings) -> None:
         settings.secrets_dir / "youtube",
         settings.secrets_dir / "fred",
         settings.secrets_dir / "model",
+        settings.secrets_dir / "ollama",
     ):
         directory.mkdir(parents=True, exist_ok=True)
         if settings.secrets_dir in (directory, *directory.parents):

@@ -69,6 +69,7 @@ class ModelSelectionPayload(BaseModel):
 class ModelRoutePayload(BaseModel):
     provider: str = Field(default="local", max_length=40)
     model: str | None = Field(default=None, max_length=180)
+    allow_private_cloud: bool = False
 
 
 class ModelRoutesPayload(BaseModel):
@@ -270,6 +271,7 @@ async def admin_status(request: Request) -> dict[str, Any]:
             "selection_source": model_catalog.selected_model_source(settings),
             "selection_sources": {
                 "local": model_catalog.selected_model_source(settings, provider="local"),
+                "ollama": model_catalog.selected_model_source(settings, provider="ollama"),
             },
             "settings_path": str(settings.model_settings_path),
             "catalog": catalog,
@@ -866,23 +868,33 @@ async def get_model_catalog() -> dict[str, Any]:
 async def select_model(payload: ModelSelectionPayload) -> dict[str, Any]:
     settings = _settings()
     selected_model = payload.model_name.strip()
+    provider = (payload.provider or "local").strip().lower()
+    if provider not in ("local", "ollama"):
+        raise HTTPException(status_code=400, detail="Unknown model provider")
     try:
-        models = await model_catalog.fetch_available_models(settings)
+        if provider == "ollama":
+            models = await model_catalog.fetch_ollama_models(settings)
+        else:
+            models = await model_catalog.fetch_available_models(settings)
     except model_catalog.ModelCatalogError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     model_ids = {str(model["id"]) for model in models}
     if selected_model not in model_ids:
-        raise HTTPException(status_code=400, detail="Select a model currently available on the local server")
+        label = "Ollama Cloud" if provider == "ollama" else "the local server"
+        raise HTTPException(status_code=400, detail=f"Select a model currently available on {label}")
 
-    model_catalog.save_selected_model(settings, selected_model)
+    model_catalog.save_selected_model(settings, selected_model, provider=provider)
     reset_settings_cache()
     updated_settings = _settings()
     return {
-        "provider": "local",
-        "model": updated_settings.librarian_model,
-        "models": {"local": updated_settings.librarian_model},
-        "selection_source": model_catalog.selected_model_source(updated_settings),
+        "provider": provider,
+        "model": selected_model,
+        "models": {
+            "local": updated_settings.librarian_model,
+            "ollama": updated_settings.ollama_default_model,
+        },
+        "selection_source": model_catalog.selected_model_source(updated_settings, provider=provider),
         "catalog": await model_catalog.catalog_status(updated_settings),
     }
 
@@ -922,6 +934,23 @@ def save_model_api_key(payload: ModelApiKeyPayload) -> dict[str, Any]:
 @router.delete("/model/api-key")
 def delete_model_api_key() -> dict[str, Any]:
     model_routing.clear_model_api_key(_settings())
+    reset_settings_cache()
+    return model_routing.routes_status(_settings())
+
+
+@router.post("/model/ollama/api-key")
+def save_ollama_api_key(payload: ModelApiKeyPayload) -> dict[str, Any]:
+    try:
+        model_routing.save_ollama_api_key(_settings(), payload.api_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    reset_settings_cache()
+    return model_routing.routes_status(_settings())
+
+
+@router.delete("/model/ollama/api-key")
+def delete_ollama_api_key() -> dict[str, Any]:
+    model_routing.clear_ollama_api_key(_settings())
     reset_settings_cache()
     return model_routing.routes_status(_settings())
 

@@ -131,8 +131,8 @@ def test_admin_status_includes_omlx_model_catalog(monkeypatch, tmp_path):
     assert catalog["available"] is True
     assert [model["id"] for model in catalog["models"]] == ["env-default-model", "Gemma - MTP - 4Bit"]
     assert response.json()["model"]["model"] == "env-default-model"
-    assert list(catalog["providers"].keys()) == ["local"]
-    assert [provider["id"] for provider in response.json()["model"]["routing"]["providers"]] == ["local"]
+    assert list(catalog["providers"].keys()) == ["local", "ollama"]
+    assert [provider["id"] for provider in response.json()["model"]["routing"]["providers"]] == ["local", "ollama"]
 
 
 def test_admin_can_persist_selected_omlx_model(monkeypatch, tmp_path):
@@ -173,3 +173,88 @@ def test_admin_rejects_model_not_reported_by_omlx(monkeypatch, tmp_path):
         response = client.post("/api/admin/model/selection", json={"model_name": "not-installed"})
 
     assert response.status_code == 400
+
+
+async def fake_ollama_models(_settings):
+    return [
+        {"id": "deepseek-v4-flash", "owned_by": "ollama", "created": None},
+        {"id": "glm-5.2", "owned_by": "ollama", "created": None},
+    ]
+
+
+def test_admin_can_save_ollama_api_key(monkeypatch, tmp_path):
+    runtime = configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.delenv("MORNING_DISPATCH_OLLAMA_API_KEY", raising=False)
+
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
+        response = client.post("/api/admin/model/ollama/api-key", json={"api_key": "sk-ollama-xyz"})
+
+    assert response.status_code == 200
+    providers = {provider["id"]: provider for provider in response.json()["providers"]}
+    assert providers["ollama"]["configured"] is True
+    key_path = runtime / "secrets" / "ollama" / "api_key"
+    assert key_path.read_text(encoding="utf-8") == "sk-ollama-xyz"
+
+
+def test_admin_rejects_ollama_api_key_with_spaces(monkeypatch, tmp_path):
+    configure_runtime(monkeypatch, tmp_path)
+
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
+        response = client.post("/api/admin/model/ollama/api-key", json={"api_key": "bad key with spaces"})
+
+    assert response.status_code == 400
+
+
+def test_admin_can_delete_ollama_api_key(monkeypatch, tmp_path):
+    runtime = configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.delenv("MORNING_DISPATCH_OLLAMA_API_KEY", raising=False)
+    key_path = runtime / "secrets" / "ollama" / "api_key"
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.write_text("sk-ollama-xyz", encoding="utf-8")
+
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
+        response = client.delete("/api/admin/model/ollama/api-key")
+
+    assert response.status_code == 200
+    providers = {provider["id"]: provider for provider in response.json()["providers"]}
+    assert providers["ollama"]["configured"] is False
+    assert not key_path.exists()
+
+
+def test_admin_can_select_ollama_model(monkeypatch, tmp_path):
+    runtime = configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("MORNING_DISPATCH_OLLAMA_API_KEY", "sk-ollama-xyz")
+    monkeypatch.setattr(admin_api.model_catalog, "fetch_ollama_models", fake_ollama_models)
+
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
+        response = client.post(
+            "/api/admin/model/selection",
+            json={"provider": "ollama", "model_name": "glm-5.2"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["provider"] == "ollama"
+    assert response.json()["model"] == "glm-5.2"
+    settings_payload = json.loads((runtime / "data" / "model-settings.json").read_text(encoding="utf-8"))
+    assert settings_payload["ollama_model"] == "glm-5.2"
+
+
+def test_admin_can_save_routes_with_ollama_provider(monkeypatch, tmp_path):
+    runtime = configure_runtime(monkeypatch, tmp_path)
+
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
+        response = client.post(
+            "/api/admin/model/routes",
+            json={
+                "routes": {
+                    "translation": {"provider": "ollama", "model": "glm-5.2", "allow_private_cloud": True},
+                }
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["routes"]["translation"]["provider"] == "ollama"
+    assert response.json()["routes"]["translation"]["allow_private_cloud"] is True
+    settings_payload = json.loads((runtime / "data" / "model-settings.json").read_text(encoding="utf-8"))
+    assert settings_payload["model_routes"]["translation"]["provider"] == "ollama"
+    assert settings_payload["model_routes"]["translation"]["allow_private_cloud"] is True

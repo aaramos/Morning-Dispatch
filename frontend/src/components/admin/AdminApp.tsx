@@ -114,6 +114,8 @@ export function AdminApp() {
   const [jobModel, setJobModel] = useState("");
   const [jobLimit, setJobLimit] = useState(100);
   const [modelApiKey, setModelApiKey] = useState("");
+  const [ollamaApiKey, setOllamaApiKey] = useState("");
+  const [selectedOllamaModel, setSelectedOllamaModel] = useState("");
   const [modelRoutes, setModelRoutes] = useState<ModelRouteDraft>({});
   const [secretsExpanded, setSecretsExpanded] = useState(() => loadSessionValue("admin.secretsExpanded", false));
   const [sourceConfigExpanded, setSourceConfigExpanded] = useState(() => loadSessionValue("admin.sourceConfigExpanded", false));
@@ -165,6 +167,8 @@ export function AdminApp() {
     [library.digests, status],
   );
   const modelOptions = status?.model?.catalog.models ?? [];
+  const ollamaModelOptions = status?.model?.catalog.providers?.ollama?.models ?? [];
+  const ollamaConfigured = status?.model?.routing?.ollama?.configured ?? false;
   const loadAdmin = useCallback(async () => {
     const libraryParams = new URLSearchParams({
       page: String(libraryPage),
@@ -196,6 +200,11 @@ export function AdminApp() {
       ?? "";
     setSelectedLocalModel(preferredLocalModel);
     setJobModel((current) => current || preferredLocalModel);
+    const preferredOllamaModel = nextStatus?.model?.catalog.providers?.ollama?.selected_model
+      ?? nextStatus?.model?.routing?.ollama?.default_model
+      ?? nextStatus?.model?.catalog.providers?.ollama?.models[0]?.id
+      ?? "";
+    setSelectedOllamaModel(preferredOllamaModel);
     setModelRoutes(routeDraftFromStatus(nextStatus));
     setMessage(nextStatus?.health?.headline ?? "Admin ready");
   }, [libraryPage, librarySearch]);
@@ -513,6 +522,56 @@ export function AdminApp() {
     }
   }
 
+  async function saveOllamaModel() {
+    const modelName = selectedOllamaModel.trim();
+    if (!modelName) return;
+    setBusy(true);
+    try {
+      await api("/api/admin/model/selection", {
+        method: "POST",
+        body: JSON.stringify({ provider: "ollama", model_name: modelName }),
+      });
+      await loadAdmin();
+      setMessage("Ollama default model saved");
+    } catch (error) {
+      setMessage(errorMessage(error, "Could not save Ollama model"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveOllamaApiKey() {
+    if (!ollamaApiKey.trim()) return;
+    setBusy(true);
+    try {
+      await api("/api/admin/model/ollama/api-key", {
+        method: "POST",
+        body: JSON.stringify({ api_key: ollamaApiKey.trim() }),
+      });
+      setOllamaApiKey("");
+      await loadAdmin();
+      setMessage("Ollama API key saved");
+    } catch (error) {
+      setMessage(errorMessage(error, "Could not save Ollama API key"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function clearOllamaApiKey() {
+    setBusy(true);
+    try {
+      await api("/api/admin/model/ollama/api-key", { method: "DELETE" });
+      setOllamaApiKey("");
+      await loadAdmin();
+      setMessage("Ollama API key removed");
+    } catch (error) {
+      setMessage(errorMessage(error, "Could not remove Ollama API key"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function saveModelRoutes() {
     setBusy(true);
     try {
@@ -534,6 +593,8 @@ export function AdminApp() {
       ...current,
       [agent]: {
         model: current[agent]?.model ?? "",
+        provider: current[agent]?.provider ?? "local",
+        allow_private_cloud: current[agent]?.allow_private_cloud ?? false,
         ...patch,
       },
     }));
@@ -1756,6 +1817,40 @@ export function AdminApp() {
                 ) : null}
               </div>
             </section>
+            <section className="source-setup-card">
+              <h2>Ollama Cloud</h2>
+              <p>
+                {ollamaConfigured
+                  ? "API key configured. Hosted models are available for per-agent routing."
+                  : "Hosted Ollama models (deepseek-v4-flash, glm-5.2, gpt-oss:20b, kimi-k2.6, minimax-m2.7). Add an API key to enable them."}
+              </p>
+              <p className="muted">{status?.model?.routing?.ollama?.base_url ?? "https://ollama.com/api"}</p>
+              <label>
+                Ollama API key
+                <input
+                  type="password"
+                  value={ollamaApiKey}
+                  placeholder={ollamaConfigured ? "•••••••• (configured)" : "Paste the Ollama Cloud API key"}
+                  onChange={(event) => setOllamaApiKey(event.target.value)}
+                />
+              </label>
+              <div className="model-key-actions">
+                <button type="button" onClick={() => void saveOllamaApiKey()} disabled={busy || !ollamaApiKey.trim()}>Save API key</button>
+                {ollamaConfigured ? (
+                  <button type="button" className="secondary-action" onClick={() => void clearOllamaApiKey()} disabled={busy}>Remove</button>
+                ) : null}
+              </div>
+              <label>
+                Default Ollama model
+                <select value={selectedOllamaModel} onChange={(event) => setSelectedOllamaModel(event.target.value)} disabled={!ollamaModelOptions.length}>
+                  {ollamaModelOptions.length ? ollamaModelOptions.map((model) => <option key={model.id} value={model.id}>{model.id}</option>) : <option value="">No models reported</option>}
+                </select>
+              </label>
+              <button type="button" onClick={() => void saveOllamaModel()} disabled={busy || !selectedOllamaModel}>Save default model</button>
+              {status?.model?.catalog.providers?.ollama?.error ? (
+                <p className="muted">Catalog: {status.model.catalog.providers.ollama.error}</p>
+              ) : null}
+            </section>
             <section className="source-setup-card model-routing-card">
               <div className="library-section-header">
                 <div>
@@ -1764,10 +1859,14 @@ export function AdminApp() {
                 </div>
                 <button type="button" onClick={() => void saveModelRoutes()} disabled={busy}>Save routes</button>
               </div>
-              <p className="muted">Every agent runs on the local model server. Pick a specific model per agent, or leave it on the default.</p>
+              <p className="muted">Pick a provider and model per agent, or leave it on the default. Cloud providers are blocked for private sources (mail, collections) unless you opt in.</p>
               <div className="model-route-list">
                 {(status?.model?.routing?.agents ?? []).map((agent) => {
-                  const route = modelRoutes[agent.id] ?? { model: "" };
+                  const route = modelRoutes[agent.id] ?? { model: "", provider: "local", allow_private_cloud: false };
+                  const provider = route.provider ?? "local";
+                  const providerOptions = provider === "ollama" ? ollamaModelOptions : modelOptions;
+                  const isPrivateAgent = agent.id === "librarian";
+                  const privacyForced = provider === "ollama" && isPrivateAgent && !route.allow_private_cloud;
                   return (
                     <article className="model-route-row" key={agent.id}>
                       <div>
@@ -1775,16 +1874,40 @@ export function AdminApp() {
                         <p>{agent.description}</p>
                       </div>
                       <label>
+                        Provider
+                        <select
+                          value={provider}
+                          onChange={(event) => updateModelRoute(agent.id, { provider: event.target.value, model: "" })}
+                        >
+                          <option value="local">Local</option>
+                          <option value="ollama">Ollama</option>
+                        </select>
+                      </label>
+                      <label>
                         Model
                         <select
                           value={route.model}
                           onChange={(event) => updateModelRoute(agent.id, { model: event.target.value })}
                         >
                           <option value="">Default</option>
-                          {modelOptions.map((model) => <option key={`${agent.id}-${model.id}`} value={model.id}>{model.id}</option>)}
+                          {providerOptions.map((model) => <option key={`${agent.id}-${model.id}`} value={model.id}>{model.id}</option>)}
                         </select>
                       </label>
-                      <span className="status-pill good">Default: {status?.model?.routing?.defaults?.local ?? "Local default"}</span>
+                      {provider === "ollama" && isPrivateAgent ? (
+                        <label className="model-route-privacy">
+                          <input
+                            type="checkbox"
+                            checked={route.allow_private_cloud}
+                            onChange={(event) => updateModelRoute(agent.id, { allow_private_cloud: event.target.checked })}
+                          />
+                          Allow private sources on cloud
+                        </label>
+                      ) : null}
+                      {privacyForced ? (
+                        <span className="status-pill warning" title="Private mail/collection content stays local unless you opt in.">🔒 Private → local</span>
+                      ) : (
+                        <span className="status-pill good">Default: {provider === "ollama" ? (status?.model?.routing?.defaults?.ollama ?? "Ollama default") : (status?.model?.routing?.defaults?.local ?? "Local default")}</span>
+                      )}
                     </article>
                   );
                 })}

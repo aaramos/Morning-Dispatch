@@ -45,42 +45,73 @@ async def _cached_available_models(settings: Settings) -> tuple[list[dict[str, A
     return models, error
 
 
+async def _cached_ollama_models(settings: Settings) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Fetch the Ollama Cloud model list, memoized like the local catalog.
+
+    Keyed by the Ollama base URL so both providers coexist in the shared cache.
+    """
+    base_url = (settings.ollama_base_url or "").rstrip("/")
+    cache_key = f"ollama:{base_url}"
+    cached = _CATALOG_CACHE.get(cache_key)
+    if cached is not None and time.monotonic() - cached[0] < _CATALOG_TTL_SECONDS:
+        return cached[1], cached[2]
+
+    try:
+        models: list[dict[str, Any]] | None = await fetch_ollama_models(settings)
+        error = None
+    except ModelCatalogError as exc:
+        models = None
+        error = str(exc)
+    _CATALOG_CACHE[cache_key] = (time.monotonic(), models, error)
+    return models, error
+
+
+def _provider_block(
+    *,
+    available: bool,
+    models: list[dict[str, Any]] | None,
+    error: str | None,
+    base_url: str | None,
+    selected_model: str | None,
+) -> dict[str, Any]:
+    return {
+        "available": available,
+        "models": models or [],
+        "error": error,
+        "base_url": base_url,
+        "selected_model": selected_model,
+    }
+
+
 async def catalog_status(settings: Settings) -> dict[str, Any]:
     models, error = await _cached_available_models(settings)
-    if models is None:
-        return {
-            "available": False,
-            "models": [],
-            "error": error,
-            "selected_model": settings.librarian_model,
-            "selected_local_model": settings.librarian_model,
-            "base_url": settings.model_base_url,
-            "providers": {
-                "local": {
-                    "available": False,
-                    "models": [],
-                    "error": error,
-                    "base_url": settings.model_base_url,
-                    "selected_model": settings.librarian_model,
-                },
-            },
-        }
-
+    ollama_models, ollama_error = await _cached_ollama_models(settings)
+    local_block = _provider_block(
+        available=models is not None,
+        models=models,
+        error=error,
+        base_url=settings.model_base_url,
+        selected_model=settings.librarian_model,
+    )
+    ollama_block = _provider_block(
+        available=ollama_models is not None,
+        models=ollama_models,
+        error=ollama_error,
+        base_url=settings.ollama_base_url,
+        selected_model=settings.ollama_default_model,
+    )
     return {
-        "available": True,
-        "models": models,
-        "error": None,
+        # Top-level legacy fields keep pointing at local so existing frontend
+        # code keeps working until the Ollama card lands.
+        "available": local_block["available"],
+        "models": local_block["models"],
+        "error": local_block["error"],
         "selected_model": settings.librarian_model,
         "selected_local_model": settings.librarian_model,
         "base_url": settings.model_base_url,
         "providers": {
-            "local": {
-                "available": True,
-                "models": models,
-                "error": None,
-                "base_url": settings.model_base_url,
-                "selected_model": settings.librarian_model,
-            },
+            "local": local_block,
+            "ollama": ollama_block,
         },
     }
 
@@ -112,10 +143,55 @@ async def fetch_available_models(settings: Settings) -> list[dict[str, Any]]:
     return models
 
 
+async def fetch_ollama_models(settings: Settings) -> list[dict[str, Any]]:
+    """Fetch the hosted Ollama Cloud catalog via its OpenAI-compatible /v1/models.
+
+    The list is OpenAI-shaped, so _parse_model_list works as-is. Requires the
+    Ollama API key; an unconfigured key is reported as an auth failure.
+    """
+    if not settings.ollama_api_key:
+        raise ModelCatalogError("Ollama API key is not configured.")
+
+    url = _ollama_v1_models_url(settings.ollama_base_url)
+    headers = {"Authorization": f"Bearer {settings.ollama_api_key}"}
+
+    try:
+        async with httpx.AsyncClient(timeout=min(settings.model_timeout_seconds, 8.0)) as client:
+            response = await client.get(url, headers=headers, follow_redirects=True)
+            response.raise_for_status()
+            payload = response.json()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in {401, 403}:
+            raise ModelCatalogError("Ollama rejected the configured API key.") from exc
+        raise ModelCatalogError(f"Ollama model catalog returned HTTP {exc.response.status_code}.") from exc
+    except Exception as exc:
+        raise ModelCatalogError("Could not reach the Ollama model catalog.") from exc
+
+    models = _parse_model_list(payload)
+    if not models:
+        raise ModelCatalogError("Ollama did not report any available models.")
+    return models
+
+
+def _ollama_v1_models_url(base_url: str) -> str:
+    """Map the native /api base to the OpenAI-compatible /v1/models endpoint.
+
+    The native transport base is https://ollama.com/api; the catalog lives at
+    https://ollama.com/v1/models. Strip a trailing /api segment and append /v1/models.
+    """
+    base = (base_url or "").rstrip("/")
+    if base.endswith("/api"):
+        base = base[: -len("/api")]
+    return f"{base}/v1/models"
+
+
 def save_selected_model(settings: Settings, model_name: str, *, provider: str = "local") -> None:
     ensure_runtime_dirs(settings)
     payload = _read_model_settings(settings.model_settings_path)
-    payload["librarian_model"] = model_name
+    if provider == "ollama":
+        payload["ollama_model"] = model_name
+    else:
+        payload["librarian_model"] = model_name
     payload["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
     payload["updated_by"] = "admin"
     _write_json(settings.model_settings_path, payload)
@@ -125,6 +201,7 @@ def restore_default_models(settings: Settings) -> None:
     ensure_runtime_dirs(settings)
     payload = _read_model_settings(settings.model_settings_path)
     payload["librarian_model"] = DEFAULT_LIBRARIAN_MODEL
+    payload.pop("ollama_model", None)
     payload["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
     payload["updated_by"] = "admin"
     _write_json(settings.model_settings_path, payload)
@@ -132,6 +209,12 @@ def restore_default_models(settings: Settings) -> None:
 
 def selected_model_source(settings: Settings, *, provider: str = "local") -> str:
     payload = _read_model_settings(settings.model_settings_path)
+    if provider == "ollama":
+        if payload.get("ollama_model") is None:
+            return "environment"
+        if payload.get("ollama_model") == settings.ollama_default_model:
+            return "admin"
+        return "environment"
     if payload.get("librarian_model") == settings.librarian_model:
         return "admin"
     return "environment"

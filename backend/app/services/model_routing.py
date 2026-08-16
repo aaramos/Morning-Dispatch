@@ -8,9 +8,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from backend.agents.model import ModelClient
+from backend.agents.model import ModelClient, ModelClientConfig
 from backend.app.core.config import (
     MODEL_ROUTE_AGENTS,
+    MODEL_ROUTE_PROVIDERS,
     Settings,
     ensure_runtime_dirs,
     get_settings,
@@ -77,6 +78,12 @@ def routes_status(settings: Settings | None = None) -> dict[str, Any]:
         ],
         "providers": [
             {"id": "local", "label": "Local", "configured": bool(settings.model_api_key), "privacy": "private_ok"},
+            {
+                "id": "ollama",
+                "label": "Ollama Cloud",
+                "configured": bool(settings.ollama_api_key),
+                "privacy": "private_blocked_by_default",
+            },
         ],
         "routes": {
             agent: {
@@ -92,8 +99,15 @@ def routes_status(settings: Settings | None = None) -> dict[str, Any]:
             "key_path": str(settings.secrets_dir / "model" / "api_key"),
             "default_model": settings.librarian_model,
         },
+        "ollama": {
+            "configured": bool(settings.ollama_api_key),
+            "base_url": settings.ollama_base_url,
+            "key_path": str(settings.secrets_dir / "ollama" / "api_key"),
+            "default_model": settings.ollama_default_model,
+        },
         "defaults": {
             "local": settings.librarian_model,
+            "ollama": settings.ollama_default_model,
         },
     }
 
@@ -104,11 +118,15 @@ def normalized_routes(settings: Settings | None = None) -> dict[str, dict[str, o
     for agent in MODEL_ROUTE_AGENTS:
         raw_route = settings.model_routes.get(agent) if isinstance(settings.model_routes, dict) else None
         route = raw_route if isinstance(raw_route, dict) else {}
+        provider = str(route.get("provider") or "local").strip().lower()
+        if provider not in MODEL_ROUTE_PROVIDERS:
+            provider = "local"
         raw_model = route.get("model")
         model = raw_model.strip() if isinstance(raw_model, str) else None
         routes[agent] = {
-            "provider": "local",
+            "provider": provider,
             "model": model or None,
+            "allow_private_cloud": bool(route.get("allow_private_cloud")),
         }
     return routes
 
@@ -185,11 +203,68 @@ def client_for_agent(
             unavailable_reason=None,
         )
 
+    route_provider = str(route.get("provider") or "local")
+    if route_provider == "ollama":
+        # Privacy gate: private mail/collection content must never leave the
+        # machine unless the route explicitly opts in to cloud processing.
+        if items is not None and contains_private_source(items) and not route.get("allow_private_cloud"):
+            local = _local_client(settings, agent=agent, model_override=model_override or _route_model(route))
+            return RouteResolution(
+                client=_apply_active_budget(local, stage=agent),
+                route=route,
+                privacy_forced_local=True,
+                unavailable_reason=None if local else "Local model is not configured.",
+            )
+        ollama = _ollama_client(settings, agent=agent, model=model_override or _route_model(route))
+        if ollama is not None:
+            return RouteResolution(
+                client=_apply_active_budget(ollama, stage=agent),
+                route=route,
+                unavailable_reason=None,
+            )
+        # Missing key or model: fall back to local and surface it.
+        local = _local_client(settings, agent=agent, model_override=model_override or _route_model(route))
+        return RouteResolution(
+            client=_apply_active_budget(local, stage=agent),
+            route=route,
+            fallback_configured=True,
+            unavailable_reason=None if local else "Local model is not configured.",
+        )
+
     local = _local_client(settings, agent=agent, model_override=model_override or _route_model(route))
     return RouteResolution(
         client=_apply_active_budget(local, stage=agent),
         route=route,
         unavailable_reason=None if local else "Local model is not configured.",
+    )
+
+
+def _ollama_client(
+    settings: Settings,
+    *,
+    agent: str,
+    model: str | None,
+) -> ModelClient | None:
+    """Build a native-`/api` Ollama Cloud client for a route.
+
+    Returns None when the Ollama API key is missing (caller falls back to local).
+    """
+    if not settings.ollama_api_key:
+        return None
+    model_name = (model or settings.ollama_default_model or "").strip()
+    if not model_name:
+        return None
+    return ModelClient(
+        ModelClientConfig(
+            base_url=settings.ollama_base_url,
+            model=model_name,
+            api_key=settings.ollama_api_key,
+            timeout_seconds=settings.model_timeout_seconds,
+            concurrency=settings.model_concurrency,
+            provider="ollama",
+            api_mode="ollama",
+            route_name=agent,
+        )
     )
 
 
@@ -208,11 +283,15 @@ def save_routes(settings: Settings, routes_payload: dict[str, Any]) -> dict[str,
     for agent, raw_route in routes_payload.items():
         if agent not in MODEL_ROUTE_AGENTS or not isinstance(raw_route, dict):
             continue
+        provider = str(raw_route.get("provider") or "local").strip().lower()
+        if provider not in MODEL_ROUTE_PROVIDERS:
+            provider = "local"
         raw_model = raw_route.get("model")
         model = raw_model.strip() if isinstance(raw_model, str) else None
         routes[agent] = {
-            "provider": "local",
+            "provider": provider,
             "model": model or None,
+            "allow_private_cloud": bool(raw_route.get("allow_private_cloud")),
         }
     existing["model_routes"] = routes
     existing["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
@@ -249,6 +328,37 @@ def clear_model_api_key(settings: Settings) -> dict[str, Any]:
         pass
     except OSError as exc:
         logger.warning("Could not remove model API key at %s: %s", path, exc)
+    return {"configured": False, "path": str(path)}
+
+
+def save_ollama_api_key(settings: Settings, api_key: str) -> dict[str, Any]:
+    value = api_key.strip()
+    if not value:
+        raise ValueError("Ollama API key is required")
+    if " " in value or "\n" in value:
+        raise ValueError("The API key should be a single token with no spaces or line breaks.")
+    path = settings.secrets_dir / "ollama" / "api_key"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.chmod(0o700)
+    except OSError as exc:
+        logger.warning("Could not restrict secret directory permissions for %s: %s", path.parent, exc)
+    path.write_text(value, encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError as exc:
+        logger.warning("Could not restrict secret file permissions for %s: %s", path, exc)
+    return {"configured": True, "path": str(path)}
+
+
+def clear_ollama_api_key(settings: Settings) -> dict[str, Any]:
+    path = settings.secrets_dir / "ollama" / "api_key"
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("Could not remove Ollama API key at %s: %s", path, exc)
     return {"configured": False, "path": str(path)}
 
 
