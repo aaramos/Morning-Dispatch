@@ -1070,6 +1070,36 @@ async def _run_exploration(
 
             break
 
+        if is_agentic_v2 and execution_kind == "production" and included_count == 0:
+            selected_sources = sorted(
+                source
+                for source, enabled in merged_selection.items()
+                if enabled and source != "collections"
+            )
+            executor = dict(progress.get("agentic_executor") or {})
+            retry_stop_reason = str(
+                executor.get("stop_reason") or "not_attempted"
+            )
+            progress["build_failure"] = {
+                "stage": "source_selection",
+                "code": "source_starvation",
+                "retryable": True,
+                "sources": selected_sources,
+                "retry_stop_reason": retry_stop_reason,
+                "included_article_count": 0,
+            }
+            progress["error"] = (
+                "No eligible stories survived the selected sources after the "
+                "bounded retry. Review source availability or broaden the "
+                "strategy, then retry."
+            )
+            await _persist_progress_async(
+                exploration_id,
+                progress,
+                flush=True,
+            )
+            raise RuntimeError(progress["error"])
+
         _attribute_adaptive_query_attempts(article_results)
         # Extract intermediates and compile/save reporting log
         intermediates = progress.pop("_intermediates", {})

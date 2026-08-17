@@ -1027,6 +1027,296 @@ def test_executor_skips_optional_starvation_and_stops_after_no_gain() -> None:
     ] is True
 
 
+def test_empty_source_retry_preserves_initial_lane_artifacts() -> None:
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "preserve-retry-artifacts",
+            "statement": "Local inference reliability",
+            "scope": "Local inference reliability",
+            "source_selection": {
+                "gmail": False,
+                "podcasts": False,
+                "web_search": False,
+                "google_news": True,
+                "hacker_news": True,
+            },
+            "content_limits": {
+                "target_items": 3,
+                "min_items": {
+                    "google_news": 1,
+                    "hacker_news": 1,
+                },
+            },
+        }
+    )
+    google_candidates = tuple(
+        _candidate("google_news", index) for index in range(8)
+    )
+    hacker_news_candidates = tuple(
+        _candidate("hacker_news", index) for index in range(8)
+    )
+    initial = DiscoveryResult(
+        profile=profile,
+        candidates=(*google_candidates, *hacker_news_candidates),
+        statuses=(
+            AdapterStatus(
+                name="google_news",
+                status="completed",
+                candidate_count=8,
+            ),
+            AdapterStatus(
+                name="hacker_news",
+                status="completed",
+                candidate_count=8,
+            ),
+        ),
+    )
+
+    async def empty_retry(_sources):
+        return DiscoveryResult(
+            profile=profile,
+            candidates=(),
+            statuses=(
+                AdapterStatus(
+                    name="google_news",
+                    status="partial",
+                    candidate_count=0,
+                    reason_code="query_revision_blocked",
+                ),
+                AdapterStatus(
+                    name="hacker_news",
+                    status="partial",
+                    candidate_count=0,
+                    reason_code="time_budget_exhausted",
+                ),
+            ),
+        )
+
+    result = asyncio.run(
+        execute_v2_source_retry(
+            profile=profile,
+            source_selection=profile.source_selection,
+            initial=initial,
+            retry_discovery=empty_retry,
+            budget_tracker=PipelineBudgetTracker(max_probe_rounds=3),
+            starved_sources=("google_news", "hacker_news"),
+            total_target_met=False,
+        )
+    )
+
+    assert result.discovery.candidates == (
+        *google_candidates,
+        *hacker_news_candidates,
+    )
+    assert result.evidence["measured_gain"] == 0
+    assert result.evidence["stop_reason"] == "no_measured_gain"
+    assert result.evidence["preserved_retry_sources"] == [
+        "google_news",
+        "hacker_news",
+    ]
+    assert all(
+        record["byte_for_byte"] is True
+        for record in result.evidence["preserved_retry_artifacts"]
+    )
+
+
+def test_v2_source_starvation_fails_without_publishing_brief(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    topic = database.upsert_topic_profile(
+        {
+            "statement": "Track local inference reliability",
+            "scope": "Local inference reliability",
+            "source_selection": {
+                "gmail": False,
+                "podcasts": False,
+                "web_search": False,
+                "google_news": True,
+                "hacker_news": True,
+            },
+            "content_limits": {
+                "target_items": 3,
+                "min_items": {
+                    "google_news": 1,
+                    "hacker_news": 1,
+                },
+            },
+        }
+    )
+    google_candidates = tuple(
+        _candidate("google_news", index) for index in range(8)
+    )
+    hacker_news_candidates = tuple(
+        _candidate("hacker_news", index) for index in range(8)
+    )
+    discovery_calls = 0
+
+    async def fake_discovery(
+        self,
+        profile,
+        *,
+        source_selection,
+        **_kwargs,
+    ):
+        nonlocal discovery_calls
+        del self, source_selection
+        discovery_calls += 1
+        if discovery_calls == 1:
+            return DiscoveryResult(
+                profile=profile,
+                candidates=(*google_candidates, *hacker_news_candidates),
+                statuses=(
+                    AdapterStatus(
+                        name="google_news",
+                        status="completed",
+                        candidate_count=8,
+                    ),
+                    AdapterStatus(
+                        name="hacker_news",
+                        status="completed",
+                        candidate_count=8,
+                    ),
+                ),
+            )
+        retry_statuses = (
+            AdapterStatus(
+                name="google_news",
+                status="partial",
+                candidate_count=0,
+                reason_code="query_revision_blocked",
+            ),
+            AdapterStatus(
+                name="hacker_news",
+                status="partial",
+                candidate_count=0,
+                reason_code="time_budget_exhausted",
+            ),
+        )
+        on_adapter_status = _kwargs.get("on_adapter_status")
+        if on_adapter_status is not None:
+            for status in retry_statuses:
+                on_adapter_status(status)
+        return DiscoveryResult(
+            profile=profile,
+            candidates=(),
+            statuses=retry_statuses,
+        )
+
+    async def fake_fetch(payloads, **_kwargs):
+        return [_article(payload) for payload in payloads]
+
+    async def fake_dates(_profile, results, **_kwargs):
+        return results, {}
+
+    async def drop_all(*, fetched_articles, progress, **_kwargs):
+        dropped = [replace(result, tier="dropped") for result in fetched_articles]
+        progress["_intermediates"] = {
+            "enriched": dropped,
+            "ranked": dropped,
+            "after_audit": dropped,
+            "after_editorial": dropped,
+            "after_critic": dropped,
+        }
+        return dropped
+
+    async def no_report(**_kwargs):
+        return None
+
+    async def keep_profile(profile, **_kwargs):
+        return profile
+
+    monkeypatch.setattr(DiscoveryRunner, "run", fake_discovery)
+    monkeypatch.setattr(explore, "fetch_articles_for_payloads", fake_fetch)
+    monkeypatch.setattr(
+        explore,
+        "_adjudicate_dates_before_source_window_filter",
+        fake_dates,
+    )
+    monkeypatch.setattr(explore, "_run_digest_core", drop_all)
+    monkeypatch.setattr(
+        explore,
+        "_build_reporting_log_with_timeout",
+        no_report,
+    )
+    monkeypatch.setattr(
+        database,
+        "render_ingested_issue",
+        lambda *_args, **_kwargs: "<html>empty v1 brief</html>",
+    )
+
+    with pytest.raises(RuntimeError, match="No eligible stories survived"):
+        asyncio.run(
+            explore.run_scheduled(
+                topic["topic_id"],
+                source_selection={
+                    "gmail": False,
+                    "podcasts": False,
+                    "web_search": False,
+                    "google_news": True,
+                    "hacker_news": True,
+                },
+                research_version=2,
+            )
+        )
+
+    failed = database.list_explorations(limit=1)[0]
+    progress = failed["progress"]
+    assert discovery_calls == 2
+    assert failed["status"] == "failed"
+    assert failed["brief_ref"] is None
+    assert progress["queue"] == {
+        "action": "build",
+        "message": "Build failed.",
+        "status": "failed",
+    }
+    assert progress["build_failure"] == {
+        "stage": "source_selection",
+        "code": "source_starvation",
+        "retryable": True,
+        "sources": ["google_news", "hacker_news"],
+        "retry_stop_reason": "no_measured_gain",
+        "included_article_count": 0,
+    }
+    assert progress["agentic_executor"]["preserved_retry_sources"] == [
+        "google_news",
+        "hacker_news",
+    ]
+    assert progress["sources"]["google_news"]["reason_code"] == (
+        "query_revision_blocked"
+    )
+    assert progress["sources"]["hacker_news"]["reason_code"] == (
+        "time_budget_exhausted"
+    )
+    assert all(
+        event.get("summary") != "Brief ready."
+        for event in progress.get("decision_events", [])
+    )
+
+    monkeypatch.setattr(explore, "broaden_queries_with_agent", keep_profile)
+    discovery_calls = 0
+    v1_result = asyncio.run(
+        explore.run_scheduled(
+            topic["topic_id"],
+            source_selection={
+                "gmail": False,
+                "podcasts": False,
+                "web_search": False,
+                "google_news": True,
+                "hacker_news": True,
+            },
+            research_version=1,
+        )
+    )
+
+    assert v1_result is not None
+    assert v1_result["exploration"]["status"] == "complete"
+    assert v1_result["exploration"]["brief_ref"] is not None
+    assert "build_failure" not in v1_result["exploration"]["progress"]
+
+
 def test_executor_does_not_retry_after_aggregate_budget_exhaustion() -> None:
     profile = TopicProfile.from_dict(
         {

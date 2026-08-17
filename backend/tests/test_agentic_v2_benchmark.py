@@ -1206,6 +1206,111 @@ def test_failure_and_source_evidence_are_structured_and_safe():
     }
 
 
+def test_source_starvation_failure_location_uses_stable_progress_metadata():
+    stage, code = benchmark._safe_failure_location(
+        RuntimeError("No eligible stories survived"),
+        {
+            "build_failure": {
+                "stage": "source_selection",
+                "code": "source_starvation",
+                "retryable": True,
+            }
+        },
+    )
+
+    assert (stage, code) == ("source_selection", "source_starvation")
+
+
+def test_production_build_reports_persisted_source_starvation_failure(
+    monkeypatch,
+):
+    with benchmark._isolated_runtime():
+        from backend.app.db import database
+        from backend.app.services import explore
+
+        async def fail_with_source_starvation(
+            _topic_id,
+            *,
+            existing_exploration,
+            **_kwargs,
+        ):
+            exploration_id = str(existing_exploration["exploration_id"])
+            database.update_exploration_progress(
+                exploration_id,
+                progress={
+                    "build_failure": {
+                        "stage": "source_selection",
+                        "code": "source_starvation",
+                        "retryable": True,
+                        "sources": ["google_news", "hacker_news"],
+                        "retry_stop_reason": "no_measured_gain",
+                        "included_article_count": 0,
+                    },
+                    "agentic_executor": {
+                        "retry_scope": "source_only",
+                        "retried_sources": [
+                            "google_news",
+                            "hacker_news",
+                        ],
+                        "reused_sources": [],
+                        "stop_reason": "no_measured_gain",
+                        "budget": {
+                            "model_calls": {
+                                "used": 2,
+                            }
+                        },
+                    },
+                    "sources": {
+                        "google_news": {
+                            "status": "partial",
+                            "candidate_count": 0,
+                            "reason_code": "query_revision_blocked",
+                        },
+                        "hacker_news": {
+                            "status": "partial",
+                            "candidate_count": 0,
+                            "reason_code": "time_budget_exhausted",
+                        },
+                    },
+                    "error": "No eligible stories survived",
+                },
+            )
+            database.update_exploration_status(
+                exploration_id,
+                status="failed",
+            )
+            raise RuntimeError("No eligible stories survived")
+
+        monkeypatch.setattr(
+            explore,
+            "_run_exploration",
+            fail_with_source_starvation,
+        )
+        evidence = asyncio.run(
+            benchmark._run_production_build(
+                research_version=2,
+                source_names=["google_news", "hacker_news"],
+                scenario_id="live_inference",
+                sample_id="live_inference-sample-01",
+                source_state={
+                    "git_revision": "a" * 40,
+                    "git_dirty": False,
+                },
+                target_items=3,
+            )
+        )
+
+    assert evidence["status"] == "failed"
+    assert evidence["qualifying_output"] is False
+    assert evidence["failure_stage"] == "source_selection"
+    assert evidence["failure_code"] == "source_starvation"
+    assert evidence["qualification_failure_codes"] == [
+        "production_build_failed"
+    ]
+    assert evidence["source_only_retries"] == 1
+    assert evidence["source_coverage"]["uncompleted_count"] == 2
+
+
 def test_retry_evidence_uses_executor_scope_and_sanitizes_legacy_queries():
     evidence = benchmark._strategy_repair_evidence(
         {
@@ -1246,6 +1351,16 @@ def test_retry_evidence_uses_executor_scope_and_sanitizes_legacy_queries():
 def test_source_retry_sanitizer_preserves_floor_and_stage_evidence():
     build = _valid_required_recovery_build()
     executor = build["source_retry_evidence"]
+    executor["preserved_retry_sources"] = ["hacker_news"]
+    executor["preserved_retry_artifacts"] = [
+        {
+            "source": "hacker_news",
+            "artifact_count": 2,
+            "before_sha256": "a" * 64,
+            "after_sha256": "a" * 64,
+            "byte_for_byte": True,
+        }
+    ]
 
     evidence = benchmark._source_retry_evidence(
         {"agentic_executor": executor}
@@ -1267,6 +1382,8 @@ def test_source_retry_sanitizer_preserves_floor_and_stage_evidence():
         "enrichment",
         "audit",
     }
+    assert evidence["preserved_retry_sources"] == ["hacker_news"]
+    assert evidence["preserved_retry_artifacts"][0]["byte_for_byte"] is True
     executor["net_included_gain_by_source"]["hacker_news"] = True
     malformed = benchmark._source_retry_evidence(
         {"agentic_executor": executor}

@@ -229,6 +229,14 @@ export type Exploration = {
       status?: "required" | "running" | "complete" | "blocked";
       semantic_fallback_count?: number;
     };
+    build_failure?: {
+      stage: "source_selection";
+      code: "source_starvation";
+      retryable: boolean;
+      sources: string[];
+      retry_stop_reason: string;
+      included_article_count: 0;
+    };
     brief?: {
       title: string;
       html_path?: string;
