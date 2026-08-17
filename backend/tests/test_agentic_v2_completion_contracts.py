@@ -1045,6 +1045,144 @@ async def test_librarian_records_each_physical_repair_call_exactly_once():
 
 
 @pytest.mark.anyio
+async def test_required_librarian_repairs_empty_output_once():
+    class EmptyThenValidModel:
+        config = type(
+            "Config",
+            (),
+            {
+                "model": "empty-then-valid-model",
+                "route_name": "librarian",
+                "provider": "local",
+            },
+        )()
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete_json_with_metrics(self, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise ModelClientError(
+                    "empty content must not leak",
+                    status="empty_output",
+                    total_ms=87_779,
+                    prompt_tokens=518,
+                )
+            payload = {
+                "items": [
+                    {
+                        "id": "0",
+                        "title": "Recovered title",
+                        "summary": "Recovered summary.",
+                        "keywords": ["AI"],
+                        "content_type": "article",
+                    }
+                ]
+            }
+            return (
+                ModelResponse(
+                    content=json.dumps(payload),
+                    queue_wait_ms=1,
+                    ttft_ms=2,
+                    generation_ms=20,
+                    total_ms=30,
+                    prompt_tokens=450,
+                    completion_tokens=90,
+                    tokens_per_sec=4.5,
+                ),
+                payload,
+            )
+
+    model = EmptyThenValidModel()
+    refined = await refine_ranked_articles_with_model(
+        [_article("Story")],
+        model_client=model,
+        model_max_items=1,
+        inference_run_id="librarian-empty-repair",
+        metrics_mode="agentic_v2",
+        batch_size=4,
+        required_inference=True,
+    )
+
+    assert refined[0].title == "Recovered title"
+    assert model.calls == 2
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT article_id, status, schema_valid, prompt_tokens,
+                   completion_tokens
+            FROM inference_metrics
+            WHERE run_id = ?
+            ORDER BY rowid
+            """,
+            ("librarian-empty-repair",),
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("librarian-batch-1-attempt-1", "empty_output", 0, 518, None),
+        ("librarian-batch-1-attempt-2", "success", 1, 450, 90),
+    ]
+
+
+@pytest.mark.anyio
+async def test_required_librarian_fails_closed_after_two_empty_outputs():
+    class AlwaysEmptyModel:
+        config = type(
+            "Config",
+            (),
+            {
+                "model": "always-empty-model",
+                "route_name": "librarian",
+                "provider": "local",
+            },
+        )()
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete_json_with_metrics(self, **_kwargs):
+            self.calls += 1
+            raise ModelClientError(
+                "empty content must not leak",
+                status="empty_output",
+                total_ms=100,
+                prompt_tokens=20,
+            )
+
+    model = AlwaysEmptyModel()
+    with pytest.raises(RequiredInferenceError) as error:
+        await refine_ranked_articles_with_model(
+            [_article("Story")],
+            model_client=model,
+            model_max_items=1,
+            inference_run_id="librarian-empty-failure",
+            metrics_mode="agentic_v2",
+            batch_size=4,
+            required_inference=True,
+        )
+
+    assert error.value.stage == "librarian"
+    assert error.value.code == "model_failure"
+    assert error.value.status == "empty_output"
+    assert error.value.attempts == 2
+    assert model.calls == 2
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT article_id, status, schema_valid
+            FROM inference_metrics
+            WHERE run_id = ?
+            ORDER BY rowid
+            """,
+            ("librarian-empty-failure",),
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("librarian-batch-1-attempt-1", "empty_output", 0),
+        ("librarian-batch-1-attempt-2", "empty_output", 0),
+    ]
+
+
+@pytest.mark.anyio
 async def test_required_librarian_fails_closed_after_two_truncated_outputs():
     class AlwaysTruncatedModel:
         config = type(
