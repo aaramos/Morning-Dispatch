@@ -599,8 +599,16 @@ async def run_production_adaptive_source_search(
     minimum_year: int | None = None,
     query_revision_call: QueryRevisionCall | None = None,
     allowed_market_tickers: list[str] | None = None,
+    fresh_search: bool = False,
 ) -> ProductionAdaptiveSearchResult[CandidateT]:
-    """Run bounded adaptive probes against one real production source adapter."""
+    """Run bounded adaptive probes against one real production source adapter.
+
+    When ``fresh_search`` is True the function ignores any prior query-attempt
+    records for this session and starts from ``initial_query`` as a brand-new
+    search. This is used by source-only retries: those must re-query the starved
+    source from scratch rather than resume a prior (possibly capped/starved)
+    attempt that would otherwise short-circuit to empty.
+    """
     required_terms = _clean_constraints(required_terms)
     forbidden_terms = _clean_constraints(forbidden_terms)
     intent_terms = _clean_constraints(intent_terms)
@@ -629,13 +637,17 @@ async def run_production_adaptive_source_search(
     model_calls_used = 0
     terminal_reason = "query_budget_exhausted"
     seen_query_keys = {current_query.casefold()}
-    prior_attempts = [
-        attempt
-        for attempt in list_query_attempt_records(session_id)
-        if attempt.get("source") == source
-        and isinstance(attempt.get("query"), str)
-        and str(attempt.get("query")).strip()
-    ]
+    prior_attempts = (
+        []
+        if fresh_search
+        else [
+            attempt
+            for attempt in list_query_attempt_records(session_id)
+            if attempt.get("source") == source
+            and isinstance(attempt.get("query"), str)
+            and str(attempt.get("query")).strip()
+        ]
+    )
     if prior_attempts:
         last_attempt = prior_attempts[-1]
         prior_observation = _production_observation_from_attempt(

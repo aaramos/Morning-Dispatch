@@ -219,6 +219,7 @@ class DiscoveryRunner:
         on_adapter_status: Callable[[AdapterStatus], None] | None = None,
         low_yield: bool = False,
         adaptive_search: bool = False,
+        fresh_search: bool = False,
     ) -> DiscoveryResult:
         selection = source_selection or profile.source_selection
         profile = _sanitize_bounded_recency_queries(profile, context.lookback_hours)
@@ -233,6 +234,7 @@ class DiscoveryRunner:
                         profile,
                         context,
                         callback=callback,
+                        fresh_search=fresh_search,
                     )
                     if adapter.name in _ADAPTIVE_SOURCE_FAMILIES
                     else self._run_adapter_without_adaptation(
@@ -415,6 +417,7 @@ class DiscoveryRunner:
         profile: TopicProfile,
         context: SourceAdapterContext,
         callback: Callable[[AdapterStatus], None] | None = None,
+        fresh_search: bool = False,
     ) -> tuple[list[Candidate], AdapterStatus, str | None]:
         market_tickers = (
             _market_ticker_allowlist(profile)
@@ -547,6 +550,7 @@ class DiscoveryRunner:
                 else None
             ),
             allowed_market_tickers=market_tickers,
+            fresh_search=fresh_search,
         )
         candidate_pairs = list(zip(
             result.candidates,

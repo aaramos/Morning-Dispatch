@@ -2187,6 +2187,9 @@ async def _run_v2_source_only_retry_pipeline(
             on_adapter_status=on_adapter_status,
             low_yield=False,
             adaptive_search=True,
+            # Source-only retries must re-query the starved source from scratch,
+            # not resume a prior (possibly capped) attempt.
+            fresh_search=True,
         )
 
     execution = await execute_v2_source_retry(

@@ -1344,3 +1344,74 @@ def test_final_story_attribution_updates_originating_attempt(
     persisted = list_query_attempt_records("exploration-final")[0]
     assert persisted["included_count"] == 1
     assert persisted["included_story_ids"] == ["https://example.com/story"]
+
+
+def test_fresh_search_ignores_prior_attempt_and_requeries_from_scratch(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A source-only retry (fresh_search=True) must NOT resume a prior attempt.
+
+    Regression for the recovery-drill bug: the source-only retry reused the same
+    exploration_id, so run_production_adaptive_source_search loaded the prior
+    (capped) attempt and tried to resume it — bailing to empty without ever
+    re-querying the starved source. With fresh_search=True the prior records
+    are ignored and the search starts from the initial query again.
+    """
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+    initial_query = "autonomous pull request remediation benchmark failures"
+    executed_queries: list[str] = []
+
+    async def execute(query: str) -> ProductionQueryExecution[dict]:
+        executed_queries.append(query)
+        return ProductionQueryExecution(
+            candidates=[{"query": query, "id": index} for index in range(3)],
+            observation_records=[
+                {
+                    "url": f"https://example.com/{index}",
+                    "cluster_id": f"cluster-{index}",
+                    "score": 0.9,
+                    "title": f"Result {index}",
+                }
+                for index in range(3)
+            ],
+            elapsed_time_ms=5,
+        )
+
+    # First pass: one attempt recorded under this session (the "initial"
+    # discovery that a later source-only retry should ignore).
+    asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="fresh-search-recovery",
+            source="hacker_news",
+            initial_query=initial_query,
+            execute_query=execute,
+            max_rounds=1,
+            max_model_calls=0,
+        )
+    )
+    prior_count = len(list_query_attempt_records("fresh-search-recovery"))
+    assert prior_count == 1
+
+    # Source-only retry with fresh_search=True under the SAME session id: it
+    # must re-run from the initial query as a brand-new attempt, ignoring the
+    # prior record it would otherwise try to resume.
+    executed_queries.clear()
+    retry = asyncio.run(
+        run_production_adaptive_source_search(
+            session_id="fresh-search-recovery",  # same session as initial
+            source="hacker_news",
+            initial_query=initial_query,
+            execute_query=execute,
+            max_rounds=2,
+            max_model_calls=0,
+            fresh_search=True,
+        )
+    )
+
+    # The retry ran the initial query fresh (it did not skip execution).
+    assert executed_queries == [initial_query]
+    assert len(retry.attempts) == 1
+    assert retry.attempts[0].parent_attempt_id is None
+    assert retry.stop_reason == "model_budget_exhausted"
