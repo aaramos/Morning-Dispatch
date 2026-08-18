@@ -225,6 +225,17 @@ def test_candidate_matches_topic_widens_target_not_bar() -> None:
     assert _candidate_matches_topic(cand3, topic_tokens, low_yield=False) == (True, False)
     assert _candidate_matches_topic(cand3, topic_tokens, adjacent, low_yield=True) == (True, False)
 
+    # Stemmed match: morphologically-related word forms count as overlap. The
+    # exact failing case from t_55561c6c — "optimized" vs topic "optimization".
+    stem_topic = {"current", "inference", "language", "model", "optimization", "platform", "updates"}
+    cand4 = cand("a4", "OpenAI and Broadcom unveil LLM-optimized inference chip")
+    assert _candidate_matches_topic(cand4, stem_topic, low_yield=False) == (True, False)
+
+    # Over-merge boundary: "update" stems to same root as "updates" and matches,
+    # but a single overlap is still below the >=2 bar (no gate weakening).
+    cand5 = cand("a5", "Software update released")
+    assert _candidate_matches_topic(cand5, stem_topic, low_yield=False) == (False, False)
+
 
 @pytest.mark.anyio
 async def test_screen_candidates_prompt_relaxation(monkeypatch) -> None:

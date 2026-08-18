@@ -15,7 +15,7 @@ from backend.agents.discovery.must_have import (
     must_have_alias_sets,
     must_have_reason,
 )
-from backend.agents.librarian.text_utils import keyword_set
+from backend.agents.librarian.text_utils import keyword_set, porter_stem
 from backend.agents.discovery import foreign_media
 from backend.agents.discovery.registry import SourceRegistry
 from backend.agents.discovery.types import (
@@ -1370,15 +1370,25 @@ def _tokens_match_topic(
 ) -> tuple[bool, bool]:
     """Token-level core of the topic-overlap decision shared by discovery-time
     (`_candidate_matches_topic`) and post-fetch (`evaluate_post_fetch_topic_relevance`)
-    judging, so both stages apply the identical core/adjacent overlap bar."""
+    judging, so both stages apply the identical core/adjacent overlap bar.
+
+    Porter stemming is applied to BOTH sides of the overlap so morphologically-
+    related word forms (e.g. "optimized"/"optimization") count as overlap and
+    on-topic articles are not silently dropped. The ORIGINAL unstemmed
+    ``topic_tokens`` is passed to ``_overlap_passes`` for its ``len()`` threshold
+    checks so stemming can never shrink the set and weaken the gate (t_2c301858).
+    """
     if not candidate_tokens:
         return False, False
-    core_overlap = candidate_tokens & topic_tokens
+    stemmed_candidate = {porter_stem(t) for t in candidate_tokens}
+    stemmed_topic = {porter_stem(t) for t in topic_tokens}
+    core_overlap = stemmed_candidate & stemmed_topic
     if _overlap_passes(core_overlap, topic_tokens):
         return True, False
     if low_yield and adjacent_tokens:
-        expanded = topic_tokens | adjacent_tokens
-        if _overlap_passes(candidate_tokens & expanded, expanded):
+        stemmed_adjacent = {porter_stem(t) for t in adjacent_tokens}
+        expanded = stemmed_topic | stemmed_adjacent
+        if _overlap_passes(stemmed_candidate & expanded, topic_tokens | adjacent_tokens):
             return True, True
     return False, False
 

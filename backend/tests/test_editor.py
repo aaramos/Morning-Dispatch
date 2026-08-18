@@ -110,6 +110,22 @@ def test_core_topic_helpers_classify_rv_vs_lung_cancer():
     assert result_is_off_topic(lung, core_tokens) is True
 
 
+def test_ranker_stemmed_match_consistent_with_discovery_gate():
+    """The editor ranker must classify a morphologically-related article as core
+    (not off-topic), matching the discovery gate's stemmed overlap (t_2c301858).
+    Without stemming, 'optimized' vs topic 'optimization' would be a single
+    overlap and the ranker would wrongly mark it off-topic."""
+    from backend.agents.editor import _topic_rank, _TOPIC_RANK_CORE, _TOPIC_RANK_OFF
+
+    topic = {"current", "inference", "language", "model", "optimization", "platform", "updates"}
+    # Article whose title uses "optimized" (stem -> "optim") vs topic "optimization".
+    art = result("OpenAI and Broadcom unveil LLM-optimized inference chip", "inference chip")
+    assert _topic_rank(art, topic) == _TOPIC_RANK_CORE
+    # Off-topic article still classified off-topic (no gate weakening).
+    off = result("Lung cancer immunotherapy breakthrough", "clinical trial")
+    assert _topic_rank(off, topic) == _TOPIC_RANK_OFF
+
+
 def test_prepare_issue_articles_lead_is_on_topic_not_drama():
     # Even though the lung-cancer story is the most "newsworthy"/dramatic and has
     # the strongest link_score, it must never lead an RV brief or outrank RV items.

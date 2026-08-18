@@ -8,7 +8,7 @@ from typing import Any, Iterable
 
 from backend.agents.librarian.articles import ArticleFetchResult
 from backend.agents.librarian.date_text import parse_iso_datetime
-from backend.agents.librarian.text_utils import fallback_text, keyword_set
+from backend.agents.librarian.text_utils import fallback_text, keyword_set, porter_stem
 
 def _topic_vocab_helpers() -> tuple[Any, Any]:
     """Lazily import the SAME topic vocabulary + overlap logic the discovery
@@ -144,7 +144,13 @@ def _topic_rank(result: ArticleFetchResult, core_tokens: set[str]) -> int:
     candidate_tokens = keyword_set(_result_topic_text(result))
     if not candidate_tokens:
         return _TOPIC_RANK_ADJACENT
-    if topic_overlap_passes(candidate_tokens & core_tokens, core_tokens):
+    # Stem BOTH sides of the intersection so morphologically-related word forms
+    # (e.g. "optimized"/"optimization") count as overlap, keeping the ranker
+    # consistent with the discovery gate (t_2c301858). core_tokens stays unstemmed
+    # for the len() threshold in _overlap_passes and for _topic_is_specific.
+    stemmed_candidate = {porter_stem(t) for t in candidate_tokens}
+    stemmed_core = {porter_stem(t) for t in core_tokens}
+    if topic_overlap_passes(stemmed_candidate & stemmed_core, core_tokens):
         return _TOPIC_RANK_CORE
     if _is_topic_adjacent(result):
         return _TOPIC_RANK_ADJACENT
