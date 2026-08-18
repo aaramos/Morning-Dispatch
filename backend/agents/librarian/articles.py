@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Iterable
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
-import httpx
 from bs4 import BeautifulSoup
 
 from backend.agents.digestor.base import NormalizedPayload
 from backend.agents.librarian.date_text import normalize_date_string
+from backend.app.core.config import get_settings
+from backend.app.core.http_pool import shared_async_client
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +34,10 @@ except ImportError:  # pragma: no cover
 MAX_ARTICLE_FETCHES = 1000
 MIN_ARTICLE_TEXT_CHARS = 450
 MIN_CONTEXT_FALLBACK_CHARS = 180
-REQUEST_TIMEOUT_SECONDS = 12
-USER_AGENT = "MorningDispatch/0.1 (+https://tailnet.local)"
+# Router scrape renders pages in a headless browser (Firecrawl → playwright),
+# so it is deliberately much slower than a plain GET. The router's own
+# scrape_timeout_seconds governs the provider call; this is the client-side cap.
+ROUTER_SCRAPE_TIMEOUT_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -120,23 +123,17 @@ async def fetch_articles_for_payloads(
             domain_semaphores[domain] = asyncio.Semaphore(3)
         return domain_semaphores[domain]
 
-    async with httpx.AsyncClient(
-        follow_redirects=True,
-        timeout=REQUEST_TIMEOUT_SECONDS,
-        headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
-    ) as client:
-        tasks = [
-            _fetch_one(
-                client,
-                global_semaphore,
-                payload,
-                domain_semaphore=get_domain_semaphore(payload.original_url),
-                cache_ttl=cache_ttl,
-                force_refresh=force_refresh,
-            )
-            for payload in selected_payloads
-        ]
-        fetched_results = await asyncio.gather(*tasks)
+    tasks = [
+        _fetch_one(
+            global_semaphore,
+            payload,
+            domain_semaphore=get_domain_semaphore(str(payload.original_url or "")),
+            cache_ttl=cache_ttl,
+            force_refresh=force_refresh,
+        )
+        for payload in selected_payloads
+    ]
+    fetched_results = await asyncio.gather(*tasks)
 
     resolved_results: list[ArticleFetchResult] = []
     for result in fetched_results:
@@ -613,8 +610,74 @@ def score_link_candidate(url: str, link_text: str = "") -> float:
     return max(0.0, min(score, 1.0))
 
 
+@dataclass(frozen=True)
+class RouterScrapeResult:
+    """Normalized response from the shared Web Router's scrape endpoint.
+
+    ``html`` is the raw rendered HTML (present when the serving provider
+    returned it — Firecrawl with ``formats`` including ``"html"``); ``markdown``
+    is the text form. At least one of the two is non-empty on success.
+    """
+
+    html: str = ""
+    markdown: str = ""
+    title: str = ""
+    served_by: str = ""
+
+
+class RouterScrapeError(Exception):
+    """The router could not scrape the URL (transport or provider failure)."""
+
+
+async def router_scrape(url: str) -> RouterScrapeResult:
+    """Fetch one URL through the shared Web Router's native HTTP transport.
+
+    This is the SINGLE swappable transport helper for article scraping: every
+    router call in this module goes through it. It POSTs to the router's native
+    HTTP endpoint (``{base_url}/web_scrape``, default 127.0.0.1:8101) with the
+    router-owned bearer token — read from the router's own credential store
+    (``~/.firecrawl-router/.env`` via settings, never from Morning Dispatch
+    config) — and identifies this client for per-client usage attribution.
+
+    Raises :class:`RouterScrapeError` when the router is unreachable, rejects
+    auth, or every provider failed (HTTP 502). A successful response always
+    carries at least one of ``html``/``markdown``.
+    """
+    settings = get_settings()
+    base_url = str(settings.web_search_router_base_url or "").strip().rstrip("/")
+    if not base_url:
+        raise RouterScrapeError("Web search router base URL is not configured")
+    if not settings.web_search_router_api_key:
+        raise RouterScrapeError("Web search router API key is not configured")
+
+    client = shared_async_client(purpose="router_scrape", timeout=ROUTER_SCRAPE_TIMEOUT_SECONDS)
+    try:
+        response = await client.post(
+            f"{base_url}/web_scrape",
+            headers={
+                "Authorization": f"Bearer {settings.web_search_router_api_key}",
+                "X-Router-Client": str(settings.web_search_router_client_id or "unknown"),
+                "Content-Type": "application/json",
+            },
+            json={"req": {"url": url, "formats": ["html", "markdown"]}},
+            timeout=ROUTER_SCRAPE_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        raise RouterScrapeError(f"web scrape router unreachable: {type(exc).__name__}") from exc
+    if response.status_code >= 400:
+        raise RouterScrapeError(f"web scrape router returned HTTP {response.status_code}")
+    data = response.json()
+    if not isinstance(data, dict):
+        raise RouterScrapeError("web scrape router returned a non-object response")
+    return RouterScrapeResult(
+        html=str(data.get("html") or ""),
+        markdown=str(data.get("markdown") or ""),
+        title=str(data.get("title") or ""),
+        served_by=str(data.get("served_by") or "unknown"),
+    )
+
+
 async def _fetch_one(
-    client: httpx.AsyncClient,
     semaphore: asyncio.Semaphore,
     payload: NormalizedPayload,
     *,
@@ -630,30 +693,46 @@ async def _fetch_one(
         try:
             cached = _read_fetch_cache(original_url, cache_ttl) if cache_ttl > 0 and not force_refresh else None
             if cached is not None:
-                final_url, html = cached
+                final_url, fetched = cached
             else:
-                response = await client.get(original_url)
-                content_type = response.headers.get("content-type", "")
-                final_url = canonicalize_url(str(response.url))
-                if response.status_code >= 400:
-                    return _failed(
-                        payload,
-                        original_url,
-                        final_url,
-                        _http_failure_status(response.status_code),
-                        f"HTTP {response.status_code}",
-                        link_score,
-                    )
-                if "html" not in content_type.lower():
-                    return _failed(payload, original_url, final_url, "non_html", content_type, link_score)
-                html = response.text
+                fetched = await router_scrape(original_url)
+                final_url = original_url
                 if cache_ttl > 0:
-                    _write_fetch_cache(original_url, final_url, html)
+                    _write_fetch_cache(original_url, final_url, fetched)
 
-            # Extraction always runs on the (possibly cached) HTML, so extraction
-            # and date-parsing improvements are never masked by a cache hit.
-            article = extract_article(html, final_url, fallback_title=_payload_title(payload))
-            payload = _with_published_at(payload, article)
+            html = fetched.html
+            markdown = fetched.markdown
+            if not html and not markdown:
+                return _failed(
+                    payload,
+                    original_url,
+                    final_url,
+                    "no_content",
+                    "Router returned neither html nor markdown",
+                    link_score,
+                )
+
+            if html:
+                # Normal path: extraction always runs on the (possibly cached)
+                # HTML, so extraction and date-parsing improvements are never
+                # masked by a cache hit.
+                article = extract_article(html, final_url, fallback_title=_payload_title(payload))
+                payload = _with_published_at(payload, article)
+            else:
+                # Degradation path: the serving provider returned text only
+                # (e.g. Tavily raw_content). Use the markdown as article text
+                # and skip extract_article — there is no HTML to run it on.
+                logger.info(
+                    "Article %s served without html (served_by=%s); degrading to markdown (%d chars)",
+                    original_url,
+                    fetched.served_by,
+                    len(markdown),
+                )
+                article = ExtractedArticle(
+                    title=_clean_text(fetched.title) or _payload_title(payload),
+                    text=markdown,
+                    excerpt=_truncate(markdown, 520),
+                )
             if len(article.text) < MIN_ARTICLE_TEXT_CHARS:
                 context = _newsletter_context(payload)
                 if _substantial_newsletter_context(context):
@@ -719,8 +798,14 @@ def _fetch_cache_path(url: str) -> Path:
     return _fetch_cache_dir() / f"{key}.json"
 
 
-def _read_fetch_cache(url: str, ttl_seconds: int) -> tuple[str, str] | None:
-    """Return (final_url, html) for a fresh cache entry, else None."""
+def _read_fetch_cache(url: str, ttl_seconds: int) -> tuple[str, RouterScrapeResult] | None:
+    """Return (final_url, fetched) for a fresh cache entry, else None.
+
+    Cache value shape (v2, since wholesale router routing): the router
+    response's ``html``/``markdown``/``title``/``served_by``. v1 entries
+    (pre-router, raw HTML only) are still readable: ``markdown``/``served_by``
+    default to empty, and extraction runs on the cached ``html`` as before.
+    """
     path = _fetch_cache_path(url)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -733,15 +818,31 @@ def _read_fetch_cache(url: str, ttl_seconds: int) -> tuple[str, str] | None:
     final_url = payload.get("final_url") or url
     if not isinstance(html, str) or not html:
         return None
-    return final_url, html
+    fetched = RouterScrapeResult(
+        html=html,
+        markdown=str(payload.get("markdown") or ""),
+        title=str(payload.get("title") or ""),
+        served_by=str(payload.get("served_by") or "cache"),
+    )
+    return final_url, fetched
 
 
-def _write_fetch_cache(url: str, final_url: str, html: str) -> None:
+def _write_fetch_cache(url: str, final_url: str, fetched: RouterScrapeResult) -> None:
     path = _fetch_cache_path(url)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            json.dumps({"cached_at": time.time(), "final_url": final_url, "html": html}, ensure_ascii=False),
+            json.dumps(
+                {
+                    "cached_at": time.time(),
+                    "final_url": final_url,
+                    "html": fetched.html,
+                    "markdown": fetched.markdown,
+                    "title": fetched.title,
+                    "served_by": fetched.served_by,
+                },
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
     except OSError as exc:  # pragma: no cover - disk/permission edge cases
@@ -1082,18 +1183,6 @@ def _failed(
         error=error,
         link_score=link_score,
     )
-
-
-def _http_failure_status(status_code: int) -> str:
-    if status_code in {401, 403}:
-        return "blocked"
-    if status_code in {404, 410}:
-        return "not_found"
-    if status_code == 429:
-        return "rate_limited"
-    if status_code >= 500:
-        return "site_error"
-    return "http_error"
 
 
 def _newsletter_context(payload: NormalizedPayload) -> str:

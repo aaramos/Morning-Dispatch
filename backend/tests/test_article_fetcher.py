@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
 from backend.agents.digestor.base import NormalizedPayload
 from backend.agents.librarian import articles
+from backend.app.core.config import Settings
 
 
 ARTICLE_HTML = """
@@ -37,13 +39,6 @@ class FakeResponse:
     url = "https://example.com/final-article"
 
 
-class ForbiddenResponse:
-    status_code = 403
-    headers = {"content-type": "text/html; charset=utf-8"}
-    text = "<html><body>Forbidden</body></html>"
-    url = "https://example.com/paywalled"
-
-
 class ShortResponse:
     status_code = 200
     headers = {"content-type": "text/html; charset=utf-8"}
@@ -51,20 +46,227 @@ class ShortResponse:
     url = "https://example.com/short"
 
 
-class FakeAsyncClient:
-    response = FakeResponse()
+def router_result_for(response) -> articles.RouterScrapeResult:
+    """Build a RouterScrapeResult from a legacy fake HTTP response."""
+    return articles.RouterScrapeResult(
+        html=response.text,
+        title="Useful AI Article",
+        served_by="firecrawl",
+    )
 
-    def __init__(self, **_kwargs):
-        pass
 
-    async def __aenter__(self):
-        return self
+def test_fetch_articles_degrades_to_markdown_when_html_empty(monkeypatch):
+    """Tavily-served fallback: no html → markdown used as article text."""
+    markdown = (
+        "# Useful AI Article\n\n"
+        "This is a substantial paragraph about an AI system and how it changes product workflows. "
+        "Another substantial paragraph explains the deployment details, customer impact, and constraints. "
+        "The final substantial paragraph provides enough detail for extraction to treat this as readable. "
+        "Additional context makes the article long enough to pass the readable text threshold. "
+        "More context covers examples, caveats, and implementation notes for a product manager audience."
+    )
 
-    async def __aexit__(self, *_args):
-        return None
+    async def fake_router_scrape(_url):
+        return articles.RouterScrapeResult(
+            html="",
+            markdown=markdown,
+            title="Useful AI Article",
+            served_by="tavily",
+        )
 
-    async def get(self, _url):
-        return self.response
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
+    payload = NormalizedPayload(
+        source_type="gmail_link",
+        source_name="newsletter@example.com",
+        original_url="https://example.com/article",
+        metadata={"link_text": "Useful AI Article"},
+    )
+
+    results = asyncio.run(articles.fetch_articles_for_payloads([payload]))
+
+    assert len(results) == 1
+    assert results[0].status == "fetched"
+    assert "substantial paragraph about an AI system" in results[0].text
+    assert results[0].title == "Useful AI Article"
+
+
+def test_fetch_articles_markdown_degradation_still_respects_thin_content(monkeypatch):
+    """Markdown degradation path still applies the 450-char threshold."""
+    async def fake_router_scrape(_url):
+        return articles.RouterScrapeResult(
+            html="",
+            markdown="# Short AI item\n\nToo short to be considered a readable article.",
+            title="Short AI item",
+            served_by="tavily",
+        )
+
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
+    payload = NormalizedPayload(
+        source_type="gmail_link",
+        source_name="newsletter@example.com",
+        original_url="https://example.com/short-md",
+        raw_text="Newsletter context explains that this link is about local model benchmarks.",
+        metadata={"link_text": "Short AI item", "parent_subject": "Local model benchmarks"},
+    )
+
+    results = asyncio.run(articles.fetch_articles_for_payloads([payload]))
+
+    assert len(results) == 1
+    assert results[0].status == "no_content"
+    assert "too short" in (results[0].error or "")
+
+
+def test_fetch_articles_router_empty_response_is_no_content(monkeypatch):
+    async def fake_router_scrape(_url):
+        return articles.RouterScrapeResult(html="", markdown="", served_by="firecrawl")
+
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
+    payload = NormalizedPayload(
+        source_type="gmail_link",
+        source_name="newsletter@example.com",
+        original_url="https://example.com/empty",
+    )
+
+    results = asyncio.run(articles.fetch_articles_for_payloads([payload]))
+
+    assert len(results) == 1
+    assert results[0].status == "no_content"
+    assert "neither html nor markdown" in (results[0].error or "")
+
+
+def _router_settings(**overrides) -> Settings:
+    """Settings with the router transport fields set; rest minimal."""
+    base = dict(
+        home_dir=Path("/tmp"),
+        data_dir=Path("/tmp/md-data"),
+        secrets_dir=Path("/tmp/md-secrets"),
+        database_path=Path("/tmp/md.db"),
+        gmail_client_secret_path=Path("/tmp/gmail-client.json"),
+        gmail_credentials_path=Path("/tmp/gmail-creds.json"),
+        gmail_oauth_state_path=Path("/tmp/gmail-oauth.json"),
+        model_settings_path=Path("/tmp/models.json"),
+        brief_settings_path=Path("/tmp/brief.json"),
+    )
+    base.update(overrides)
+    return Settings(**base)
+
+
+def test_router_scrape_posts_to_native_endpoint(monkeypatch):
+    """The transport helper hits :8101/web_scrape with router-owned auth."""
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "url": "https://example.com",
+                "title": "Example Domain",
+                "markdown": "# Example\n\nBody.",
+                "html": "<html><body>Body</body></html>",
+                "served_by": "firecrawl",
+            }
+
+    class FakeClient:
+        async def post(self, url, *, headers, json, timeout):
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["json"] = json
+            captured["timeout"] = timeout
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        articles,
+        "shared_async_client",
+        lambda **kwargs: FakeClient(),
+    )
+    monkeypatch.setattr(
+        articles,
+        "get_settings",
+        lambda: _router_settings(
+            web_search_router_base_url="http://127.0.0.1:8101",
+            web_search_router_api_key="test-router-key",
+            web_search_router_client_id="morning-dispatch",
+        ),
+    )
+
+    result = asyncio.run(articles.router_scrape("https://example.com"))
+
+    assert captured["url"] == "http://127.0.0.1:8101/web_scrape"
+    assert captured["headers"]["Authorization"] == "Bearer test-router-key"
+    assert captured["headers"]["X-Router-Client"] == "morning-dispatch"
+    assert captured["json"] == {
+        "req": {"url": "https://example.com", "formats": ["html", "markdown"]}
+    }
+    assert result.html == "<html><body>Body</body></html>"
+    assert result.markdown.startswith("# Example")
+    assert result.served_by == "firecrawl"
+
+
+def test_router_scrape_raises_on_http_error(monkeypatch):
+    class FakeResponse:
+        status_code = 502
+
+    class FakeClient:
+        async def post(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(articles, "shared_async_client", lambda **kwargs: FakeClient())
+    monkeypatch.setattr(
+        articles,
+        "get_settings",
+        lambda: _router_settings(
+            web_search_router_base_url="http://127.0.0.1:8101",
+            web_search_router_api_key="test-router-key",
+        ),
+    )
+
+    with pytest.raises(articles.RouterScrapeError, match="HTTP 502"):
+        asyncio.run(articles.router_scrape("https://example.com"))
+
+
+def test_router_scrape_requires_config(monkeypatch):
+    monkeypatch.setattr(
+        articles,
+        "get_settings",
+        lambda: _router_settings(web_search_router_base_url="", web_search_router_api_key=None),
+    )
+
+    with pytest.raises(articles.RouterScrapeError, match="base URL"):
+        asyncio.run(articles.router_scrape("https://example.com"))
+
+
+def test_fetch_cache_stores_router_response_shape(monkeypatch, tmp_path):
+    """Cache v2: html+markdown+title+served_by; v1 raw-HTML entries still read."""
+    monkeypatch.setattr(articles, "_fetch_cache_dir", lambda: tmp_path)
+    url = "https://example.com/cache-shape"
+    fetched = articles.RouterScrapeResult(
+        html="<html><body>cached body</body></html>",
+        markdown="# Cached\n\nBody.",
+        title="Cached Title",
+        served_by="firecrawl",
+    )
+    articles._write_fetch_cache(url, url, fetched)
+
+    final_url, read_back = articles._read_fetch_cache(url, ttl_seconds=3600)  # type: ignore[misc]
+    assert final_url == url
+    assert read_back.html == fetched.html  # type: ignore[union-attr]
+    assert read_back.markdown == fetched.markdown  # type: ignore[union-attr]
+    assert read_back.title == "Cached Title"  # type: ignore[union-attr]
+    assert read_back.served_by == "firecrawl"  # type: ignore[union-attr]
+
+    # v1 entry (raw HTML only) still reads back with empty markdown/served_by.
+    import json as _json
+
+    v1_path = articles._fetch_cache_path("https://example.com/v1-entry")
+    v1_path.write_text(
+        _json.dumps({"cached_at": __import__("time").time(), "final_url": url, "html": "<html>v1</html>"}),
+        encoding="utf-8",
+    )
+    v1_final, v1_read = articles._read_fetch_cache("https://example.com/v1-entry", ttl_seconds=3600)  # type: ignore[misc]
+    assert v1_read.html == "<html>v1</html>"  # type: ignore[union-attr]
+    assert v1_read.markdown == ""  # type: ignore[union-attr]
+    assert v1_read.served_by == "cache"  # type: ignore[union-attr]
 
 
 def test_extract_article_prefers_article_content():
@@ -147,10 +349,10 @@ def test_fetch_articles_backfills_published_at_from_page(monkeypatch):
             '<meta property="article:published_time" content="2026-05-20T08:00:00Z" /></head>',
         )
 
-    class DatedClient(FakeAsyncClient):
-        response = DatedResponse()
+    async def fake_router_scrape(_url):
+        return router_result_for(DatedResponse())
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", DatedClient)
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
     payload = NormalizedPayload(
         source_type="gmail_link",
         source_name="web search hit",
@@ -169,10 +371,10 @@ def test_fetch_articles_prefers_page_published_date_over_provider_date(monkeypat
             "<h1>Useful AI Article</h1><div>2026-01-29 · 22 mins · Written by Jason Huang</div>",
         )
 
-    class DatedClient(FakeAsyncClient):
-        response = DatedResponse()
+    async def fake_router_scrape(_url):
+        return router_result_for(DatedResponse())
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", DatedClient)
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
     payload = NormalizedPayload(
         source_type="gmail_link",
         source_name="web search hit",
@@ -189,11 +391,11 @@ def test_fetch_cache_reuses_body_and_force_refresh_bypasses(monkeypatch, tmp_pat
     monkeypatch.setattr(articles, "_fetch_cache_dir", lambda: tmp_path)
     calls = {"n": 0}
 
-    class CountingClient:
-        async def get(self, _url):
-            calls["n"] += 1
-            return FakeResponse()
+    async def fake_router_scrape(_url):
+        calls["n"] += 1
+        return router_result_for(FakeResponse())
 
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
     payload = NormalizedPayload(
         source_type="gmail_link",
         source_name="web hit",
@@ -203,10 +405,9 @@ def test_fetch_cache_reuses_body_and_force_refresh_bypasses(monkeypatch, tmp_pat
 
     async def run():
         sem = asyncio.Semaphore(2)
-        client = CountingClient()
-        miss = await articles._fetch_one(client, sem, payload, cache_ttl=3600, force_refresh=False)
-        hit = await articles._fetch_one(client, sem, payload, cache_ttl=3600, force_refresh=False)
-        forced = await articles._fetch_one(client, sem, payload, cache_ttl=3600, force_refresh=True)
+        miss = await articles._fetch_one(sem, payload, cache_ttl=3600, force_refresh=False)
+        hit = await articles._fetch_one(sem, payload, cache_ttl=3600, force_refresh=False)
+        forced = await articles._fetch_one(sem, payload, cache_ttl=3600, force_refresh=True)
         return miss, hit, forced
 
     miss, hit, forced = asyncio.run(run())
@@ -219,11 +420,11 @@ def test_fetch_cache_disabled_by_default(monkeypatch, tmp_path):
     monkeypatch.setattr(articles, "_fetch_cache_dir", lambda: tmp_path)
     calls = {"n": 0}
 
-    class CountingClient:
-        async def get(self, _url):
-            calls["n"] += 1
-            return FakeResponse()
+    async def fake_router_scrape(_url):
+        calls["n"] += 1
+        return router_result_for(FakeResponse())
 
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
     payload = NormalizedPayload(
         source_type="gmail_link",
         source_name="web hit",
@@ -233,16 +434,18 @@ def test_fetch_cache_disabled_by_default(monkeypatch, tmp_path):
 
     async def run():
         sem = asyncio.Semaphore(2)
-        client = CountingClient()
-        await articles._fetch_one(client, sem, payload, cache_ttl=0)
-        await articles._fetch_one(client, sem, payload, cache_ttl=0)
+        await articles._fetch_one(sem, payload, cache_ttl=0)
+        await articles._fetch_one(sem, payload, cache_ttl=0)
 
     asyncio.run(run())
     assert calls["n"] == 2  # ttl=0 => every call hits the network
 
 
 def test_fetch_articles_resolves_and_extracts(monkeypatch):
-    monkeypatch.setattr(articles.httpx, "AsyncClient", FakeAsyncClient)
+    async def fake_router_scrape(_url):
+        return router_result_for(FakeResponse())
+
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
     payload = NormalizedPayload(
         source_type="gmail_link",
         source_name="newsletter@example.com",
@@ -254,10 +457,14 @@ def test_fetch_articles_resolves_and_extracts(monkeypatch):
 
     assert len(results) == 1
     assert results[0].status == "fetched"
-    assert results[0].final_url == "https://example.com/final-article"
-    assert results[0].canonical_url == "https://example.com/final-article"
-    assert results[0].domain == "example.com"
-    assert results[0].metadata["image_url"] == "https://example.com/images/useful-ai.jpg"
+    # The router resolves redirects server-side; the client sees the requested
+    # URL as final (no follow-redirect hop on this side anymore).
+    assert results[0].final_url == "https://newsletter.example.com/redirect"
+    assert results[0].canonical_url == "https://newsletter.example.com/redirect"
+    assert results[0].domain == "newsletter.example.com"
+    # Relative image paths resolve against the requested URL (no client-side
+    # redirect hop to learn the final origin).
+    assert results[0].metadata["image_url"] == "https://newsletter.example.com/images/useful-ai.jpg"
     assert results[0].metadata["image_source"] == "og:image"
 
 
@@ -308,10 +515,10 @@ def test_select_article_payloads_filters_junk_and_deduplicates():
 
 
 def test_fetch_articles_classifies_blocked_and_keeps_newsletter_context(monkeypatch):
-    class BlockedClient(FakeAsyncClient):
-        response = ForbiddenResponse()
+    async def fake_router_scrape(_url):
+        raise articles.RouterScrapeError("web scrape router returned HTTP 502")
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", BlockedClient)
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
     payload = NormalizedPayload(
         source_type="gmail_link",
         source_name="newsletter@example.com",
@@ -322,16 +529,16 @@ def test_fetch_articles_classifies_blocked_and_keeps_newsletter_context(monkeypa
 
     results = asyncio.run(articles.fetch_articles_for_payloads([payload]))
 
-    assert results[0].status == "blocked"
-    assert results[0].error == "HTTP 403"
+    assert results[0].status == "fetch_error"
+    assert "502" in (results[0].error or "")
     assert "paywalled story covers agentic AI" in results[0].excerpt
 
 
 def test_fetch_articles_uses_newsletter_context_for_short_pages(monkeypatch):
-    class ShortClient(FakeAsyncClient):
-        response = ShortResponse()
+    async def fake_router_scrape(_url):
+        return router_result_for(ShortResponse())
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", ShortClient)
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
     payload = NormalizedPayload(
         source_type="gmail_link",
         source_name="newsletter@example.com",
@@ -348,10 +555,10 @@ def test_fetch_articles_uses_newsletter_context_for_short_pages(monkeypatch):
 
 
 def test_fetch_articles_promotes_short_pages_with_substantial_newsletter_context(monkeypatch):
-    class ShortClient(FakeAsyncClient):
-        response = ShortResponse()
+    async def fake_router_scrape(_url):
+        return router_result_for(ShortResponse())
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", ShortClient)
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
     payload = NormalizedPayload(
         source_type="gmail_link",
         source_name="newsletter@example.com",
@@ -535,7 +742,10 @@ def test_hacker_news_payload_is_selected_for_linked_article_fetch():
 def test_hacker_news_success_uses_linked_article_and_preserves_provenance(
     monkeypatch,
 ):
-    monkeypatch.setattr(articles.httpx, "AsyncClient", FakeAsyncClient)
+    async def fake_router_scrape(_url):
+        return router_result_for(FakeResponse())
+
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
 
     results = asyncio.run(
         articles.fetch_articles_for_payloads([_hacker_news_payload()])
@@ -558,11 +768,10 @@ def test_hacker_news_success_uses_linked_article_and_preserves_provenance(
 def test_hacker_news_fetch_failure_uses_sanitized_metadata_without_error_leakage(
     monkeypatch,
 ):
-    class FailingClient(FakeAsyncClient):
-        async def get(self, _url):
-            raise RuntimeError("authorization Bearer sk-secret-should-not-leak")
+    async def failing_router_scrape(_url):
+        raise RuntimeError("authorization Bearer sk-secret-should-not-leak")
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", FailingClient)
+    monkeypatch.setattr(articles, "router_scrape", failing_router_scrape)
     payload = _hacker_news_payload(
         metadata={
             "response_body": "sk-secret-upstream-body",
@@ -618,10 +827,10 @@ def test_hacker_news_failure_categories_are_bounded(status):
 
 
 def test_hacker_news_short_nonempty_linked_content_wins(monkeypatch):
-    class ShortClient(FakeAsyncClient):
-        response = ShortResponse()
+    async def fake_router_scrape(_url):
+        return router_result_for(ShortResponse())
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", ShortClient)
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
 
     results = asyncio.run(
         articles.fetch_articles_for_payloads([_hacker_news_payload()])
@@ -642,10 +851,10 @@ def test_hacker_news_title_only_page_uses_metadata_fallback(monkeypatch):
             "</h1></article></body></html>"
         )
 
-    class TitleOnlyClient(FakeAsyncClient):
-        response = TitleOnlyResponse()
+    async def fake_router_scrape(_url):
+        return router_result_for(TitleOnlyResponse())
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", TitleOnlyClient)
+    monkeypatch.setattr(articles, "router_scrape", fake_router_scrape)
 
     results = asyncio.run(
         articles.fetch_articles_for_payloads([_hacker_news_payload()])
@@ -657,11 +866,10 @@ def test_hacker_news_title_only_page_uses_metadata_fallback(monkeypatch):
 
 
 def test_hacker_news_empty_metadata_does_not_manufacture_fallback(monkeypatch):
-    class FailingClient(FakeAsyncClient):
-        async def get(self, _url):
-            raise RuntimeError("sensitive transport failure")
+    async def failing_router_scrape(_url):
+        raise RuntimeError("sensitive transport failure")
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", FailingClient)
+    monkeypatch.setattr(articles, "router_scrape", failing_router_scrape)
     payload = _hacker_news_payload(title="", snippet="")
 
     results = asyncio.run(articles.fetch_articles_for_payloads([payload]))
@@ -674,11 +882,10 @@ def test_hacker_news_empty_metadata_does_not_manufacture_fallback(monkeypatch):
 
 
 def test_hacker_news_self_post_uses_metadata_without_network(monkeypatch):
-    class NoNetworkClient(FakeAsyncClient):
-        def __init__(self, **_kwargs):
-            raise AssertionError("self-post must not enter the HTTP fetch path")
+    async def no_network_scrape(_url):
+        raise AssertionError("self-post must not enter the router scrape path")
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", NoNetworkClient)
+    monkeypatch.setattr(articles, "router_scrape", no_network_scrape)
     payload = _hacker_news_payload(
         url="https://news.ycombinator.com/item?id=42",
     )
@@ -694,11 +901,10 @@ def test_hacker_news_self_post_uses_metadata_without_network(monkeypatch):
 def test_hacker_news_budget_unselected_external_story_does_not_bypass_cap(
     monkeypatch,
 ):
-    class NoNetworkClient(FakeAsyncClient):
-        def __init__(self, **_kwargs):
-            raise AssertionError("zero fetch budget must not open an HTTP client")
+    async def no_network_scrape(_url):
+        raise AssertionError("zero fetch budget must not open a router scrape")
 
-    monkeypatch.setattr(articles.httpx, "AsyncClient", NoNetworkClient)
+    monkeypatch.setattr(articles, "router_scrape", no_network_scrape)
 
     results = asyncio.run(
         articles.fetch_articles_for_payloads(
@@ -746,18 +952,15 @@ def test_hacker_news_dedupe_prefers_full_fetch_across_adapters_and_aliases(
     assert results[0].title == "Full linked article"
 
 
-def test_hacker_news_failed_redirect_dedupes_against_final_canonical_url(
+def test_hacker_news_failed_fetch_dedupes_against_canonical_url(
     monkeypatch,
 ):
-    class RedirectBlockedResponse(ForbiddenResponse):
-        url = "https://publisher.example/articles/final-story?utm_source=redirect"
+    async def failing_router_scrape(_url):
+        raise articles.RouterScrapeError("web scrape router returned HTTP 502")
 
-    class RedirectBlockedClient(FakeAsyncClient):
-        response = RedirectBlockedResponse()
-
-    monkeypatch.setattr(articles.httpx, "AsyncClient", RedirectBlockedClient)
+    monkeypatch.setattr(articles, "router_scrape", failing_router_scrape)
     hacker_news = _hacker_news_payload(
-        url="https://redirect.example/articles/story?id=42",
+        url="https://publisher.example/articles/final-story?utm_source=hn",
     )
     direct = NormalizedPayload(
         source_type="gmail",

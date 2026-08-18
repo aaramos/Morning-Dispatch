@@ -11,7 +11,7 @@ from backend.agents.librarian.articles import (
     MAX_ARTICLE_FETCHES,
     MIN_ARTICLE_TEXT_CHARS,
     MIN_CONTEXT_FALLBACK_CHARS,
-    REQUEST_TIMEOUT_SECONDS,
+    ROUTER_SCRAPE_TIMEOUT_SECONDS,
 )
 from backend.agents.source_audit import MAX_AUDIT_CANDIDATES
 from backend.agents.editorial_decisions import MAX_EDITORIAL_CANDIDATES
@@ -283,7 +283,7 @@ def system_limits(settings: Settings) -> list[dict[str, Any]]:
             "items": [
                 {"label": "Article fetches", "value": str(MAX_ARTICLE_FETCHES), "note": "Hard ceiling for fetched article URLs per run."},
                 {"label": "Fetch concurrency", "value": str(MAX_ARTICLE_FETCH_CONCURRENCY), "note": "Hard ceiling for parallel article fetches."},
-                {"label": "Article fetch timeout", "value": f"{REQUEST_TIMEOUT_SECONDS}s", "note": "Per article request."},
+                {"label": "Article fetch timeout", "value": f"{ROUTER_SCRAPE_TIMEOUT_SECONDS}s", "note": "Per article request (router scrape)."},
                 {"label": "Minimum article text", "value": f"{MIN_ARTICLE_TEXT_CHARS} chars", "note": "Shorter pages need fallback context."},
                 {"label": "Fallback snippet", "value": f"{MIN_CONTEXT_FALLBACK_CHARS} chars", "note": "Minimum context for fallback snippets."},
             ],
