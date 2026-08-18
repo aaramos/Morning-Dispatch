@@ -545,6 +545,7 @@ def test_live_hn_fault_is_applied_before_downstream_candidate_screening():
             _profile,
             _context,
             callback=None,
+            fresh_search=False,
         ):
             source = initial if self.calls == 0 else retry
             self.calls += 1
@@ -569,6 +570,7 @@ def test_live_hn_fault_is_applied_before_downstream_candidate_screening():
                 profile,
                 None,
                 callback=kwargs.get("on_adapter_status"),
+                fresh_search=kwargs.get("fresh_search", False),
             )
             if selection.get("google_news") is True:
                 candidates = []

@@ -405,12 +405,14 @@ def _live_hn_recovery_fault_context(
                 adapter_profile: object,
                 context: object,
                 callback: object = None,
+                fresh_search: bool = False,
             ) -> object:
                 result = await original_adaptive(
                     adapter,
                     adapter_profile,
                     context,
                     callback=callback,
+                    fresh_search=fresh_search,
                 )
                 if getattr(adapter, "name", None) != "hacker_news":
                     return result
