@@ -1,5 +1,35 @@
 import { expect, test } from "@playwright/test";
 
+// Deterministic source readiness: the app fetches GET /api/explore/source-status
+// asynchronously in loadStatics() (App.tsx:396). Without mocking it, tests that
+// go straight from page.goto to interacting lose the race against the real
+// backend round-trip, and startFlow() opens the EnableSourceModal because a null
+// status is treated as "no sources enabled". Only web_search is exercised here.
+// See t_84e6a712.
+test.beforeEach(async ({ page }) => {
+  await page.route("**/api/explore/source-status", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        sources: {
+          web_search: { label: "Web Search", enabled: true, setup_required: false, reason: null },
+        },
+      }),
+    });
+  });
+});
+
+// Wait for source readiness before interacting. The app fetches source-status
+// asynchronously; clicking "Start conversation" before it resolves opens the
+// EnableSourceModal (null status == "no sources enabled"). The Web source chip
+// exposes readiness via data-source-state (available/selected). See t_84e6a712.
+async function waitForWebSearchReady(page: import("@playwright/test").Page) {
+  await expect(
+    page.locator('button[data-source-state="available"], button[data-source-state="selected"]').filter({ hasText: "Web" }),
+  ).toBeVisible();
+}
+
 const exploration = {
   exploration_id: "e2e-agentic-exploration",
   topic_id: "e2e-agentic-topic",
@@ -107,6 +137,7 @@ test("shows a retryable V2 blocker when startup fails before session creation", 
   });
 
   await page.goto("/");
+  await waitForWebSearchReady(page);
   await page.getByRole("button", { name: /V2 Preview/i }).click();
   await expect(page.getByRole("button", { name: /V2 Preview/i })).toHaveAttribute(
     "aria-pressed",
@@ -216,6 +247,7 @@ test("starts a clear V2 request without rendering an interview question", async 
   });
 
   await page.goto("/");
+  await waitForWebSearchReady(page);
   await page.getByRole("button", { name: /V2 Preview/i }).click();
   await page.getByLabel("Research request").fill(profile.statement);
   await page.getByRole("button", { name: "Start conversation" }).click();
@@ -340,6 +372,7 @@ test("keeps V2 selected and retries a failed build as V2", async ({ page }) => {
   );
 
   await page.goto("/");
+  await waitForWebSearchReady(page);
   await page.getByRole("button", { name: /V2 Preview/i }).click();
   await page.getByLabel("Research request").fill(
     profile.statement,
@@ -519,6 +552,7 @@ test("does not render a paraphrased duplicate uncertainty on the next V2 turn", 
   });
 
   await page.goto("/");
+  await waitForWebSearchReady(page);
   await page.getByRole("button", { name: /V2 Preview/i }).click();
   await page.getByLabel("Research request").fill(profile.statement);
   await page.getByRole("button", { name: "Start conversation" }).click();

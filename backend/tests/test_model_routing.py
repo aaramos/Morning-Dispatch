@@ -72,7 +72,11 @@ def test_client_for_agent_uses_local_model(monkeypatch, tmp_path):
 
 def test_save_model_api_key_writes_secret(monkeypatch, tmp_path):
     runtime = configure_runtime(monkeypatch, tmp_path)
+    # The real key can leak in via the OMLX_API_KEY / LM_API_KEY fallbacks in
+    # config.py:298-303, so clear all three to make the assertion hermetic.
     monkeypatch.delenv("MORNING_DISPATCH_MODEL_API_KEY", raising=False)
+    monkeypatch.delenv("OMLX_API_KEY", raising=False)
+    monkeypatch.delenv("LM_API_KEY", raising=False)
     settings = get_settings()
 
     result = model_routing.save_model_api_key(settings, "sk-local-123")
@@ -98,7 +102,7 @@ def test_streaming_http_error_detail_does_not_mask_model_fallback():
 
 
 def test_ollama_route_resolves_to_ollama_client(monkeypatch, tmp_path):
-    runtime = configure_runtime(monkeypatch, tmp_path)
+    configure_runtime(monkeypatch, tmp_path)
     monkeypatch.setenv("MORNING_DISPATCH_OLLAMA_API_KEY", "ollama-key")
     monkeypatch.setenv("MORNING_DISPATCH_OLLAMA_DEFAULT_MODEL", "deepseek-v4-flash")
     settings = get_settings()

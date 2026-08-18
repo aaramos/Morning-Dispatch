@@ -30,3 +30,10 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
 pythonpath = ["."]
+
+# mcp-gmail/server.py intentionally bootstraps sys.path before importing the
+# backend package (see the sys.path.insert at the top of the file). Ruff's E402
+# (module level import not at top of file) is expected there; encode it as an
+# intentional per-file policy rather than inline noqa. See t_84e6a712.
+[tool.ruff.lint.per-file-ignores]
+"mcp-servers/mcp-gmail/server.py" = ["E402"]
