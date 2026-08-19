@@ -214,7 +214,13 @@ async def apply_editorial_decisions(
     ):
         raise required_invalid_response("editorial")
 
-    updated, decisions = _apply_editorial_payload(result_list, payload, model_name=model_name, core_tokens=core_tokens)
+    updated, decisions = _apply_editorial_payload(
+        result_list,
+        payload,
+        model_name=model_name,
+        core_tokens=core_tokens,
+        survey_mode=bool(digest.get("survey_mode")),
+    )
     decisions.append(
         AgentDecision(
             agent="editorial",
@@ -451,6 +457,7 @@ def _apply_editorial_payload(
     *,
     model_name: str,
     core_tokens: set[str] | None = None,
+    survey_mode: bool = False,
 ) -> tuple[list[ArticleFetchResult], list[AgentDecision]]:
     updated = list(results)
     core_tokens = core_tokens or set()
@@ -485,6 +492,17 @@ def _apply_editorial_payload(
 
         if decision == "exclude" and confidence >= 0.55 and _is_protected_from_editorial_exclusion(result):
             action = "preserve_approved_source"
+        elif (
+            decision == "exclude"
+            and confidence >= 0.55
+            and survey_mode
+            and result.tier == "lower_confidence"
+        ):
+            # Survey-mode topics keep source-audit context items (already tiered
+            # lower_confidence by the audit) instead of editorial re-dropping them.
+            # The audit already applied the relevance/quality gate; this only
+            # preserves breadth, it does not weaken the floor.
+            action = "preserve_survey_context"
         elif decision == "exclude" and confidence >= 0.55 and result.payload.source_type != "market_snapshot":
             updated[index] = replace(result, tier="dropped")
             action = "drop"

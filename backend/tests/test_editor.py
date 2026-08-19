@@ -426,3 +426,42 @@ def test_prepare_issue_articles_keeps_clear_ai_product_story():
 
     assert len(prepared) == 1
     assert prepared[0].tier == "lead"
+
+
+def test_apply_editorial_payload_preserves_survey_context_in_survey_mode():
+    # Survey-mode topics keep source-audit context items (tier=lower_confidence)
+    # even when editorial votes 'exclude', so a survey keeps breadth.
+    from dataclasses import replace
+
+    rv = enrich_article(result("Winnebago debuts a lighter motorhome", _RV_LEAD_TEXT))
+    context = replace(rv, tier="lower_confidence", section="Context")
+    results = [context]
+
+    payload = {
+        "decisions": [
+            {"index": 0, "decision": "exclude", "confidence": 0.9, "reason": "tracker page"},
+        ]
+    }
+    updated, _decisions = _apply_editorial_payload(
+        results, payload, model_name="test-model", survey_mode=True
+    )
+    assert updated[0].tier == "lower_confidence"  # preserved, not dropped
+
+
+def test_apply_editorial_payload_drops_survey_context_when_not_survey_mode():
+    # Non-survey topics still drop low-quality context items (no behavior change).
+    from dataclasses import replace
+
+    rv = enrich_article(result("Winnebago debuts a lighter motorhome", _RV_LEAD_TEXT))
+    context = replace(rv, tier="lower_confidence", section="Context")
+    results = [context]
+
+    payload = {
+        "decisions": [
+            {"index": 0, "decision": "exclude", "confidence": 0.9, "reason": "tracker page"},
+        ]
+    }
+    updated, _decisions = _apply_editorial_payload(
+        results, payload, model_name="test-model", survey_mode=False
+    )
+    assert updated[0].tier == "dropped"  # dropped as before

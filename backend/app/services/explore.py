@@ -38,6 +38,7 @@ from backend.agents.inference_contract import (
     required_timeout,
 )
 from backend.app.services import brief_settings, email_delivery, model_routing
+from backend.app.services.profile_patch import _community_sources_requested
 from backend.app.services.source_window import (  # noqa: F401 — re-exported for tests/adapters
     _DATE_METADATA_KEYS,
     _STRICT_SOURCE_WINDOW_TYPES,
@@ -2734,6 +2735,10 @@ async def _run_digest_core(
         "threshold": threshold,
         "content_limits": dict(profile.content_limits),
         "recency_weighting": profile.recency_weighting,
+        # Survey-mode topics (statement asks for a broad survey / community results)
+        # preserve source-audit context items through the editorial stage instead of
+        # dropping them, so a survey keeps breadth. Deterministic, no gate weakening.
+        "survey_mode": bool(_community_sources_requested(str(profile.statement or ""))),
     }
     _set_pipeline_stage(progress, "summarize", "running")
     await flush_progress()
