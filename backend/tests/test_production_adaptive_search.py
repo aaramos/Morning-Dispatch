@@ -1415,3 +1415,94 @@ def test_fresh_search_ignores_prior_attempt_and_requeries_from_scratch(
     assert len(retry.attempts) == 1
     assert retry.attempts[0].parent_attempt_id is None
     assert retry.stop_reason == "model_budget_exhausted"
+
+
+def test_query_revision_evidence_surfaced_into_source_issues(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A constraint-preserving-blocked revision must be diagnosable at the
+    requested_source_issues surface, not only inside query_attempts.budget_json.
+
+    The runner's AdapterStatus must carry validation_status (and error) through
+    _build_source_issues so the human-facing reason is not the only evidence.
+    """
+    configure_runtime(monkeypatch, tmp_path)
+    database.init_database()
+
+    class EmptyAdapter:
+        name = "web_search"
+        cost_profile = CostProfile(label="test", timeout_seconds=2.0)
+        good_for = ("broad_discovery",)
+
+        async def query(self, _profile, _context) -> list[Candidate]:
+            return []
+
+        async def fetch(self, candidate: Candidate) -> NormalizedPayload:
+            return candidate.payload
+
+    profile = TopicProfile.from_dict(
+        {
+            "topic_id": "topic-evidence-surface",
+            "statement": "Track Acme safety regulation",
+            "scope": "Acme safety regulation",
+            "source_queries": {"web_search": ["Acme safety"]},
+            "source_selection": {"web_search": True, "reddit": False},
+            "must_have_terms": ["Acme"],
+            "exclusions": ["rumor"],
+            "lookback_hours": 24,
+        }
+    )
+
+    async def unsafe_revision(*_args, **_kwargs):
+        # Violates protected exclusions -> validation fails on repair.
+        return {
+            "query": "rumor safety 2024",
+            "mutation_type": "broaden",
+            "reason": "Unsafe mutation.",
+        }
+
+    monkeypatch.setattr(
+        "backend.agents.research.search_controller._model_production_query_revision",
+        unsafe_revision,
+    )
+
+    discovery = asyncio.run(
+        DiscoveryRunner(SourceRegistry([EmptyAdapter()])).run(
+            profile,
+            source_selection={"web_search": True, "reddit": False},
+            context=SourceAdapterContext(
+                exploration_id="exploration-evidence-surface",
+                lookback_hours=24,
+                candidate_limit=20,
+            ),
+            adaptive_search=True,
+        )
+    )
+
+    # The revision was rejected for violating protected constraints.
+    assert discovery.statuses[0].reason_code == "constraint_preservation_blocked"
+
+    # The human-facing message now carries the machine validation evidence.
+    message = discovery.statuses[0].message or ""
+    assert "validation: invalid_after_repair" in message
+
+    # The evidence is also persisted in the DB under budget_json.
+    attempts = list_query_attempt_records("exploration-evidence-surface")
+    assert attempts
+    assert attempts[0]["stop_reason"] == "constraint_preservation_blocked"
+    assert (
+        attempts[0]["budget"]["query_revision_validation_status"]
+        == "invalid_after_repair"
+    )
+
+    # And it reaches requested_source_issues through _build_source_issues.
+    issues = explore._build_source_issues(
+        discovery.profile,
+        discovery,
+        {"web_search": True, "reddit": False},
+    )
+    assert any(
+        "validation: invalid_after_repair" in issue["reason"]
+        for issue in issues
+    )

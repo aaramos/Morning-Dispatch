@@ -601,6 +601,10 @@ class DiscoveryRunner:
             message=_adaptive_status_message(reason),
             reason_code=reason,
         )
+        # Surface the query-revision failure detail (validation_status / error) that
+        # would otherwise only live in query_attempts.budget_json, so the evidence is
+        # diagnosable at the requested_source_issues surface too.
+        status = _enrich_revision_evidence_message(status, reason, result)
         if callback is not None:
             callback(status)
         return candidates, status, result.final_query
@@ -853,6 +857,40 @@ def _adaptive_status_message(reason: str) -> str:
         "constraint_preservation_blocked": "A proposed query revision violated protected constraints.",
     }
     return messages.get(reason, "Adaptive source search completed.")
+
+
+def _enrich_revision_evidence_message(
+    status: AdapterStatus,
+    reason: str,
+    result: Any,
+) -> AdapterStatus:
+    """Append query-revision validation detail to a status message.
+
+    The adaptive query-revision evidence (validation_status / validation_error) is
+    normally only persisted in query_attempts.budget_json, which is not surfaced at
+    the requested_source_issues layer. For terminal query-revision failures, fold that
+    detail into the human-facing message so failures are diagnosable in the DB.
+    """
+    evidence = getattr(result, "revision_evidence", None) or {}
+    if reason not in {"query_revision_blocked", "constraint_preservation_blocked", "model_error"}:
+        return status
+    validation = str(evidence.get("query_revision_validation_status") or "").strip()
+    if not validation:
+        return status
+    detail = str(evidence.get("query_revision_validation_error") or "").strip()
+    suffix = f" (validation: {validation}"
+    if detail:
+        suffix += f"; {detail}"
+    suffix += ")"
+    return AdapterStatus(
+        name=status.name,
+        status=status.status,
+        candidate_count=status.candidate_count,
+        elapsed_ms=status.elapsed_ms,
+        timeout_seconds=status.timeout_seconds,
+        message=f"{status.message}{suffix}",
+        reason_code=status.reason_code,
+    )
 
 
 def _candidate_adapter_reason(candidates: list[Candidate]) -> str | None:

@@ -1134,3 +1134,52 @@ def test_executed_retry_without_reusable_lane_is_explicitly_not_applicable() -> 
         "excluded_reused_sources": [],
         "disjoint_from_reused_sources": True,
     }
+
+
+def test_revision_evidence_enrichment_appends_validation_detail():
+    """query_revision_blocked status surfaces validation_status + error."""
+    from backend.agents.discovery.runner import _enrich_revision_evidence_message
+
+    base = AdapterStatus(
+        name="web_search",
+        status="partial",
+        candidate_count=0,
+        elapsed_ms=120,
+        timeout_seconds=20.0,
+        message="The query revision could not be completed safely.",
+        reason_code="query_revision_blocked",
+    )
+    result = SimpleNamespace(
+        revision_evidence={
+            "query_revision_validation_status": "model_error",
+            "query_revision_validation_error": "connection reset",
+        }
+    )
+    enriched = _enrich_revision_evidence_message(base, "query_revision_blocked", result)
+    assert enriched.message == (
+        "The query revision could not be completed safely. "
+        "(validation: model_error; connection reset)"
+    )
+    assert enriched.reason_code == "query_revision_blocked"
+    assert enriched.status == "partial"
+
+
+def test_revision_evidence_enrichment_noops_without_evidence():
+    from backend.agents.discovery.runner import _enrich_revision_evidence_message
+
+    base = AdapterStatus(
+        name="web_search",
+        status="partial",
+        candidate_count=0,
+        message="The query revision could not be completed safely.",
+        reason_code="query_revision_blocked",
+    )
+    assert (
+        _enrich_revision_evidence_message(base, "query_revision_blocked", SimpleNamespace(revision_evidence={}))
+        is base
+    )
+    # Non-terminal reasons are never enriched even with stray evidence.
+    assert (
+        _enrich_revision_evidence_message(base, "sufficient_evidence", SimpleNamespace(revision_evidence={"query_revision_validation_status": "model_error"}))
+        is base
+    )

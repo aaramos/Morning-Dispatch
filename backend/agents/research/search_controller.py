@@ -61,6 +61,7 @@ class ProductionAdaptiveSearchResult(Generic[CandidateT]):
     stop_reason: str
     model_calls_used: int
     elapsed_time_ms: int
+    revision_evidence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -860,6 +861,7 @@ async def run_production_adaptive_source_search(
         stop_reason=terminal_reason,
         model_calls_used=model_calls_used,
         elapsed_time_ms=round((perf_counter() - started_at) * 1000),
+        revision_evidence=revision_evidence,
     )
 
 
