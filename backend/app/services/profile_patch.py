@@ -1677,6 +1677,57 @@ def _signal_strength(text: str, tokens: tuple[str, ...]) -> int:
     return sum(1 for token in tokens if token in text)
 
 
+_COMMUNITY_INTENT_PHRASES = (
+    "social media",
+    "community",
+    "communities",
+    "discussion",
+    "forum",
+    "threads",
+    "people are saying",
+    "users report",
+    "crowd",
+    "community signal",
+    "survey of social",
+)
+
+_COMMUNITY_DEFAULT_SOURCES = ("reddit", "hacker_news", "youtube", "google_news")
+
+# Named-source signals: a phrase that pins an explicit social source.
+_NAMED_SOCIAL_SOURCE_PATTERNS = (
+    ("reddit", re.compile(r"\breddit\b", re.IGNORECASE)),
+    ("hacker_news", re.compile(r"\b(?:hacker\s*news|hn)\b", re.IGNORECASE)),
+    ("youtube", re.compile(r"\byoutube\b", re.IGNORECASE)),
+    ("google_news", re.compile(r"\bgoogle\s*news\b", re.IGNORECASE)),
+)
+
+
+def _community_sources_requested(text: str) -> set[str]:
+    """Social sources a statement/answer explicitly asks to search.
+
+    Returns a set of adapters to enable. A source is included when the user names
+    it directly, or when the text signals general community/social intent (in which
+    case the curated default social set is returned). Returns empty when the text
+    shows no community interest, so non-community topics are never broadened.
+    """
+    clean = " ".join(str(text or "").lower().split())
+    if not clean:
+        return set()
+
+    named: set[str] = set()
+    for source, pattern in _NAMED_SOCIAL_SOURCE_PATTERNS:
+        if pattern.search(clean):
+            named.add(source)
+
+    if named:
+        return named
+
+    if any(phrase in clean for phrase in _COMMUNITY_INTENT_PHRASES):
+        return set(_COMMUNITY_DEFAULT_SOURCES)
+
+    return set()
+
+
 def _seed_profile_with_hints(profile: dict[str, Any]) -> dict[str, Any]:
     updated = dict(profile)
     text = _collect_hint_text(updated)
@@ -1700,6 +1751,12 @@ def _seed_profile_with_hints(profile: dict[str, Any]) -> dict[str, Any]:
     if exclusions:
         updated["exclusions"] = _merge_string_lists(updated.get("exclusions"), exclusions, limit=12)
         updated["exclusions_answered"] = True
+    community_sources = _community_sources_requested(statement)
+    if community_sources:
+        selection = _source_selection_dict(updated.get("source_selection"))
+        for source in community_sources:
+            selection[source] = True
+        updated["source_selection"] = selection
     return _coerce_profile(updated)
 
 
