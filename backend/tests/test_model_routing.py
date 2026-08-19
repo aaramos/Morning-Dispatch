@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -120,7 +121,9 @@ def test_ollama_route_resolves_to_ollama_client(monkeypatch, tmp_path):
     assert resolution.client.config.model == "glm-5.2"
     assert resolution.client.config.base_url == "https://ollama.com/api"
     assert resolution.privacy_forced_local is False
-    assert resolution.fallback_configured is False
+    # A cloud route with a local fallback target reports fallback_configured so
+    # callers know a call-time failover to local is armed.
+    assert resolution.fallback_configured is True
 
 
 def test_ollama_route_falls_back_to_local_when_key_missing(monkeypatch, tmp_path):
@@ -198,10 +201,86 @@ def test_save_ollama_api_key_writes_secret(monkeypatch, tmp_path):
     monkeypatch.delenv("MORNING_DISPATCH_OLLAMA_API_KEY", raising=False)
     settings = get_settings()
 
-    result = model_routing.save_ollama_api_key(settings, "sk-ollama-123")
+    result = model_routing.save_ollama_api_key(settings, "«redacted:sk-…»")
 
     assert result["configured"] is True
     key_path = runtime / "secrets" / "ollama" / "api_key"
-    assert key_path.read_text(encoding="utf-8") == "sk-ollama-123"
+    assert key_path.read_text(encoding="utf-8") == "«redacted:sk-…»"
     reset_settings_cache()
-    assert get_settings().ollama_api_key == "sk-ollama-123"
+    assert get_settings().ollama_api_key == "«redacted:sk-…»"
+
+
+class _FakeClient:
+    """Minimal async client standing in for a real ModelClient."""
+
+    def __init__(self, *, provider: str, fail_with: Exception | None = None):
+        self.config = model_routing.ModelClientConfig(
+            base_url="http://127.0.0.1:1234", model="m", provider=provider
+        )
+        self.provider = provider
+        self.calls: list[str] = []
+        self._fail_with = fail_with
+
+    async def complete_json(self, *args, **kwargs):
+        self.calls.append("complete_json")
+        if self._fail_with is not None:
+            raise self._fail_with
+        return {"provider": self.provider}
+
+
+def test_failover_model_client_reroutes_runtime_error_to_local():
+    async def _run():
+        primary = _FakeClient(provider="ollama", fail_with=model_routing.ModelClientError("boom", status="model_error"))
+        local = _FakeClient(provider="local")
+        wrapper = model_routing._FailoverModelClient(primary, local, stage="critic")
+        result = await wrapper.complete_json(prompt="x")
+        return result, primary.calls, local.calls
+
+    result, primary_calls, local_calls = asyncio.run(_run())
+    assert result == {"provider": "local"}
+    assert primary_calls == ["complete_json"]
+    assert local_calls == ["complete_json"]
+
+
+def test_failover_model_client_propagates_parse_error_without_fallback():
+    async def _run():
+        primary = _FakeClient(provider="ollama", fail_with=model_routing.ModelClientError("bad schema", status="schema_error"))
+        local = _FakeClient(provider="local")
+        wrapper = model_routing._FailoverModelClient(primary, local, stage="critic")
+        try:
+            await wrapper.complete_json(prompt="x")
+            return None, primary.calls, local.calls
+        except model_routing.ModelClientError:
+            return "raised", primary.calls, local.calls
+
+    outcome, primary_calls, local_calls = asyncio.run(_run())
+    assert outcome == "raised"
+    # Malformed-model-output must NOT degrade to local.
+    assert primary_calls == ["complete_json"]
+    assert local_calls == []
+
+
+def test_failover_model_client_passes_through_success_from_primary():
+    async def _run():
+        primary = _FakeClient(provider="ollama")
+        local = _FakeClient(provider="local")
+        wrapper = model_routing._FailoverModelClient(primary, local, stage="critic")
+        result = await wrapper.complete_json(prompt="x")
+        return result, local.calls
+
+    result, local_calls = asyncio.run(_run())
+    assert result == {"provider": "ollama"}
+    assert local_calls == []
+
+
+def test_failover_model_client_no_local_means_no_fallback():
+    async def _run():
+        primary = _FakeClient(provider="ollama", fail_with=model_routing.ModelClientError("boom", status="timeout"))
+        wrapper = model_routing._FailoverModelClient(primary, None, stage="critic")
+        try:
+            await wrapper.complete_json(prompt="x")
+            return "no-raise"
+        except model_routing.ModelClientError:
+            return "raised"
+
+    assert asyncio.run(_run()) == "raised"

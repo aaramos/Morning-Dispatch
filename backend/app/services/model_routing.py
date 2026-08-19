@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from backend.agents.model import ModelClient, ModelClientConfig
+from backend.agents.model import ModelClient, ModelClientConfig, ModelClientError
 from backend.app.core.config import (
     MODEL_ROUTE_AGENTS,
     MODEL_ROUTE_PROVIDERS,
@@ -66,6 +66,80 @@ def _apply_active_budget(client: Any | None, *, stage: str) -> Any | None:
     if client is None or active_model_call_budget() is None:
         return client
     return _BudgetedModelClient(client, stage=stage)
+
+
+class _FailoverModelClient:
+    """Fail a required cloud-backed call over to the local model on a runtime error.
+
+    The route resolver only falls back to local when the cloud KEY is missing at
+    construction time. A transient cloud model_error/timeout at call time would
+    otherwise surface straight to the caller and hard-block a required stage.
+    This wrapper re-invokes the local client when the primary (cloud) call raises
+    a runtime ModelClientError. Fallbacks are bounded to a single attempt to avoid
+    unbounded retries in a failing environment.
+    """
+
+    def __init__(
+        self,
+        primary: Any,
+        local: Any,
+        *,
+        stage: str,
+        primary_provider: str = "ollama",
+        primary_model: str | None = None,
+        local_model: str | None = None,
+    ) -> None:
+        self._primary = _apply_active_budget(primary, stage=stage)
+        self._local = _apply_active_budget(local, stage=stage)
+        self._stage = stage
+        self._primary_provider = primary_provider
+        self._primary_model = primary_model
+        self._local_model = local_model
+
+    def _fallback(self, exc: BaseException) -> bool:
+        """True when a local fallback should be attempted for this error."""
+        if self._local is None:
+            return False
+        if not isinstance(exc, ModelClientError):
+            return False
+        status = str(getattr(exc, "status", "") or "")
+        if not status or status in {"parse_error", "schema_error", "invalid_response"}:
+            # Do not fail over on malformed-model-output; a local model is not more
+            # likely to parse correctly. Only transient transport/inference errors.
+            return False
+        return True
+
+    async def _run(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await getattr(self._primary, method)(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - failover must be total
+            if not self._fallback(exc):
+                raise
+            logger.warning(
+                "model_routing: %s via %s (%s) failed (%s); failing over to local %s",
+                self._stage,
+                self._primary_provider,
+                self._primary_model,
+                type(exc).__name__,
+                self._local_model,
+            )
+            return await getattr(self._local, method)(*args, **kwargs)
+
+    async def complete_json_with_metrics(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run("complete_json_with_metrics", *args, **kwargs)
+
+    async def complete_json(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run("complete_json", *args, **kwargs)
+
+    async def complete_response(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run("complete_response", *args, **kwargs)
+
+    async def complete(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run("complete", *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        # Non-async passthrough (config, model, etc.) always reads the primary.
+        return getattr(self._primary, name)
 
 
 def routes_status(settings: Settings | None = None) -> dict[str, Any]:
@@ -217,6 +291,24 @@ def client_for_agent(
             )
         ollama = _ollama_client(settings, agent=agent, model=model_override or _route_model(route))
         if ollama is not None:
+            # Prefer local as a call-time failover target: a transient cloud
+            # model_error/timeout on a required stage degrades to local rather
+            # than hard-blocking. Local is the proven-reliable default.
+            local = _local_client(settings, agent=agent, model_override=model_override or _route_model(route))
+            if local is not None:
+                return RouteResolution(
+                    client=_FailoverModelClient(
+                        ollama,
+                        local,
+                        stage=agent,
+                        primary_provider="ollama",
+                        primary_model=model_override or _route_model(route),
+                        local_model=model_override or _route_model(route),
+                    ),
+                    route=route,
+                    fallback_configured=True,
+                    unavailable_reason=None,
+                )
             return RouteResolution(
                 client=_apply_active_budget(ollama, stage=agent),
                 route=route,
