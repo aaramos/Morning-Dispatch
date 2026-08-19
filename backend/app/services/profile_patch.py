@@ -315,8 +315,16 @@ def _merge_agent_profile_patch(profile: dict[str, Any], patch: Any, *, user_text
     recency = _normalize_recency(patch.get("recency_weighting"))
     if recency:
         updated["recency_weighting"] = recency
+    # Contract: an explicit user lookback window is a protected constraint and must
+    # never be silently narrowed by the agent's inferred default. The user's own
+    # statement/answers may parse to a specific window (e.g. 'last 14 days' -> 336h);
+    # when present, we keep it and only record the agent's inference as a hint.
+    explicit_user_lookback = _extract_lookback_hours(str(profile.get("statement") or "")) or _extract_lookback_hours(user_text)
     if "lookback_hours" in patch:
-        updated["lookback_hours"] = _coerce_lookback_hours(patch.get("lookback_hours"))
+        if explicit_user_lookback:
+            updated.setdefault("_agent_lookback_hint", _coerce_lookback_hours(patch.get("lookback_hours")))
+        else:
+            updated["lookback_hours"] = _coerce_lookback_hours(patch.get("lookback_hours"))
 
     if "source_queries" in patch:
         # Agent-proposed per-source queries are spell-normalized before merging,
