@@ -11,7 +11,12 @@ from urllib.parse import urlparse
 from backend.agents.digestor.base import NormalizedPayload
 from backend.agents.discovery.language_support import trusted_language_options
 from backend.agents.discovery.types import Candidate, CostProfile, SourceAdapterContext, TopicProfile
-from backend.agents.discovery.web_search import _repair_text_encoding, lookback_to_days, search_web
+from backend.agents.discovery.web_search import (
+    _repair_text_encoding,
+    lookback_to_days,
+    search_web,
+    serpapi_backend_preferred_for_language,
+)
 from backend.app.core.config import get_settings
 from backend.app.services import model_routing
 
@@ -201,6 +206,21 @@ class ForeignMediaSourceAdapter:
         async def _run_search(query_text: str, language_code: str) -> Any:
             async with semaphore:
                 try:
+                    # The router only enforces Brave's 7 language codes; for the
+                    # rest it degrades to advisory-only (query-language heuristics),
+                    # losing the hl/lr fidelity foreign media relies on. When a
+                    # SerpAPI key is configured, prefer it for those languages so
+                    # the native-language result set stays accurate; languages
+                    # SerpAPI can't cover fall through to the router/legacy path.
+                    serpapi = serpapi_backend_preferred_for_language(language_code)
+                    if serpapi is not None:
+                        return await serpapi.search(
+                            query_text,
+                            limit=_PER_QUERY_LIMIT,
+                            language=language_code,
+                            days=days,
+                            vertical=vertical,
+                        )
                     return await search_web(
                         query_text,
                         limit=_PER_QUERY_LIMIT,

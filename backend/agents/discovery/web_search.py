@@ -79,7 +79,11 @@ class RouterBackend:
     and fallback internally.
     """
 
-    timeout_seconds: float = 15.0
+    # Router cascade runs providers sequentially at search_timeout_seconds=20s
+    # each (Firecrawl → Tavily → Brave), worst case ~60s. We budget 65s so the
+    # runner's outer wait_for (adapter cost_profile.timeout_seconds) — not this
+    # transport — owns the overall deadline and MD doesn't abort mid-fallback.
+    timeout_seconds: float = 65.0
     name: str = "router"
 
     async def search(
@@ -603,6 +607,49 @@ def _serpapi_language(language: str | None) -> dict[str, str]:
     if code != "zh":
         params["lr"] = f"lang_{code}"
     return params
+
+
+# Languages the router's Brave-backed cascade enforces natively. Anything outside
+# this set degrades to advisory-only there, which loses the foreign-language
+# fidelity that SerpAPI's hl/lr enforcement provided.
+BRAVE_ENFORCED_LANGUAGES = frozenset({"ko", "ja", "zh", "de", "fr", "nl", "es"})
+
+
+def serpapi_backend_from_settings() -> "SerpAPIBackend | None":
+    """Return a SerpAPI backend when a key is configured, else None.
+
+    Deliberately independent of the ``web_search_router_enabled`` toggle so
+    foreign_media can reach SerpAPI for hl/lr enforcement on languages the
+    router cannot honor, without forcing the whole legacy path back on.
+    """
+    settings = get_settings()
+    key = str(
+        settings.web_search_serpapi_api_key
+        or _read_secret(settings, "serpapi", "api_key")
+        or ""
+    ).strip()
+    if not key:
+        return None
+    return SerpAPIBackend(api_key=key)
+
+
+def serpapi_backend_preferred_for_language(language: str | None) -> "SerpAPIBackend | None":
+    """SerpAPI backend to use for ``language``, or None when the router suffices.
+
+    Returns a configured SerpAPI backend only when the language is one the router
+    degrades to advisory-only (outside Brave's 7 codes) yet SerpAPI can enforce
+    (has an hl/lr mapping). Returns None for Brave-native languages (the router
+    already enforces them) and for languages SerpAPI cannot cover (e.g. ``sw``),
+    signalling the caller to fall through to ``search_web()``.
+    """
+    if language is None:
+        return None
+    code = str(language).strip().lower()
+    if code in BRAVE_ENFORCED_LANGUAGES:
+        return None
+    if not _serpapi_language(code):
+        return None
+    return serpapi_backend_from_settings()
 
 
 def lookback_to_days(lookback_hours: int | None) -> int | None:

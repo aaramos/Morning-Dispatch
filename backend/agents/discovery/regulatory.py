@@ -217,7 +217,7 @@ def _build_queries(profile: TopicProfile, *, limit: int) -> list[str]:
 
 class RegulatorySourceAdapter:
     name = "regulatory"
-    cost_profile = CostProfile(label="medium", timeout_seconds=45.0)
+    cost_profile = CostProfile(label="medium", timeout_seconds=65.0)
     good_for = ("primary_sources", "policy_signal", "deep_context")
 
     async def query(self, profile: TopicProfile, context: SourceAdapterContext) -> list[Candidate]:
