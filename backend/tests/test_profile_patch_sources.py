@@ -65,3 +65,10 @@ def test_community_sources_requested_empty_on_plain_topic():
 def test_community_sources_requested_all_for_social_phrase():
     got = profile_patch._community_sources_requested("a survey of social media community results")
     assert got == {"reddit", "hacker_news", "youtube", "google_news"}
+
+
+def test_crowd_is_word_boundary_so_crowded_does_not_fire():
+    """'crowd' is a community signal, but 'crowded'/'crowdsourcing' must not fire."""
+    assert profile_patch._community_sources_requested("a crowd of users")
+    assert not profile_patch._community_sources_requested("crowded city traffic")
+    assert not profile_patch._community_sources_requested("crowdsourcing platform")

@@ -1686,10 +1686,12 @@ _COMMUNITY_INTENT_PHRASES = (
     "threads",
     "people are saying",
     "users report",
-    "crowd",
     "community signal",
     "survey of social",
 )
+
+# Fixed strings matched as whole words so "crowd" does not fire on "crowded".
+_COMMUNITY_INTENT_WORDS = ("crowd",)
 
 _COMMUNITY_DEFAULT_SOURCES = ("reddit", "hacker_news", "youtube", "google_news")
 
@@ -1723,6 +1725,9 @@ def _community_sources_requested(text: str) -> set[str]:
         return named
 
     if any(phrase in clean for phrase in _COMMUNITY_INTENT_PHRASES):
+        return set(_COMMUNITY_DEFAULT_SOURCES)
+
+    if any(re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", clean) for word in _COMMUNITY_INTENT_WORDS):
         return set(_COMMUNITY_DEFAULT_SOURCES)
 
     return set()
