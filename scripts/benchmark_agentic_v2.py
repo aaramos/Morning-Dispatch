@@ -1770,6 +1770,8 @@ def _source_retry_evidence(progress: Mapping[str, Any]) -> Dict[str, Any]:
             "reused_sources": [],
             "reused_artifacts": {},
             "reused_artifact_counts": {},
+            "preserved_retry_sources": [],
+            "preserved_retry_artifacts": [],
             "attempt_two_source_scope": {},
             "measured_gain": 0,
             "final_included_gain": 0,
@@ -1805,6 +1807,16 @@ def _source_retry_evidence(progress: Mapping[str, Any]) -> Dict[str, Any]:
             str(key)[:80]: max(0, int(value or 0))
             for key, value in dict(executor.get("reused_artifact_counts") or {}).items()
         },
+        "preserved_retry_sources": [
+            str(source)[:80]
+            for source in executor.get("preserved_retry_sources", [])
+            if isinstance(source, str)
+        ],
+        "preserved_retry_artifacts": [
+            dict(record)
+            for record in executor.get("preserved_retry_artifacts", [])
+            if isinstance(record, dict)
+        ],
         "attempt_two_source_scope": dict(
             executor.get("attempt_two_source_scope") or {}
         ),
@@ -2463,6 +2475,18 @@ def _safe_failure_location(
     exc: BaseException,
     progress: Mapping[str, Any],
 ) -> tuple[str, str]:
+    build_failure = progress.get("build_failure")
+    if isinstance(build_failure, dict):
+        return (
+            _safe_identifier(
+                build_failure.get("stage"),
+                "production_build",
+            ),
+            _safe_identifier(
+                build_failure.get("code"),
+                "build_failure",
+            ),
+        )
     blocker = progress.get("agentic_blocker")
     if isinstance(blocker, dict):
         return (
@@ -2868,6 +2892,11 @@ async def _run_production_build(
             qualification_failure_codes.append("zero_included_articles")
         if build_model_call_count <= 0:
             qualification_failure_codes.append("zero_production_model_calls")
+        build_failure = progress.get("build_failure")
+        build_failure = (
+            build_failure if isinstance(build_failure, dict) else {}
+        )
+        zero_output = research_version == 2 and included <= 0
         discovery_profile = (
             discovery.get("topic_profile")
             if isinstance(discovery, dict)
@@ -2883,12 +2912,26 @@ async def _run_production_build(
                 if recovery_fault.enabled
                 else {}
             ),
-            "status": "success",
+            "status": "failed" if zero_output else "success",
             "production_orchestration": True,
             "orchestration": "backend.app.services.explore._run_exploration",
             "duration_s": duration_s,
-            "failure_stage": None,
-            "failure_code": None,
+            "failure_stage": (
+                _safe_identifier(
+                    build_failure.get("stage"),
+                    "source_selection",
+                )
+                if zero_output
+                else None
+            ),
+            "failure_code": (
+                _safe_identifier(
+                    build_failure.get("code"),
+                    "zero_included_articles",
+                )
+                if zero_output
+                else None
+            ),
             "qualifying_output": not qualification_failure_codes,
             "qualification_failure_codes": qualification_failure_codes,
             "required_source_recovery_succeeded": False,

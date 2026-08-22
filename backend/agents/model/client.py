@@ -59,6 +59,7 @@ async def aclose_shared_model_clients() -> None:
                 pass
 _RETRYABLE_STATUSES = {
     "model_error",
+    "transport_error",
     "timeout",
     "rate_limited",
     "service_unavailable",
@@ -344,7 +345,7 @@ class ModelClient:
             except Exception as exc:  # pragma: no cover - network timing dependent.
                 raise ModelClientError(
                     str(exc),
-                    status="model_error",
+                    status=_status_for_transport_exception(exc),
                     queue_wait_ms=queue_wait_ms,
                     total_ms=_elapsed_ms(submitted_at),
                     prompt_tokens=prompt_token_estimate,
@@ -445,7 +446,7 @@ class ModelClient:
             except Exception as exc:  # pragma: no cover - network timing dependent.
                 raise ModelClientError(
                     str(exc),
-                    status="model_error",
+                    status=_status_for_transport_exception(exc),
                     queue_wait_ms=queue_wait_ms,
                     total_ms=_elapsed_ms(submitted_at),
                     prompt_tokens=prompt_token_estimate,
@@ -541,7 +542,7 @@ class ModelClient:
             except Exception as exc:  # pragma: no cover - exercised through Librarian fallback tests.
                 raise ModelClientError(
                     str(exc),
-                    status="model_error",
+                    status=_status_for_transport_exception(exc),
                     queue_wait_ms=queue_wait_ms,
                     total_ms=_elapsed_ms(submitted_at),
                     prompt_tokens=prompt_token_estimate,
@@ -678,7 +679,7 @@ class ModelClient:
             except Exception as exc:  # pragma: no cover - network timing dependent.
                 raise ModelClientError(
                     str(exc),
-                    status="model_error",
+                    status=_status_for_transport_exception(exc),
                     queue_wait_ms=queue_wait_ms,
                     total_ms=_elapsed_ms(submitted_at),
                     prompt_tokens=prompt_token_estimate,
@@ -806,6 +807,17 @@ def _status_for_http(status_code: int) -> str:
     return "http_error"
 
 
+def _status_for_transport_exception(exc: Exception) -> str:
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.TransportError):
+        return "transport_error"
+    text = str(exc).lower()
+    if any(fragment in text for fragment in _RETRYABLE_ERROR_FRAGMENTS):
+        return "transport_error"
+    return "model_error"
+
+
 def _retry_attempts(config: ModelClientConfig) -> int:
     if config.provider == "local":
         return 3
@@ -817,6 +829,7 @@ def _should_retry(exc: ModelClientError) -> bool:
         return False
     if exc.status in {
         "timeout",
+        "transport_error",
         "rate_limited",
         "service_unavailable",
         MODEL_CAPACITY_STATUS,

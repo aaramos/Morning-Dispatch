@@ -683,6 +683,7 @@ async def _enrich_librarian_batch(
                 exc.status,
             )
             invalid_output = exc.status in {
+                "empty_output",
                 "parse_error",
                 "schema_error",
                 "invalid_response",

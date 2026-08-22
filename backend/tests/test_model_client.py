@@ -128,6 +128,62 @@ def test_model_client_retries_transient_connection_drop(monkeypatch):
     assert attempts == 2
 
 
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (httpx.ReadTimeout("timed out"), "timeout"),
+        (httpx.RemoteProtocolError("incomplete chunked read"), "transport_error"),
+        (RuntimeError("peer closed connection"), "transport_error"),
+        (RuntimeError("unexpected provider failure"), "model_error"),
+    ],
+)
+def test_model_client_classifies_transport_failures(error, expected):
+    assert model_client_module._status_for_transport_exception(error) == expected
+
+
+def test_model_client_retries_classified_transport_error(monkeypatch):
+    client = ModelClient(
+        ModelClientConfig(
+            base_url="http://127.0.0.1:1234/v1",
+            model="local-model",
+            provider="local",
+        )
+    )
+    attempts = 0
+
+    async def transport_failure_once(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ModelClientError(
+                "incomplete response body",
+                status="transport_error",
+            )
+        return ModelResponse(
+            content='{"ok": true}',
+            queue_wait_ms=0,
+            ttft_ms=None,
+            generation_ms=1,
+            total_ms=1,
+            prompt_tokens=1,
+            completion_tokens=1,
+            tokens_per_sec=1.0,
+        )
+
+    async def no_delay(_seconds):
+        return None
+
+    monkeypatch.setattr(model_client_module.asyncio, "sleep", no_delay)
+    monkeypatch.setattr(client, "_complete_response_once", transport_failure_once)
+
+    response = asyncio.run(
+        client.complete_response(system="system", prompt="prompt", max_tokens=8)
+    )
+
+    assert response.content == '{"ok": true}'
+    assert attempts == 2
+
+
 def test_model_client_retries_transient_http_service_error(monkeypatch):
     client = ModelClient(
         ModelClientConfig(

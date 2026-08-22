@@ -210,6 +210,18 @@ async def execute_v2_source_retry(
     }
     after = len(after_identities)
     gain = len(after_identities - before_identities)
+    preserved_retry_sources = sorted(
+        source
+        for source in retry_sources
+        if any(
+            candidate.adapter == source
+            for candidate in initial.candidates
+        )
+        and not any(
+            candidate.adapter == source
+            for candidate in retried.candidates
+        )
+    )
     reused_sources = sorted(
         source
         for source in priorities
@@ -226,6 +238,17 @@ async def execute_v2_source_retry(
             ],
         )
         for source in reused_sources
+    ]
+    preserved_retry_artifacts = [
+        cache.verify_reuse(
+            source,
+            [
+                candidate.to_dict()
+                for candidate in merged.candidates
+                if candidate.adapter == source
+            ],
+        )
+        for source in preserved_retry_sources
     ]
     source_artifact_reuse_observed = (
         bool(discovery_reuse)
@@ -255,6 +278,8 @@ async def execute_v2_source_retry(
             "reused_artifacts": {
                 "discovery": discovery_reuse,
             },
+            "preserved_retry_sources": preserved_retry_sources,
+            "preserved_retry_artifacts": preserved_retry_artifacts,
             "reused_artifact_counts": {
                 "discovery": verified_discovery_count,
             },
@@ -331,13 +356,17 @@ def merge_discovery_results(
     *,
     retry_sources: tuple[str, ...],
 ) -> DiscoveryResult:
-    """Replace only retried lanes; untouched candidate objects are reused."""
+    """Replace productive retry lanes while preserving prior real artifacts."""
     retry_set = set(retry_sources)
+    productive_retry_sources = {
+        candidate.adapter for candidate in retried.candidates
+    }
+    replaced_sources = retry_set & productive_retry_sources
     candidates = (
         *(
             candidate
             for candidate in initial.candidates
-            if candidate.adapter not in retry_set
+            if candidate.adapter not in replaced_sources
         ),
         *(
             candidate
@@ -348,7 +377,7 @@ def merge_discovery_results(
     retry_statuses = {
         status.name: status
         for status in retried.statuses
-        if status.name in retry_set
+        if status.name in replaced_sources
     }
     statuses = tuple(
         retry_statuses.get(status.name, status)
