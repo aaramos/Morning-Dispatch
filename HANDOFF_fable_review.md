@@ -13,15 +13,15 @@ Open PRs at handoff time: none.
 
 Live app access:
 - Local: `http://127.0.0.1:8000/`
-- Tailnet: `https://ultras-mac-studio-2.tail4aeef0.ts.net/`
+- Tailnet: `https://your-machine.ts.net/`
 - Health endpoints:
   - `http://127.0.0.1:8000/api/health`
-  - `https://ultras-mac-studio-2.tail4aeef0.ts.net/api/health`
+  - `https://your-machine.ts.net/api/health`
 
 Live admin status reports:
 - Release revision: `5ea7c68`
 - Release timestamp: `2026-06-11T16:46:37-07:00`
-- Public base URL: `https://ultras-mac-studio-2.tail4aeef0.ts.net`
+- Public base URL: `https://your-machine.ts.net`
 - Health: `ready`
 - Safe for overnight: `true`
 - Scheduler: enabled and running, daily run time `05:00` `America/Los_Angeles`
@@ -71,7 +71,7 @@ Live checks at this handoff:
 
 ```bash
 curl -sf http://127.0.0.1:8000/api/health
-curl -sf https://ultras-mac-studio-2.tail4aeef0.ts.net/api/health
+curl -sf https://your-machine.ts.net/api/health
 curl -sf http://127.0.0.1:8000/api/admin/status
 ```
 
@@ -125,7 +125,7 @@ uv run pytest backend/tests -q
 npm run lint
 npm run build
 curl -sf http://127.0.0.1:8000/api/health
-curl -sf https://ultras-mac-studio-2.tail4aeef0.ts.net/api/health
+curl -sf https://your-machine.ts.net/api/health
 curl -sf http://127.0.0.1:8000/api/admin/status
 ```
 

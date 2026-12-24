@@ -94,9 +94,9 @@ def test_gmail_admin_blocks_raw_tailscale_ip_oauth_redirect(monkeypatch, tmp_pat
         "MORNING_DISPATCH_DB_PATH",
         str(runtime / "data" / "db" / "morning_dispatch.sqlite3"),
     )
-    monkeypatch.setenv("MORNING_DISPATCH_PUBLIC_BASE_URL", "http://100.113.204.75:8001")
+    monkeypatch.setenv("MORNING_DISPATCH_PUBLIC_BASE_URL", "http://100.64.0.10:8001")
 
-    with TestClient(create_app(), client=("100.113.204.75", 50000)) as client:
+    with TestClient(create_app(), client=("100.64.0.10", 50000)) as client:
         client.post("/api/admin/gmail/client-secret", json={"client_secret_json": client_secret_json()})
         status = client.get("/api/admin/gmail/status")
         response = client.post("/api/admin/gmail/oauth/start")
