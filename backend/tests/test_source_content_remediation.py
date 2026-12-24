@@ -652,7 +652,7 @@ def test_reddit_post_is_strict_window_type() -> None:
     assert "reddit_post" in explore._STRICT_SOURCE_WINDOW_TYPES
 
 
-def test_undated_reddit_post_excluded_by_window() -> None:
+def test_undated_reddit_post_excluded_by_window(initialized_database) -> None:
     profile = _profile(source_selection={"reddit": True})
     undated = _result(source_type="reddit_post", url="https://www.reddit.com/r/ai/comments/abc/")
     kept, issues, _reserve = explore._apply_source_window_filter(profile, [undated], lookback_hours=24)

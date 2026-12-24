@@ -24,7 +24,9 @@ def test_parallel_session_creation_endpoint_is_disabled():
     client = TestClient(app)
 
     res = client.post("/api/research/sessions", json={"statement": "Research quantum computing"})
-    assert res.status_code == 405
+    # With a built frontend, the GET catch-all route matches the path, so an
+    # unsupported POST is a 405. Without one, no route matches and it is a 404.
+    assert res.status_code in {404, 405}
 
 
 def test_rollback_strategy_endpoint():

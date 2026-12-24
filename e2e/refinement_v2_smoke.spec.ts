@@ -106,7 +106,10 @@ test("uses the canonical V2 interview facade and triggers the normal build UI", 
   await expect(page.getByTestId("agentic-research-workspace")).toBeVisible();
   const workspace = page.getByTestId("agentic-research-workspace");
   await expect(workspace.getByRole("heading", { name: "Conversation with Dispatch" })).toBeVisible();
-  await expect(workspace.getByText("Open-source AI agent frameworks")).toBeVisible();
+  // The hidden "Current interpretation" textarea can hold the same text.
+  await expect(
+    workspace.getByRole("paragraph").filter({ hasText: "Open-source AI agent frameworks" }),
+  ).toBeVisible();
   await expect(
     workspace.getByText("Should this brief favor technical depth or a concise overview?"),
   ).toBeVisible();

@@ -190,7 +190,7 @@ def test_compile_reporting_data_marks_discovered_unfetched_candidates(mock_candi
     assert cand_reports["cand_4"]["stages"]["inclusion"] is None
 
 
-def test_save_and_retrieve_reporting_log(tmp_path):
+def test_save_and_retrieve_reporting_log(tmp_path, initialized_database):
     report_data = [{"id": "test_1", "title": "Test Title", "stages": {}}]
     
     with patch("backend.app.services.reporting.get_settings") as mock_settings:
